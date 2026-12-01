@@ -20,9 +20,17 @@ Native **x86 (32-bit)** and **x64 (64-bit)** input plug-in for **WACUP (WinAmp C
 - **Universal format support (`src/wacup_decoder.cpp`)**
   - Automatically delegates non-FLAC CUE images (`.ape`, `.wv`, `.wav`, `.mp3`, `.tta`, `.ogg`, `.opus`, `.m4a`, `.mpc`, `.shn`, `.dsf`, etc.) to WACUP's loaded `in_*.dll` plug-ins via `winampGetExtendedRead_*`.
 - **Automatic playlist expansion (`src/playlist_hook.cpp`)**
-  - Opening or dropping a `.cue` file automatically expands it into individual `cue://NN|<path>` playlist entries with artist, title, and exact track durations.
+  - Opening or dropping a `.cue` file automatically expands it into individual `<path>.cue#NN.cue` virtual track entries (with full backward compatibility for legacy `cue://NN|<path>` playlists) with artist, title, and exact track durations.
   - Deduplicates the standalone source audio image file (e.g. `album.flac`) when a folder containing both `.cue` and `.flac` is dropped into WACUP.
   - Persists cleanly in `winamp.m3u8` across WACUP restarts.
+- **Media Library integration (`src/ml_integration.cpp`)**
+  - **Media Library -> Playlists (`ml_playlists`)**: Imports `.cue` sheets as managed UTF-8 `.m3u8` playlists (`Playlists` tree node, `playlists.xml` + `Plugins\ml\playlists\*.m3u8`) with track titles, artists, durations, and total playlist time.
+  - **Media Library -> Local Library -> Audio (`ml_ll`)**: Optionally inserts all CUE tracks with full metadata (title, artist, album, album artist, year, genre, track/tracks, duration, bitrate, estimated size) into `library.dat` so CUE tracks appear and play directly from Local Library views.
+  - **UI Entry Points**:
+    - Media Library bottom-left **`Library`** button menu -> `Import CUE Playlist to Media Library...` / `Add CUE Tracks to Local Library...`
+    - Media Library **`Playlists`** menu, Main **`File`** menu, and Playlist Editor **`File`** menu
+    - Media Library **`Send to:`** menu (`Add CUE Playlist to Media Library` / `Add CUE Tracks to Local Library`)
+    - Plug-in Settings dialog (`Configure`): direct `"Import CUE Playlist to Media Library..."` button plus checkboxes for `"Auto-add opened CUE files as Media Library playlists"` and `"Also add CUE tracks to Local Library (Audio)"`.
 - **Extended WACUP integration (`src/in_cuesheet.cpp`, `src/dialogs.cpp`)**
   - Exports `winampGetExtendedFileInfoW` (title, artist, album, albumartist, year, genre, track, totaltracks, length, bitrate, srate, nch, bps, replaygain).
   - Exports `winampGetExtendedRead_openW` / `getData` / `setTime` / `close` (compatible with Waveform Seeker, ReplayGain scanner, and Transcoder).

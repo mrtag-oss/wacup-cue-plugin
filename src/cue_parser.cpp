@@ -663,15 +663,53 @@ void ClearCueCache() {
     g_cue_cache.clear();
 }
 
+namespace {
+
+bool ParseHashVirtualCueUri(const wchar_t* input, std::wstring& out_cue_path, int& out_track_number) {
+    // Primary format: "<cue_path>#<NN>.cue" (where <cue_path> ends with ".cue", case-insensitive)
+    if (!input || !input[0]) return false;
+    if (wcsstr(input, L"://") != nullptr) return false;
+    size_t len = wcslen(input);
+    // Minimum: "a.cue#1.cue" (11 chars)
+    if (len < 11) return false;
+    if (_wcsicmp(input + len - 4, L".cue") != 0) return false;
+
+    size_t pos = len - 4;
+    size_t digits_end = pos;
+    while (pos > 0 && input[pos - 1] >= L'0' && input[pos - 1] <= L'9') {
+        --pos;
+    }
+    if (pos == digits_end || pos == 0 || input[pos - 1] != L'#') {
+        return false;
+    }
+    size_t hash_pos = pos - 1;
+    if (hash_pos < 5 || _wcsnicmp(input + hash_pos - 4, L".cue", 4) != 0) {
+        return false;
+    }
+    int trk = 0;
+    std::wstring num_str(input + pos, digits_end - pos);
+    if (!ParseSmallInt(num_str, trk) || trk <= 0) {
+        return false;
+    }
+    out_cue_path.assign(input, hash_pos);
+    out_track_number = trk;
+    return true;
+}
+
+} // namespace
+
 std::wstring MakeCueTrackUri(const std::wstring& cue_path, int track_number) {
     wchar_t num_buf[16];
     wsprintfW(num_buf, L"%02d", track_number);
-    return std::wstring(L"cue://") + num_buf + L"|" + cue_path;
+    return cue_path + L"#" + num_buf + L".cue";
 }
 
 bool IsVirtualCueUri(const wchar_t* fn) {
-    if (!fn) return false;
-    return _wcsnicmp(fn, L"cue://", 6) == 0;
+    if (!fn || !fn[0]) return false;
+    if (_wcsnicmp(fn, L"cue://", 6) == 0) return true;
+    std::wstring dummy_path;
+    int dummy_trk = 0;
+    return ParseHashVirtualCueUri(fn, dummy_path, dummy_trk);
 }
 
 bool IsBareCueFile(const wchar_t* fn) {
@@ -695,11 +733,17 @@ bool ParseCueUri(const wchar_t* input, std::wstring& out_cue_path, int& out_trac
         return false;
     }
 
-    if (IsVirtualCueUri(input)) {
+    // Primary local-path format: C:\path\to\album.cue#01.cue
+    if (ParseHashVirtualCueUri(input, out_cue_path, out_track_number)) {
+        out_is_virtual = true;
+        return true;
+    }
+
+    // Legacy URL formats: cue://01|C:\path\to\album.cue, cue://C:\path\to\album.cue|01, cue://C:\path\to\album.cue#01
+    if (_wcsnicmp(input, L"cue://", 6) == 0) {
         std::wstring body(input + 6);
         size_t pipe = body.find(L'|');
         if (pipe == std::wstring::npos) {
-            // Support "cue://<path>#<nn>" as well
             size_t hash = body.find_last_of(L'#');
             if (hash != std::wstring::npos) {
                 int trk = 0;
@@ -717,14 +761,12 @@ bool ParseCueUri(const wchar_t* input, std::wstring& out_cue_path, int& out_trac
         std::wstring right = body.substr(pipe + 1);
 
         int trk = 0;
-        // Primary format: cue://01|C:\path\to\album.cue
         if (ParseSmallInt(left, trk) && trk > 0 && !right.empty()) {
             out_cue_path = right;
             out_track_number = trk;
             out_is_virtual = true;
             return true;
         }
-        // Alternate format: cue://C:\path\to\album.cue|01
         if (ParseSmallInt(right, trk) && trk > 0 && !left.empty()) {
             out_cue_path = left;
             out_track_number = trk;

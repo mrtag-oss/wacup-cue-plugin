@@ -1,5 +1,6 @@
 #include "../sdk/Winamp/wa_ipc.h"
 #include "../sdk/Winamp/wa_msgids.h"
+#include "../sdk/gen_ml/ml.h"
 
 #include <windows.h>
 #include <cstdio>
@@ -167,8 +168,8 @@ int wmain(int argc, wchar_t** argv) {
     SendMessageW(hwnd, WM_WA_IPC, 0, IPC_WRITEPLAYLIST);
     Sleep(200);
     std::string m3u = ReadFileUtf8(settings_dir + L"\\winamp.m3u8");
-    CHECK(m3u.find("cue://01|") != std::string::npos, "winamp.m3u8 contains cue://01|...");
-    CHECK(m3u.find("cue://20|") != std::string::npos, "winamp.m3u8 contains cue://20|...");
+    CHECK(m3u.find(".cue#01.cue") != std::string::npos, "winamp.m3u8 contains .cue#01.cue");
+    CHECK(m3u.find(".cue#20.cue") != std::string::npos, "winamp.m3u8 contains .cue#20.cue");
     CHECK(m3u.find("Black Betty") != std::string::npos, "winamp.m3u8 contains Track 02 title 'Black Betty'");
 
     // Test folder-drop scenario: clear playlist, enqueue BOTH .flac AND .cue, verify dedup -> 20 tracks!
@@ -189,14 +190,133 @@ int wmain(int argc, wchar_t** argv) {
         SendMessageW(hwnd, WM_WA_IPC, 0, IPC_WRITEPLAYLIST);
         Sleep(200);
         std::string dedup_m3u = ReadFileUtf8(settings_dir + L"\\winamp.m3u8");
-        CHECK(dedup_m3u.find("#EXTINF:102,Lightnin' Washington, Dave Tippin & Group - Gonna Be A Witness For My Lord\r\ncue://08|") != std::string::npos ||
-              dedup_m3u.find("#EXTINF:102,Lightnin' Washington, Dave Tippin & Group - Gonna Be A Witness For My Lord\ncue://08|") != std::string::npos,
-              "Track 08 title/duration strictly aligned with cue://08| after dedup");
-        CHECK(dedup_m3u.find("#EXTINF:163,Lightnin' Washington & Group - Hammer Ring\r\ncue://09|") != std::string::npos ||
-              dedup_m3u.find("#EXTINF:163,Lightnin' Washington & Group - Hammer Ring\ncue://09|") != std::string::npos ||
-              dedup_m3u.find("#EXTINF:162,Lightnin' Washington & Group - Hammer Ring\r\ncue://09|") != std::string::npos ||
-              dedup_m3u.find("#EXTINF:162,Lightnin' Washington & Group - Hammer Ring\ncue://09|") != std::string::npos,
-              "Track 09 title/duration strictly aligned with cue://09| after dedup");
+        size_t p8 = dedup_m3u.find("#EXTINF:102,Lightnin' Washington, Dave Tippin & Group - Gonna Be A Witness For My Lord");
+        bool t8_aligned = false;
+        if (p8 != std::string::npos) {
+            size_t eol = dedup_m3u.find('\n', p8);
+            size_t eol2 = (eol != std::string::npos) ? dedup_m3u.find('\n', eol + 1) : std::string::npos;
+            if (eol != std::string::npos) {
+                std::string next_line = dedup_m3u.substr(eol + 1, eol2 == std::string::npos ? std::string::npos : eol2 - eol - 1);
+                t8_aligned = (next_line.find(".cue#08.cue") != std::string::npos);
+            }
+        }
+        CHECK(t8_aligned, "Track 08 title/duration strictly aligned with .cue#08.cue after dedup");
+
+        size_t p9 = dedup_m3u.find("#EXTINF:163,Lightnin' Washington & Group - Hammer Ring");
+        if (p9 == std::string::npos) p9 = dedup_m3u.find("#EXTINF:162,Lightnin' Washington & Group - Hammer Ring");
+        bool t9_aligned = false;
+        if (p9 != std::string::npos) {
+            size_t eol = dedup_m3u.find('\n', p9);
+            size_t eol2 = (eol != std::string::npos) ? dedup_m3u.find('\n', eol + 1) : std::string::npos;
+            if (eol != std::string::npos) {
+                std::string next_line = dedup_m3u.substr(eol + 1, eol2 == std::string::npos ? std::string::npos : eol2 - eol - 1);
+                t9_aligned = (next_line.find(".cue#09.cue") != std::string::npos);
+            }
+        }
+        CHECK(t9_aligned, "Track 09 title/duration strictly aligned with .cue#09.cue after dedup");
+    }
+
+    // Live 6b: Test importing CUE sheet as a Media Library Playlist + Local Library tracks!
+    std::printf("[Live 6b] Testing CUE -> Media Library Playlist & Local Library import...\n");
+    {
+        Sleep(600); // ensure 400ms ML poll timer has fired
+        COPYDATASTRUCT cds = {};
+        cds.dwData = 0x4355454D; // kCopyDataImportCueToMl ('CUEM')
+        cds.lpData = const_cast<wchar_t*>(cue_file.c_str());
+        cds.cbData = static_cast<DWORD>((cue_file.size() + 1) * sizeof(wchar_t));
+        LRESULT import_res = SendMessageW(hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds));
+        std::printf("  ImportCuePlaylistToMediaLibrary returned: %ld\n", static_cast<long>(import_res));
+        CHECK(import_res == 1, "CUE playlist import into Media Library succeeded");
+
+        Sleep(500);
+        // Inspect Media Library playlists.xml and managed .m3u8 file!
+        std::wstring pl_dir = settings_dir + L"\\Plugins\\ml\\playlists";
+        std::string pl_xml = ReadFileUtf8(pl_dir + L"\\playlists.xml");
+        CHECK(pl_xml.find("Big Brazos") != std::string::npos,
+              "Media Library playlists.xml contains 'Big Brazos' playlist entry");
+        CHECK(pl_xml.find("songs=\"20\"") != std::string::npos,
+              "Media Library playlists.xml records 20 songs");
+
+        // Find the imported .m3u8 file in ml\playlists\ and check its contents
+        bool found_m3u8 = false;
+        std::string managed_m3u8;
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hf = FindFirstFileW((pl_dir + L"\\*.m3u8").c_str(), &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                std::string body = ReadFileUtf8(pl_dir + L"\\" + fd.cFileName);
+                if (body.find(".cue#01.cue") != std::string::npos && body.find(".cue#20.cue") != std::string::npos) {
+                    found_m3u8 = true;
+                    managed_m3u8 = body;
+                    std::printf("  Found managed ML playlist: %ls (%zu bytes)\n", fd.cFileName, body.size());
+                    break;
+                }
+            } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+        }
+        CHECK(found_m3u8, "Managed .m3u8 in Plugins\\ml\\playlists contains .cue#01.cue..#20.cue");
+        CHECK(managed_m3u8.find("Black Betty") != std::string::npos &&
+              managed_m3u8.find("Hammer Ring") != std::string::npos,
+              "Managed ML playlist contains track titles ('Black Betty', 'Hammer Ring')");
+
+        // Verify Local Library database (library.dat) also received all 20 CUE tracks!
+        // WACUP's NDE v2 compresses library.dat with gzip after a 12-byte header ("NDETBLv2" + uint32 uncompressed_len).
+        std::string lib_dat = ReadFileUtf8(settings_dir + L"\\Plugins\\ml\\library.dat");
+        std::string lib_payload = lib_dat;
+        if (lib_dat.size() > 14 && std::memcmp(lib_dat.data(), "NDETBLv2", 8) == 0 &&
+            static_cast<unsigned char>(lib_dat[12]) == 0x1F && static_cast<unsigned char>(lib_dat[13]) == 0x8B) {
+            std::wstring wacup_dir = wacup_exe;
+            size_t slash = wacup_dir.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) wacup_dir.resize(slash);
+            HMODULE hZlib = LoadLibraryExW((wacup_dir + L"\\zlib.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (hZlib) {
+                using gzopen_w_fn = void* (__cdecl*)(const wchar_t*, const char*);
+                using gzread_fn = int (__cdecl*)(void*, void*, unsigned);
+                using gzclose_fn = int (__cdecl*)(void*);
+                auto p_gzopen_w = reinterpret_cast<gzopen_w_fn>(GetProcAddress(hZlib, "gzopen_w"));
+                auto p_gzread = reinterpret_cast<gzread_fn>(GetProcAddress(hZlib, "gzread"));
+                auto p_gzclose = reinterpret_cast<gzclose_fn>(GetProcAddress(hZlib, "gzclose"));
+                if (p_gzopen_w && p_gzread && p_gzclose) {
+                    wchar_t tmp_dir[MAX_PATH] = {};
+                    GetTempPathW(MAX_PATH, tmp_dir);
+                    std::wstring tmp_gz = std::wstring(tmp_dir) + L"wacup_test_lib_dat.gz";
+                    HANDLE hw = CreateFileW(tmp_gz.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (hw != INVALID_HANDLE_VALUE) {
+                        DWORD wr = 0;
+                        WriteFile(hw, lib_dat.data() + 12, static_cast<DWORD>(lib_dat.size() - 12), &wr, nullptr);
+                        CloseHandle(hw);
+                        void* gz = p_gzopen_w(tmp_gz.c_str(), "rb");
+                        if (gz) {
+                            lib_payload.clear();
+                            char chunk[4096];
+                            int n = 0;
+                            while ((n = p_gzread(gz, chunk, sizeof(chunk))) > 0) {
+                                lib_payload.append(chunk, static_cast<size_t>(n));
+                            }
+                            p_gzclose(gz);
+                        }
+                        DeleteFileW(tmp_gz.c_str());
+                    }
+                }
+                FreeLibrary(hZlib);
+            }
+        }
+        auto to_u16 = [](const std::string& s) {
+            std::string u;
+            for (char c : s) { u.push_back(c); u.push_back('\0'); }
+            return u;
+        };
+        bool has_bb = (lib_payload.find("Black Betty") != std::string::npos) ||
+                      (lib_payload.find(to_u16("Black Betty")) != std::string::npos);
+        bool has_hr = (lib_payload.find("Hammer Ring") != std::string::npos) ||
+                      (lib_payload.find(to_u16("Hammer Ring")) != std::string::npos);
+        bool has_t01 = (lib_payload.find(".cue#01.cue") != std::string::npos) ||
+                       (lib_payload.find(to_u16(".cue#01.cue")) != std::string::npos);
+        bool has_t20 = (lib_payload.find(".cue#20.cue") != std::string::npos) ||
+                       (lib_payload.find(to_u16(".cue#20.cue")) != std::string::npos);
+        std::printf("  Local Library library.dat: compressed=%zu bytes, raw=%zu bytes, Black Betty=%d, Hammer Ring=%d, #01.cue=%d, #20.cue=%d\n",
+                    lib_dat.size(), lib_payload.size(), has_bb ? 1 : 0, has_hr ? 1 : 0, has_t01 ? 1 : 0, has_t20 ? 1 : 0);
+        CHECK(has_bb && has_hr && has_t01 && has_t20, "Local Library (library.dat) populated with all 20 CUE tracks");
     }
 
     // Clean shutdown

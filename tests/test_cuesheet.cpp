@@ -185,7 +185,7 @@ void TestUnitParserAndUri() {
     CHECK(sheet.tracks[1].end_frames == -1, "Track 2 end_frames == -1 (EOF)");
 
     std::wstring uri = MakeCueTrackUri(L"C:\\Music\\My Album.cue", 7);
-    CHECK(uri == L"cue://07|C:\\Music\\My Album.cue", "MakeCueTrackUri format");
+    CHECK(uri == L"C:\\Music\\My Album.cue#07.cue", "MakeCueTrackUri format");
     CHECK(IsVirtualCueUri(uri.c_str()), "IsVirtualCueUri true");
     CHECK(!IsBareCueFile(uri.c_str()), "IsBareCueFile false for virtual URI");
     CHECK(IsBareCueFile(L"C:\\Music\\My Album.cue"), "IsBareCueFile true for .cue");
@@ -198,8 +198,11 @@ void TestUnitParserAndUri() {
     CHECK(ParseCueUri(uri.c_str(), parsed_path, trk, is_virt), "ParseCueUri primary format");
     CHECK(is_virt && trk == 7 && parsed_path == L"C:\\Music\\My Album.cue", "ParseCueUri values match");
 
-    CHECK(ParseCueUri(L"cue://C:\\Music\\Alt.cue|12", parsed_path, trk, is_virt), "ParseCueUri alt format");
-    CHECK(is_virt && trk == 12 && parsed_path == L"C:\\Music\\Alt.cue", "ParseCueUri alt values match");
+    CHECK(ParseCueUri(L"cue://07|C:\\Music\\My Album.cue", parsed_path, trk, is_virt), "ParseCueUri legacy cue:// format");
+    CHECK(is_virt && trk == 7 && parsed_path == L"C:\\Music\\My Album.cue", "ParseCueUri legacy values match");
+
+    CHECK(ParseCueUri(L"cue://C:\\Music\\Alt.cue|12", parsed_path, trk, is_virt), "ParseCueUri legacy alt format");
+    CHECK(is_virt && trk == 12 && parsed_path == L"C:\\Music\\Alt.cue", "ParseCueUri legacy alt values match");
 
     std::printf("  Done.\n");
 }

@@ -3,6 +3,7 @@
 #include "cue_parser.h"
 #include "debug_log.h"
 #include "dialogs.h"
+#include "ml_integration.h"
 
 #include "../sdk/Winamp/ipc_pe.h"
 #include "../sdk/Winamp/wa_ipc.h"
@@ -19,12 +20,14 @@ namespace cuesheet {
 namespace {
 
 constexpr UINT WM_APP_EXPAND_CUE = WM_APP + 0x4355;
+constexpr UINT_PTR kTimerPollMl = 0x4355;
 
 HWND g_hwnd_winamp = nullptr;
 WNDPROC g_orig_wndproc = nullptr;
 std::atomic<bool> g_expand_posted{false};
 std::atomic<bool> g_autoplay_requested{false};
 bool g_expanding = false;
+int g_ml_poll_ticks = 0;
 
 HWND GetPlaylistEditorWnd() {
     if (!g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) return nullptr;
@@ -162,6 +165,8 @@ void ExpandCueEntriesInPlaylist(bool force_autoplay) {
         }
     }
 
+    std::vector<std::wstring> expanded_cues;
+
     // Pass 3: Expand each bare .cue entry into its virtual tracks
     int idx = 0;
     while (idx < total) {
@@ -178,6 +183,7 @@ void ExpandCueEntriesInPlaylist(bool force_autoplay) {
             ++idx;
             continue;
         }
+        expanded_cues.push_back(sheet->cue_path);
 
         const bool was_cur = (idx == cur_pos);
         const bool is_last_item = (idx == total - 1);
@@ -244,13 +250,32 @@ void ExpandCueEntriesInPlaylist(bool force_autoplay) {
     }
 
     g_expanding = false;
+
+    if (expanded_any && GetSettings().ml_auto_add_playlist) {
+        for (const auto& cpath : expanded_cues) {
+            ImportCuePlaylistToMediaLibrary(cpath, GetSettings().ml_add_to_local_lib, false, true);
+        }
+    }
 }
 
 LRESULT CALLBACK WinampSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_TIMER && wParam == kTimerPollMl) {
+        PollMediaLibraryReady();
+        if (++g_ml_poll_ticks >= 15 || GetMediaLibraryHwnd() != nullptr) {
+            KillTimer(hwnd, kTimerPollMl);
+        }
+        return 0;
+    }
+
     if (msg == WM_APP_EXPAND_CUE) {
         g_expand_posted.store(false);
         ExpandCueEntriesInPlaylist(wParam != 0);
         return 0;
+    }
+
+    LRESULT ml_res = 0;
+    if (HandleMediaLibraryWindowMessage(hwnd, msg, wParam, lParam, ml_res)) {
+        return ml_res;
     }
 
     if (msg == WM_WA_IPC && lParam == IPC_HOOK_TITLESW) {
@@ -299,11 +324,16 @@ void InstallPlaylistHook(HWND hwnd_winamp) {
         return;
     }
     g_hwnd_winamp = hwnd_winamp;
+    g_ml_poll_ticks = 0;
     g_orig_wndproc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(hwnd_winamp, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WinampSubclassProc)));
+    SetTimer(hwnd_winamp, kTimerPollMl, 400, nullptr);
 }
 
 void UninstallPlaylistHook() {
+    if (g_hwnd_winamp && IsWindow(g_hwnd_winamp)) {
+        KillTimer(g_hwnd_winamp, kTimerPollMl);
+    }
     if (g_hwnd_winamp && g_orig_wndproc && IsWindow(g_hwnd_winamp)) {
         SetWindowLongPtrW(g_hwnd_winamp, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
     }

@@ -1,6 +1,7 @@
 #include "dialogs.h"
 #include "audio_source.h"
 #include "cue_parser.h"
+#include "ml_integration.h"
 
 #include "../sdk/Winamp/wa_ipc.h"
 
@@ -17,6 +18,9 @@ std::wstring g_ini_path;
 constexpr int kCtrlAutoExpand = 1001;
 constexpr int kCtrlRemoveDup = 1002;
 constexpr int kCtrlStopPregap = 1003;
+constexpr int kCtrlMlAutoAdd = 1004;
+constexpr int kCtrlMlAddLocalLib = 1005;
+constexpr int kCtrlImportNow = 1006;
 constexpr int kCtrlInfoEdit = 2001;
 
 std::wstring GetIniPath(HWND hwnd_winamp) {
@@ -118,15 +122,25 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             CheckDlgButton(hwnd, kCtrlAutoExpand, s.auto_expand ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hwnd, kCtrlRemoveDup, s.remove_dup_audio ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hwnd, kCtrlStopPregap, s.stop_at_pregap ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(hwnd, kCtrlMlAutoAdd, s.ml_auto_add_playlist ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(hwnd, kCtrlMlAddLocalLib, s.ml_add_to_local_lib ? BST_CHECKED : BST_UNCHECKED);
             return TRUE;
         }
         case WM_COMMAND: {
             WORD id = LOWORD(wParam);
+            if (id == kCtrlImportNow) {
+                auto& s = GetSettings();
+                s.ml_add_to_local_lib = (IsDlgButtonChecked(hwnd, kCtrlMlAddLocalLib) == BST_CHECKED);
+                PromptImportCuePlaylistToMediaLibrary(hwnd, true, false);
+                return TRUE;
+            }
             if (id == IDOK) {
                 auto& s = GetSettings();
                 s.auto_expand = (IsDlgButtonChecked(hwnd, kCtrlAutoExpand) == BST_CHECKED);
                 s.remove_dup_audio = (IsDlgButtonChecked(hwnd, kCtrlRemoveDup) == BST_CHECKED);
                 s.stop_at_pregap = (IsDlgButtonChecked(hwnd, kCtrlStopPregap) == BST_CHECKED);
+                s.ml_auto_add_playlist = (IsDlgButtonChecked(hwnd, kCtrlMlAutoAdd) == BST_CHECKED);
+                s.ml_add_to_local_lib = (IsDlgButtonChecked(hwnd, kCtrlMlAddLocalLib) == BST_CHECKED);
                 auto* ctx = reinterpret_cast<ConfigDlgCtx*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
                 if (ctx) {
                     SaveSettings(ctx->hwnd_winamp);
@@ -204,6 +218,8 @@ void LoadSettings(HWND hwnd_winamp) {
     g_settings.auto_expand = GetPrivateProfileIntW(L"in_cuesheet", L"auto_expand", 1, ini.c_str()) != 0;
     g_settings.remove_dup_audio = GetPrivateProfileIntW(L"in_cuesheet", L"remove_dup_audio", 1, ini.c_str()) != 0;
     g_settings.stop_at_pregap = GetPrivateProfileIntW(L"in_cuesheet", L"stop_at_pregap", 0, ini.c_str()) != 0;
+    g_settings.ml_auto_add_playlist = GetPrivateProfileIntW(L"in_cuesheet", L"ml_auto_add_playlist", 0, ini.c_str()) != 0;
+    g_settings.ml_add_to_local_lib = GetPrivateProfileIntW(L"in_cuesheet", L"ml_add_to_local_lib", 1, ini.c_str()) != 0;
 }
 
 void SaveSettings(HWND hwnd_winamp) {
@@ -212,25 +228,36 @@ void SaveSettings(HWND hwnd_winamp) {
     WritePrivateProfileStringW(L"in_cuesheet", L"auto_expand", g_settings.auto_expand ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"in_cuesheet", L"remove_dup_audio", g_settings.remove_dup_audio ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"in_cuesheet", L"stop_at_pregap", g_settings.stop_at_pregap ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"in_cuesheet", L"ml_auto_add_playlist", g_settings.ml_auto_add_playlist ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"in_cuesheet", L"ml_add_to_local_lib", g_settings.ml_add_to_local_lib ? L"1" : L"0", ini.c_str());
 }
 
 void ShowConfigDialog(HWND hwnd_parent, HWND hwnd_winamp) {
     MemoryDialogBuilder dlg;
-    dlg.Begin(L"CUE Sheet Input Plug-in Settings", 0, 0, 260, 118, 0);
+    dlg.Begin(L"CUE Sheet Input Plug-in Settings", 0, 0, 276, 170, 0);
     dlg.AddControl(0x0080, kCtrlAutoExpand,
                    L"Automatically expand .cue files into playlist tracks",
-                   10, 12, 240, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+                   10, 10, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
     dlg.AddControl(0x0080, kCtrlRemoveDup,
                    L"Remove duplicate source audio image when expanding .cue",
-                   10, 32, 240, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+                   10, 28, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
     dlg.AddControl(0x0080, kCtrlStopPregap,
                    L"Stop tracks at next track's INDEX 00 (exclude pregap)",
-                   10, 52, 240, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+                   10, 46, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+    dlg.AddControl(0x0080, kCtrlMlAutoAdd,
+                   L"Automatically add opened .cue to Media Library Playlists",
+                   10, 68, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+    dlg.AddControl(0x0080, kCtrlMlAddLocalLib,
+                   L"Also add CUE tracks to Local Library when importing playlist",
+                   10, 86, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+    dlg.AddControl(0x0080, kCtrlImportNow,
+                   L"Import CUE Playlist to Media Library...",
+                   10, 108, 160, 18, BS_PUSHBUTTON | WS_TABSTOP);
     dlg.AddControl(0x0082, 0,
                    L"Uses WACUP libflac.dll (sample-accurate) and loaded in_*.dll decoders.",
-                   10, 74, 240, 12, SS_LEFT);
-    dlg.AddControl(0x0080, IDOK, L"OK", 140, 94, 52, 16, BS_DEFPUSHBUTTON | WS_TABSTOP);
-    dlg.AddControl(0x0080, IDCANCEL, L"Cancel", 198, 94, 52, 16, BS_PUSHBUTTON | WS_TABSTOP);
+                   10, 132, 256, 12, SS_LEFT);
+    dlg.AddControl(0x0080, IDOK, L"OK", 156, 148, 52, 16, BS_DEFPUSHBUTTON | WS_TABSTOP);
+    dlg.AddControl(0x0080, IDCANCEL, L"Cancel", 214, 148, 52, 16, BS_PUSHBUTTON | WS_TABSTOP);
 
     ConfigDlgCtx ctx{hwnd_winamp};
     DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dlg.Data(), hwnd_parent, ConfigDlgProc,

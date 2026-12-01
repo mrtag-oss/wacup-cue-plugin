@@ -20,7 +20,8 @@ function Find-Compiler([string]$TargetArch, [string]$OverridePath) {
         foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
         $cmd = Get-Command i686-w64-mingw32-g++ -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($cmd) { return $cmd.Source }
-    } else {
+    }
+    else {
         $candidates = @(
             "$ScratchBase\x64\w64devkit\bin\g++.exe"
         )
@@ -31,7 +32,7 @@ function Find-Compiler([string]$TargetArch, [string]$OverridePath) {
     throw "$TargetArch g++.exe not found. Pass -GxxX86Path / -GxxX64Path."
 }
 
-function Build-Arch([string]$TargetArch, [string]$GxxPath) {
+function Invoke-ArchBuild([string]$TargetArch, [string]$GxxPath) {
     $ToolchainBin = Split-Path -Parent $GxxPath
     $WindresPath = Join-Path $ToolchainBin "windres.exe"
     $origPath = $env:PATH
@@ -47,6 +48,7 @@ function Build-Arch([string]$TargetArch, [string]$GxxPath) {
             (Join-Path $Root "src\wacup_decoder.cpp"),
             (Join-Path $Root "src\audio_source.cpp"),
             (Join-Path $Root "src\dialogs.cpp"),
+            (Join-Path $Root "src\ml_integration.cpp"),
             (Join-Path $Root "src\playlist_hook.cpp"),
             (Join-Path $Root "src\in_cuesheet.cpp")
         )
@@ -76,7 +78,7 @@ function Build-Arch([string]$TargetArch, [string]$GxxPath) {
         )
 
         $LinkExtra = if ($TargetArch -eq "x86") { @("-Wl,--enable-stdcall-fixup") } else { @() }
-        $DllArgs = @($CommonFlags) + @("-mwindows", "-s", "-shared") + $SrcFiles + $ResArgs + @($DefFile, "-o", $OutDll, "-static", "-static-libgcc", "-static-libstdc++") + $LinkExtra + @("-luser32", "-lkernel32", "-lgdi32", "-lcomctl32", "-lshlwapi")
+        $DllArgs = @($CommonFlags) + @("-mwindows", "-s", "-shared") + $SrcFiles + $ResArgs + @($DefFile, "-o", $OutDll, "-static", "-static-libgcc", "-static-libstdc++") + $LinkExtra + @("-luser32", "-lkernel32", "-lgdi32", "-lcomctl32", "-lcomdlg32", "-lshlwapi")
 
         Write-Host "[$TargetArch] Building WACUP plugin: $OutDll ..."
         & $GxxPath @DllArgs
@@ -105,7 +107,8 @@ function Build-Arch([string]$TargetArch, [string]$GxxPath) {
             if ($LASTEXITCODE -ne 0) { throw "Failed to build $TargetArch test_live_wacup.exe" }
             Write-Host "[$TargetArch] Built: $OutLiveTest ($((Get-Item $OutLiveTest).Length) bytes)"
         }
-    } finally {
+    }
+    finally {
         $env:PATH = $origPath
     }
 }
@@ -113,5 +116,5 @@ function Build-Arch([string]$TargetArch, [string]$GxxPath) {
 $targets = if ($Arch -eq "all") { @("x86", "x64") } else { @($Arch) }
 foreach ($t in $targets) {
     $gxx = if ($t -eq "x86") { Find-Compiler "x86" $GxxX86Path } else { Find-Compiler "x64" $GxxX64Path }
-    Build-Arch $t $gxx
+    Invoke-ArchBuild $t $gxx
 }

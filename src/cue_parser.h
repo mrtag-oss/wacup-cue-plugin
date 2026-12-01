@@ -69,12 +69,15 @@ std::shared_ptr<const CueSheet> GetCachedCueSheet(const std::wstring& cue_path);
 void ClearCueCache();
 
 // Virtual URI helpers.
-// Format: "cue://01|C:\path\to\album.cue" (starts with cue:// AND ends with .cue)
+// Primary format: "C:\path\to\album.cue#01.cue"
+//   - Absolute local path (no "://") so WACUP Local Library (ml_ll) accepts it as local audio
+//   - Ends with ".cue" so Winamp/WACUP extension dispatch routes it to in_cuesheet.dll
 std::wstring MakeCueTrackUri(const std::wstring& cue_path, int track_number);
 
-// Parses either:
-//   - "cue://01|C:\path\to\album.cue"  -> is_virtual=true, track_number=1
-//   - "cue://C:\path\to\album.cue|01"  -> is_virtual=true, track_number=1
+// Parses any of:
+//   - "C:\path\to\album.cue#01.cue"    -> is_virtual=true, track_number=1  (primary)
+//   - "cue://01|C:\path\to\album.cue"  -> is_virtual=true, track_number=1  (legacy)
+//   - "cue://C:\path\to\album.cue|01"  -> is_virtual=true, track_number=1  (legacy)
 //   - "C:\path\to\album.cue"           -> is_virtual=false, track_number=0
 bool ParseCueUri(const wchar_t* input, std::wstring& out_cue_path, int& out_track_number, bool& out_is_virtual);
 

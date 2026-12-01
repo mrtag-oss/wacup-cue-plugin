@@ -7,6 +7,7 @@
 #include "debug_log.h"
 #include "dialogs.h"
 #include "flac_decoder.h"
+#include "ml_integration.h"
 #include "playlist_hook.h"
 #include "wacup_decoder.h"
 
@@ -272,11 +273,13 @@ int __cdecl Init() {
     EnsureLibFlacLoaded();
     LoadSettings(g_mod.hMainWindow);
     InstallPlaylistHook(g_mod.hMainWindow);
+    InitMediaLibraryIntegration(g_mod.hMainWindow, g_mod.hDllInstance);
     return IN_INIT_SUCCESS;
 }
 
 void __cdecl Quit() {
     Stop();
+    ShutdownMediaLibraryIntegration();
     UninstallPlaylistHook();
     ClearCueCache();
 }

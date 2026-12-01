@@ -1,0 +1,45 @@
+#pragma once
+
+#include "cue_parser.h"
+
+#include <windows.h>
+#include <string>
+
+namespace cuesheet {
+
+// Command IDs used in Winamp/WACUP menus (16-bit WM_COMMAND range, collision-free).
+constexpr UINT kCmdImportCueToMlPlaylist = 0xE510;
+constexpr UINT kCmdAddCueToLocalLibrary  = 0xE511;
+
+// Cross-process WM_COPYDATA dwData magic for importing a .cue path (UTF-16LE) into Media Library.
+constexpr ULONG_PTR kCopyDataImportCueToMl = 0x4355454D; // 'CUEM'
+
+// Initialize / shutdown Media Library hooks (safe to call even if Media Library loads lazily).
+void InitMediaLibraryIntegration(HWND hwnd_winamp, HINSTANCE hinst);
+void ShutdownMediaLibraryIntegration();
+
+// Attempt lazy hook registration once Media Library has finished initializing.
+void PollMediaLibraryReady();
+
+// Handle WM_COMMAND / WM_COPYDATA / custom IPC messages forwarded from Winamp's main WndProc.
+// Returns true if the message was handled (with result written to out_result).
+bool HandleMediaLibraryWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT& out_result);
+
+// Returns Media Library HWND if available, else nullptr.
+HWND GetMediaLibraryHwnd();
+
+// Creates a WACUP Media Library playlist (under Playlists) from a .cue file.
+// Optionally also inserts all tracks into Local Library (Audio).
+// If skip_if_duplicate is true and a playlist with the exact same name already exists, skips creating a duplicate.
+bool ImportCuePlaylistToMediaLibrary(const std::wstring& cue_path,
+                                     bool also_add_to_local_library,
+                                     bool show_and_switch,
+                                     bool skip_if_duplicate = false);
+
+// Adds or updates all tracks of a parsed CUE sheet into Media Library -> Local Library.
+bool AddCueTracksToLocalLibrary(const CueSheet& sheet);
+
+// Opens a multi-select file dialog for .cue file(s) and imports them to Media Library.
+void PromptImportCuePlaylistToMediaLibrary(HWND hwnd_parent, bool playlist_and_maybe_db, bool db_only);
+
+} // namespace cuesheet
