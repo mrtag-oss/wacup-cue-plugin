@@ -36,6 +36,10 @@ bool ImportCuePlaylistToMediaLibrary(const std::wstring& cue_path,
                                      bool show_and_switch,
                                      bool skip_if_duplicate = false);
 
+// Auto-imports a .cue into Media Library (skipping duplicates); if Media Library is not yet initialized
+// during WACUP startup, queues it and imports automatically as soon as Media Library becomes ready.
+void QueueAutoImportCueToMediaLibrary(const std::wstring& cue_path);
+
 // Adds or updates all tracks of a parsed CUE sheet into Media Library -> Local Library.
 bool AddCueTracksToLocalLibrary(const CueSheet& sheet);
 

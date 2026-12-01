@@ -9,7 +9,7 @@ struct PluginSettings {
     bool auto_expand = true;
     bool remove_dup_audio = true;
     bool stop_at_pregap = false;
-    bool ml_auto_add_playlist = false;
+    bool ml_auto_add_playlist = true;
     bool ml_add_to_local_lib = true;
 };
 

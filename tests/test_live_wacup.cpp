@@ -216,22 +216,15 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(t9_aligned, "Track 09 title/duration strictly aligned with .cue#09.cue after dedup");
     }
 
-    // Live 6b: Test importing CUE sheet as a Media Library Playlist + Local Library tracks!
-    std::printf("[Live 6b] Testing CUE -> Media Library Playlist & Local Library import...\n");
+    // Live 6b: Verify default-ON automatic CUE -> Media Library Playlist & Local Library import
+    // (triggered automatically by opening .cue in [Live 1], deduplicated on re-drop in [Live 6]!)
+    std::printf("[Live 6b] Verifying automatic default-ON Media Library Playlist & Local Library import...\n");
     {
-        Sleep(600); // ensure 400ms ML poll timer has fired
-        COPYDATASTRUCT cds = {};
-        cds.dwData = 0x4355454D; // kCopyDataImportCueToMl ('CUEM')
-        cds.lpData = const_cast<wchar_t*>(cue_file.c_str());
-        cds.cbData = static_cast<DWORD>((cue_file.size() + 1) * sizeof(wchar_t));
-        LRESULT import_res = SendMessageW(hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds));
-        std::printf("  ImportCuePlaylistToMediaLibrary returned: %ld\n", static_cast<long>(import_res));
-        CHECK(import_res == 1, "CUE playlist import into Media Library succeeded");
-
-        Sleep(500);
-        // Inspect Media Library playlists.xml and managed .m3u8 file!
+        Sleep(600); // ensure 400ms ML poll timer has flushed queued startup auto-imports
         std::wstring pl_dir = settings_dir + L"\\Plugins\\ml\\playlists";
         std::string pl_xml = ReadFileUtf8(pl_dir + L"\\playlists.xml");
+        CHECK(pl_xml.find("playlists=\"1\"") != std::string::npos,
+              "Auto-import created exactly 1 Media Library playlist (no duplicate on re-drop)");
         CHECK(pl_xml.find("Big Brazos") != std::string::npos,
               "Media Library playlists.xml contains 'Big Brazos' playlist entry");
         CHECK(pl_xml.find("songs=\"20\"") != std::string::npos,

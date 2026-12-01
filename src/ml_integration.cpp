@@ -41,6 +41,7 @@ LRESULT g_ipc_lib_get_hmenu = 0;
 LRESULT g_ipc_import_cue_ml = 0;
 
 std::vector<HMENU> g_hooked_menus;
+std::vector<std::wstring> g_pending_auto_imports;
 
 // Unique user32 tokens for ML Send-To items
 constexpr intptr_t kSendToPlaylistToken = 0x43554501;
@@ -479,13 +480,42 @@ void InitMediaLibraryIntegration(HWND hwnd_winamp, HINSTANCE hinst) {
     TryAttachMediaLibrary();
 }
 
+void FlushPendingAutoImports() {
+    if (g_pending_auto_imports.empty()) return;
+    if (!GetMediaLibraryHwnd()) return;
+    std::vector<std::wstring> pending;
+    pending.swap(g_pending_auto_imports);
+    const bool also_db = GetSettings().ml_add_to_local_lib;
+    for (const auto& cue_path : pending) {
+        ImportCuePlaylistToMediaLibrary(cue_path, also_db, false, true);
+    }
+}
+
 void PollMediaLibraryReady() {
     if (!g_menus_installed || !g_orig_ml_wndproc || !g_ml_plugin_registered) {
         TryAttachMediaLibrary();
     }
+    FlushPendingAutoImports();
+}
+
+void QueueAutoImportCueToMediaLibrary(const std::wstring& cue_path) {
+    if (cue_path.empty()) return;
+    if (GetMediaLibraryHwnd() != nullptr) {
+        ImportCuePlaylistToMediaLibrary(cue_path, GetSettings().ml_add_to_local_lib, false, true);
+        return;
+    }
+    std::wstring key = NormalizePathForCompare(cue_path);
+    for (const auto& existing : g_pending_auto_imports) {
+        if (NormalizePathForCompare(existing) == key) {
+            return;
+        }
+    }
+    g_pending_auto_imports.push_back(cue_path);
+    DebugLog(L"Queued auto-import for Media Library (waiting for ML init): %ls", cue_path.c_str());
 }
 
 void ShutdownMediaLibraryIntegration() {
+    g_pending_auto_imports.clear();
     if (g_callwnd_hook) {
         UnhookWindowsHookEx(g_callwnd_hook);
         g_callwnd_hook = nullptr;

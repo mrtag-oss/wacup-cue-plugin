@@ -218,7 +218,7 @@ void LoadSettings(HWND hwnd_winamp) {
     g_settings.auto_expand = GetPrivateProfileIntW(L"in_cuesheet", L"auto_expand", 1, ini.c_str()) != 0;
     g_settings.remove_dup_audio = GetPrivateProfileIntW(L"in_cuesheet", L"remove_dup_audio", 1, ini.c_str()) != 0;
     g_settings.stop_at_pregap = GetPrivateProfileIntW(L"in_cuesheet", L"stop_at_pregap", 0, ini.c_str()) != 0;
-    g_settings.ml_auto_add_playlist = GetPrivateProfileIntW(L"in_cuesheet", L"ml_auto_add_playlist", 0, ini.c_str()) != 0;
+    g_settings.ml_auto_add_playlist = GetPrivateProfileIntW(L"in_cuesheet", L"ml_auto_add_playlist", 1, ini.c_str()) != 0;
     g_settings.ml_add_to_local_lib = GetPrivateProfileIntW(L"in_cuesheet", L"ml_add_to_local_lib", 1, ini.c_str()) != 0;
 }
 

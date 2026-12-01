@@ -253,7 +253,7 @@ void ExpandCueEntriesInPlaylist(bool force_autoplay) {
 
     if (expanded_any && GetSettings().ml_auto_add_playlist) {
         for (const auto& cpath : expanded_cues) {
-            ImportCuePlaylistToMediaLibrary(cpath, GetSettings().ml_add_to_local_lib, false, true);
+            QueueAutoImportCueToMediaLibrary(cpath);
         }
     }
 }
