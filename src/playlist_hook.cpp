@@ -1,0 +1,344 @@
+#include "playlist_hook.h"
+#include "audio_source.h"
+#include "cue_parser.h"
+#include "debug_log.h"
+#include "dialogs.h"
+
+#include "../sdk/Winamp/ipc_pe.h"
+#include "../sdk/Winamp/wa_ipc.h"
+#include "../sdk/Winamp/wa_msgids.h"
+
+#include <atomic>
+#include <cstring>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace cuesheet {
+
+namespace {
+
+constexpr UINT WM_APP_EXPAND_CUE = WM_APP + 0x4355;
+
+HWND g_hwnd_winamp = nullptr;
+WNDPROC g_orig_wndproc = nullptr;
+std::atomic<bool> g_expand_posted{false};
+std::atomic<bool> g_autoplay_requested{false};
+bool g_expanding = false;
+
+HWND GetPlaylistEditorWnd() {
+    if (!g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) return nullptr;
+    HWND pe = reinterpret_cast<HWND>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, IPC_GETWND_PE, IPC_GETWND));
+    if (IsWindow(pe)) return pe;
+    return FindWindowW(L"Winamp PE", nullptr);
+}
+
+bool InsertPlaylistEntryW(HWND hwnd_pe, int index, bool at_end, const std::wstring& uri,
+                          const std::wstring& title, int duration_sec) {
+    // When inserting at the end of the playlist, IPC_ENQUEUEFILEW with enqueueFileWithMetaStructW
+    // supplies filename, title, and length synchronously in one call (no MAX_PATH limit, no async title race).
+    if (at_end && g_hwnd_winamp && IsWindow(g_hwnd_winamp)) {
+        enqueueFileWithMetaStructW ef = {};
+        ef.filename = uri.c_str();
+        ef.title = title.c_str();
+        ef.length = duration_sec;
+        SendMessageW(g_hwnd_winamp, WM_WA_IPC, reinterpret_cast<WPARAM>(&ef), IPC_ENQUEUEFILEW);
+        return true;
+    }
+
+    std::wstring insert_uri = uri;
+
+    // fileinfoW::file has fixed length MAX_PATH (260).
+    // If URI exceeds MAX_PATH-1, try Win32 8.3 short path for the .cue path portion.
+    if (insert_uri.size() >= MAX_PATH) {
+        std::wstring cue_path;
+        int trk = 0;
+        bool is_virt = false;
+        if (ParseCueUri(insert_uri.c_str(), cue_path, trk, is_virt) && is_virt) {
+            wchar_t short_buf[MAX_PATH] = {};
+            DWORD n = GetShortPathNameW(cue_path.c_str(), short_buf, MAX_PATH);
+            if (n > 0 && n < MAX_PATH) {
+                std::wstring shorter = MakeCueTrackUri(short_buf, trk);
+                if (shorter.size() < MAX_PATH) {
+                    insert_uri = shorter;
+                }
+            }
+        }
+    }
+
+    if (insert_uri.size() < MAX_PATH && hwnd_pe && IsWindow(hwnd_pe)) {
+        fileinfoW fi = {};
+        wcsncpy(fi.file, insert_uri.c_str(), MAX_PATH - 1);
+        fi.file[MAX_PATH - 1] = 0;
+        fi.index = index;
+
+        COPYDATASTRUCT cds = {};
+        cds.dwData = IPC_PE_INSERTFILENAMEW;
+        cds.lpData = &fi;
+        cds.cbData = sizeof(fi);
+        SendMessageW(hwnd_pe, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds));
+        return true;
+    }
+
+    if (g_hwnd_winamp && IsWindow(g_hwnd_winamp)) {
+        enqueueFileWithMetaStructW ef = {};
+        ef.filename = uri.c_str();
+        ef.title = title.c_str();
+        ef.length = duration_sec;
+        SendMessageW(g_hwnd_winamp, WM_WA_IPC, reinterpret_cast<WPARAM>(&ef), IPC_ENQUEUEFILEW);
+        return true;
+    }
+    return false;
+}
+
+void ExpandCueEntriesInPlaylist(bool force_autoplay) {
+    DebugLog(L"ExpandCueEntriesInPlaylist(force_autoplay=%d) g_expanding=%d hMain=0x%p",
+             force_autoplay ? 1 : 0, g_expanding ? 1 : 0, g_hwnd_winamp);
+    if (g_expanding || !g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) {
+        return;
+    }
+    if (!GetSettings().auto_expand) {
+        return;
+    }
+
+    HWND hwnd_pe = GetPlaylistEditorWnd();
+    if (!hwnd_pe || !IsWindow(hwnd_pe)) {
+        return;
+    }
+
+    int total = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETLISTLENGTH));
+    if (total <= 0) {
+        return;
+    }
+
+    // Pass 1: Pre-scan for bare .cue entries and collect their referenced audio image files
+    bool has_bare_cue = false;
+    std::unordered_set<std::wstring> referenced_audio_files;
+    for (int i = 0; i < total; ++i) {
+        const wchar_t* fn = reinterpret_cast<const wchar_t*>(
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(i), IPC_GETPLAYLISTFILEW));
+        if (fn && IsBareCueFile(fn)) {
+            auto sheet = GetCachedCueSheet(fn);
+            if (sheet && !sheet->tracks.empty()) {
+                has_bare_cue = true;
+                for (const auto& f : sheet->files) {
+                    referenced_audio_files.insert(NormalizePathForCompare(f));
+                }
+            }
+        }
+    }
+    if (!has_bare_cue) {
+        return;
+    }
+
+    g_expanding = true;
+
+    const int orig_cur_pos = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETLISTPOS));
+    int cur_pos = orig_cur_pos;
+    bool expanded_cur = false;
+    bool expanded_any = false;
+    bool inserted_in_middle = false;
+    int first_expanded_index = -1;
+    const bool stop_pregap = GetSettings().stop_at_pregap;
+
+    // Pass 2: Remove duplicate standalone audio image files FIRST (before inserting expanded tracks)
+    // so playlist indices never shift underneath newly inserted CUE tracks!
+    if (GetSettings().remove_dup_audio && !referenced_audio_files.empty()) {
+        for (int i = total - 1; i >= 0; --i) {
+            const wchar_t* fn = reinterpret_cast<const wchar_t*>(
+                SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(i), IPC_GETPLAYLISTFILEW));
+            if (!fn || IsAnyCueInput(fn)) {
+                continue;
+            }
+            if (referenced_audio_files.count(NormalizePathForCompare(fn)) > 0) {
+                SendMessageW(hwnd_pe, WM_WA_IPC, IPC_PE_DELETEINDEX, static_cast<LPARAM>(i));
+                if (i < cur_pos) {
+                    --cur_pos;
+                } else if (i == cur_pos && cur_pos >= total - 1 && cur_pos > 0) {
+                    --cur_pos;
+                }
+                --total;
+            }
+        }
+    }
+
+    // Pass 3: Expand each bare .cue entry into its virtual tracks
+    int idx = 0;
+    while (idx < total) {
+        const wchar_t* fn = reinterpret_cast<const wchar_t*>(
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(idx), IPC_GETPLAYLISTFILEW));
+        if (!fn || !IsBareCueFile(fn)) {
+            ++idx;
+            continue;
+        }
+
+        std::wstring cue_path(fn);
+        auto sheet = GetCachedCueSheet(cue_path);
+        if (!sheet || sheet->tracks.empty()) {
+            ++idx;
+            continue;
+        }
+
+        const bool was_cur = (idx == cur_pos);
+        const bool is_last_item = (idx == total - 1);
+        const int n_tracks = static_cast<int>(sheet->tracks.size());
+
+        // Delete the bare .cue entry at idx
+        SendMessageW(hwnd_pe, WM_WA_IPC, IPC_PE_DELETEINDEX, static_cast<LPARAM>(idx));
+
+        // Insert expanded virtual tracks
+        for (int t = 0; t < n_tracks; ++t) {
+            const CueTrack& tr = sheet->tracks[static_cast<size_t>(t)];
+            std::wstring uri = MakeCueTrackUri(sheet->cue_path, tr.number);
+            std::wstring disp = FormatTrackDisplayTitle(*sheet, tr);
+            int64_t ms = ComputeTrackDurationMs(*sheet, tr, stop_pregap);
+            int sec = (ms > 0) ? static_cast<int>(ms / 1000) : -1;
+            InsertPlaylistEntryW(hwnd_pe, idx + t, is_last_item, uri, disp, sec);
+        }
+
+        if (!is_last_item) {
+            inserted_in_middle = true;
+        }
+        if (first_expanded_index < 0) {
+            first_expanded_index = idx;
+        }
+
+        total = total - 1 + n_tracks;
+        if (idx < cur_pos) {
+            cur_pos += (n_tracks - 1);
+        } else if (was_cur) {
+            cur_pos = idx;
+            expanded_cur = true;
+        }
+
+        expanded_any = true;
+        idx += n_tracks;
+    }
+
+    if (expanded_any && total > 0) {
+        if (cur_pos < 0) cur_pos = 0;
+        if (cur_pos >= total) cur_pos = total - 1;
+
+        if (inserted_in_middle) {
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_REFRESHPLCACHE);
+        }
+
+        if (expanded_cur || cur_pos != orig_cur_pos) {
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(cur_pos), IPC_SETPLAYLISTPOS);
+        }
+
+        SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_UPDTITLE);
+
+        bool should_play = force_autoplay || g_autoplay_requested.exchange(false);
+        if (should_play) {
+            int play_idx = expanded_cur ? cur_pos
+                                        : ((first_expanded_index >= 0 && first_expanded_index < total)
+                                               ? first_expanded_index
+                                               : cur_pos);
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(play_idx), IPC_SETPLAYLISTPOS);
+            // WINAMP_BUTTON2 starts playback at the current IPC_SETPLAYLISTPOS (unlike IPC_STARTPLAY which resets to 0)
+            SendMessageW(g_hwnd_winamp, WM_COMMAND, MAKEWPARAM(WINAMP_BUTTON2, 0), 0);
+        }
+    } else {
+        g_autoplay_requested.store(false);
+    }
+
+    g_expanding = false;
+}
+
+LRESULT CALLBACK WinampSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_APP_EXPAND_CUE) {
+        g_expand_posted.store(false);
+        ExpandCueEntriesInPlaylist(wParam != 0);
+        return 0;
+    }
+
+    if (msg == WM_WA_IPC && lParam == IPC_HOOK_TITLESW) {
+        auto* ht = reinterpret_cast<waHookTitleStructW*>(wParam);
+        if (ht && ht->filename && IsAnyCueInput(ht->filename)) {
+            std::wstring cue_path;
+            int trk_num = 0;
+            bool is_virt = false;
+            if (ParseCueUri(ht->filename, cue_path, trk_num, is_virt)) {
+                auto sheet = GetCachedCueSheet(cue_path);
+                if (sheet && !sheet->tracks.empty()) {
+                    const CueTrack* tr = (trk_num > 0) ? sheet->FindTrack(trk_num) : &sheet->tracks.front();
+                    if (tr) {
+                        std::wstring title = FormatTrackDisplayTitle(*sheet, *tr);
+                        if (ht->title) {
+                            wcsncpy(ht->title, title.c_str(), 2047);
+                            ht->title[2047] = 0;
+                        }
+                        int64_t ms = ComputeTrackDurationMs(*sheet, *tr, GetSettings().stop_at_pregap);
+                        if (ms >= 0) {
+                            ht->length = static_cast<int>(ms / 1000);
+                        }
+                        ht->force_useformatting = 1;
+                        return TRUE;
+                    }
+                }
+            }
+        }
+    }
+
+    LRESULT ret = CallWindowProcW(g_orig_wndproc, hwnd, msg, wParam, lParam);
+
+    if (msg == WM_WA_IPC && lParam == IPC_PLAYLIST_MODIFIED) {
+        if (!g_expanding && GetSettings().auto_expand) {
+            ScheduleCuePlaylistExpansion(false);
+        }
+    }
+
+    return ret;
+}
+
+} // namespace
+
+void InstallPlaylistHook(HWND hwnd_winamp) {
+    if (!hwnd_winamp || !IsWindow(hwnd_winamp) || g_orig_wndproc) {
+        return;
+    }
+    g_hwnd_winamp = hwnd_winamp;
+    g_orig_wndproc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(hwnd_winamp, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WinampSubclassProc)));
+}
+
+void UninstallPlaylistHook() {
+    if (g_hwnd_winamp && g_orig_wndproc && IsWindow(g_hwnd_winamp)) {
+        SetWindowLongPtrW(g_hwnd_winamp, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_wndproc));
+    }
+    g_orig_wndproc = nullptr;
+    g_hwnd_winamp = nullptr;
+    g_expand_posted.store(false);
+    g_autoplay_requested.store(false);
+}
+
+void ScheduleCuePlaylistExpansion(bool auto_play) {
+    if (auto_play) {
+        g_autoplay_requested.store(true);
+    }
+    if (!g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) {
+        return;
+    }
+    if (!g_expand_posted.exchange(true)) {
+        PostMessageW(g_hwnd_winamp, WM_APP_EXPAND_CUE, auto_play ? 1 : 0, 0);
+    }
+}
+
+bool IsFileInWinampPlaylist(const wchar_t* path) {
+    if (!path || !path[0] || !g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) {
+        return false;
+    }
+    std::wstring target = NormalizePathForCompare(path);
+    int total = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETLISTLENGTH));
+    for (int i = 0; i < total; ++i) {
+        const wchar_t* fn = reinterpret_cast<const wchar_t*>(
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(i), IPC_GETPLAYLISTFILEW));
+        if (fn && NormalizePathForCompare(fn) == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace cuesheet

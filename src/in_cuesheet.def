@@ -1,0 +1,9 @@
+LIBRARY in_cuesheet
+EXPORTS
+    winampGetInModule2
+    winampGetExtendedFileInfoW
+    winampGetExtendedRead_openW
+    winampGetExtendedRead_getData
+    winampGetExtendedRead_setTime
+    winampGetExtendedRead_close
+    winampUninstallPlugin

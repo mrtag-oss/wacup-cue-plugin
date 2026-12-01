@@ -1,0 +1,59 @@
+#pragma once
+
+#include "cue_parser.h"
+#include "flac_decoder.h"
+#include "wacup_decoder.h"
+
+#include <cstdint>
+#include <string>
+
+namespace cuesheet {
+
+// Probes audio format and duration for any supported audio file (FLAC, WAV, or WACUP plugin).
+bool ProbeAudioFile(const std::wstring& path, AudioFormatInfo& out_info);
+
+// Computes exact track duration in milliseconds.
+int64_t ComputeTrackDurationMs(const CueSheet& sheet, const CueTrack& track, bool stop_at_pregap = false);
+
+// Unified audio track reader over FLAC (exact sample-accurate via libflac.dll)
+// or any WACUP-supported format (via loaded in_*.dll winampGetExtendedRead_*).
+class AudioTrackSource {
+public:
+    AudioTrackSource();
+    ~AudioTrackSource();
+
+    AudioTrackSource(const AudioTrackSource&) = delete;
+    AudioTrackSource& operator=(const AudioTrackSource&) = delete;
+
+    bool Open(const CueSheet& sheet, const CueTrack& track, bool stop_at_pregap = false, int preferred_bps = 0);
+    void Close();
+
+    bool IsOpen() const { return mode_ != Mode::None; }
+    bool SeekMs(int64_t track_ms);
+    int ReadPcm(uint8_t* dst, size_t max_bytes, int* killswitch = nullptr);
+
+    uint32_t SampleRate() const { return sample_rate_; }
+    uint32_t Channels() const { return channels_; }
+    uint32_t BitsPerSample() const { return bps_; }
+    int BitrateKbps() const { return bitrate_kbps_; }
+    int64_t DurationMs() const { return duration_ms_; }
+    int64_t TotalTrackSamples() const { return track_samples_; }
+    const std::wstring& CodecName() const { return codec_name_; }
+
+private:
+    enum class Mode { None, Flac, WacupExtended };
+
+    Mode mode_ = Mode::None;
+    FlacTrackDecoder flac_;
+    WacupExtendedDecoder wacup_;
+
+    uint32_t sample_rate_ = 0;
+    uint32_t channels_ = 0;
+    uint32_t bps_ = 16;
+    int bitrate_kbps_ = 0;
+    int64_t duration_ms_ = 0;
+    int64_t track_samples_ = 0;
+    std::wstring codec_name_;
+};
+
+} // namespace cuesheet

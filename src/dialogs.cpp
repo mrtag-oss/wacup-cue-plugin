@@ -1,0 +1,330 @@
+#include "dialogs.h"
+#include "audio_source.h"
+#include "cue_parser.h"
+
+#include "../sdk/Winamp/wa_ipc.h"
+
+#include <sstream>
+#include <vector>
+
+namespace cuesheet {
+
+namespace {
+
+PluginSettings g_settings;
+std::wstring g_ini_path;
+
+constexpr int kCtrlAutoExpand = 1001;
+constexpr int kCtrlRemoveDup = 1002;
+constexpr int kCtrlStopPregap = 1003;
+constexpr int kCtrlInfoEdit = 2001;
+
+std::wstring GetIniPath(HWND hwnd_winamp) {
+    if (!g_ini_path.empty()) return g_ini_path;
+    if (hwnd_winamp && IsWindow(hwnd_winamp)) {
+        const wchar_t* p = reinterpret_cast<const wchar_t*>(
+            SendMessageW(hwnd_winamp, WM_WA_IPC, 0, IPC_GETINIFILEW));
+        if (p && p[0]) {
+            g_ini_path = p;
+            return g_ini_path;
+        }
+    }
+    return L"";
+}
+
+// Helper to build a simple Win32 DLGTEMPLATE in memory (no .rc compiler required).
+class MemoryDialogBuilder {
+public:
+    void Begin(const wchar_t* title, short x, short y, short cx, short cy, DWORD style) {
+        buf_.clear();
+        // DLGTEMPLATE header
+        PushDword(style | DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU);
+        PushDword(0); // exStyle
+        item_count_offset_ = buf_.size();
+        PushWord(0); // cdit (patched later)
+        PushWord(static_cast<WORD>(x));
+        PushWord(static_cast<WORD>(y));
+        PushWord(static_cast<WORD>(cx));
+        PushWord(static_cast<WORD>(cy));
+        PushWord(0); // menu
+        PushWord(0); // class
+        PushString(title);
+        PushWord(9); // font size
+        PushString(L"Segoe UI");
+    }
+
+    void AddControl(WORD atom_class, WORD id, const wchar_t* text,
+                    short x, short y, short cx, short cy, DWORD style, DWORD ex_style = 0) {
+        Align4();
+        PushDword(style | WS_CHILD | WS_VISIBLE);
+        PushDword(ex_style);
+        PushWord(static_cast<WORD>(x));
+        PushWord(static_cast<WORD>(y));
+        PushWord(static_cast<WORD>(cx));
+        PushWord(static_cast<WORD>(cy));
+        PushWord(id);
+        PushWord(0xFFFF);
+        PushWord(atom_class); // 0x0080=Button, 0x0081=Edit, 0x0082=Static
+        PushString(text);
+        PushWord(0); // creation data
+
+        // Increment cdit
+        WORD cur = static_cast<WORD>(buf_[item_count_offset_] | (buf_[item_count_offset_ + 1] << 8));
+        ++cur;
+        buf_[item_count_offset_] = static_cast<uint8_t>(cur & 0xFF);
+        buf_[item_count_offset_ + 1] = static_cast<uint8_t>((cur >> 8) & 0xFF);
+    }
+
+    const DLGTEMPLATE* Data() const {
+        return reinterpret_cast<const DLGTEMPLATE*>(buf_.data());
+    }
+
+private:
+    std::vector<uint8_t> buf_;
+    size_t item_count_offset_ = 0;
+
+    void Align4() {
+        while (buf_.size() % 4 != 0) buf_.push_back(0);
+    }
+    void PushWord(WORD w) {
+        buf_.push_back(static_cast<uint8_t>(w & 0xFF));
+        buf_.push_back(static_cast<uint8_t>((w >> 8) & 0xFF));
+    }
+    void PushDword(DWORD d) {
+        PushWord(static_cast<WORD>(d & 0xFFFF));
+        PushWord(static_cast<WORD>((d >> 16) & 0xFFFF));
+    }
+    void PushString(const wchar_t* s) {
+        if (!s) {
+            PushWord(0);
+            return;
+        }
+        while (*s) {
+            PushWord(static_cast<WORD>(*s++));
+        }
+        PushWord(0);
+    }
+};
+
+struct ConfigDlgCtx {
+    HWND hwnd_winamp = nullptr;
+};
+
+INT_PTR CALLBACK ConfigDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_INITDIALOG: {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, lParam);
+            const auto& s = GetSettings();
+            CheckDlgButton(hwnd, kCtrlAutoExpand, s.auto_expand ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(hwnd, kCtrlRemoveDup, s.remove_dup_audio ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(hwnd, kCtrlStopPregap, s.stop_at_pregap ? BST_CHECKED : BST_UNCHECKED);
+            return TRUE;
+        }
+        case WM_COMMAND: {
+            WORD id = LOWORD(wParam);
+            if (id == IDOK) {
+                auto& s = GetSettings();
+                s.auto_expand = (IsDlgButtonChecked(hwnd, kCtrlAutoExpand) == BST_CHECKED);
+                s.remove_dup_audio = (IsDlgButtonChecked(hwnd, kCtrlRemoveDup) == BST_CHECKED);
+                s.stop_at_pregap = (IsDlgButtonChecked(hwnd, kCtrlStopPregap) == BST_CHECKED);
+                auto* ctx = reinterpret_cast<ConfigDlgCtx*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                if (ctx) {
+                    SaveSettings(ctx->hwnd_winamp);
+                }
+                EndDialog(hwnd, IDOK);
+                return TRUE;
+            }
+            if (id == IDCANCEL) {
+                EndDialog(hwnd, IDCANCEL);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            EndDialog(hwnd, IDCANCEL);
+            return TRUE;
+    }
+    return FALSE;
+}
+
+INT_PTR CALLBACK InfoDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_INITDIALOG: {
+            const wchar_t* text = reinterpret_cast<const wchar_t*>(lParam);
+            if (text) {
+                SetDlgItemTextW(hwnd, kCtrlInfoEdit, text);
+            }
+            return TRUE;
+        }
+        case WM_COMMAND: {
+            WORD id = LOWORD(wParam);
+            if (id == IDOK || id == IDCANCEL) {
+                EndDialog(hwnd, id);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            EndDialog(hwnd, IDCANCEL);
+            return TRUE;
+    }
+    return FALSE;
+}
+
+std::wstring FormatMsTime(int64_t ms) {
+    if (ms < 0) return L"Unknown";
+    int64_t total_sec = (ms + 500) / 1000;
+    int64_t mm = total_sec / 60;
+    int64_t ss = total_sec % 60;
+    wchar_t buf[32];
+    wsprintfW(buf, L"%02d:%02d", static_cast<int>(mm), static_cast<int>(ss));
+    return buf;
+}
+
+std::wstring FormatCueFrames(int64_t frames) {
+    if (frames < 0) return L"End of file";
+    int64_t ff = frames % kCueFramesPerSecond;
+    int64_t total_sec = frames / kCueFramesPerSecond;
+    int64_t ss = total_sec % 60;
+    int64_t mm = total_sec / 60;
+    wchar_t buf[32];
+    wsprintfW(buf, L"%02d:%02d.%02d", static_cast<int>(mm), static_cast<int>(ss), static_cast<int>(ff));
+    return buf;
+}
+
+} // namespace
+
+PluginSettings& GetSettings() {
+    return g_settings;
+}
+
+void LoadSettings(HWND hwnd_winamp) {
+    std::wstring ini = GetIniPath(hwnd_winamp);
+    if (ini.empty()) return;
+    g_settings.auto_expand = GetPrivateProfileIntW(L"in_cuesheet", L"auto_expand", 1, ini.c_str()) != 0;
+    g_settings.remove_dup_audio = GetPrivateProfileIntW(L"in_cuesheet", L"remove_dup_audio", 1, ini.c_str()) != 0;
+    g_settings.stop_at_pregap = GetPrivateProfileIntW(L"in_cuesheet", L"stop_at_pregap", 0, ini.c_str()) != 0;
+}
+
+void SaveSettings(HWND hwnd_winamp) {
+    std::wstring ini = GetIniPath(hwnd_winamp);
+    if (ini.empty()) return;
+    WritePrivateProfileStringW(L"in_cuesheet", L"auto_expand", g_settings.auto_expand ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"in_cuesheet", L"remove_dup_audio", g_settings.remove_dup_audio ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"in_cuesheet", L"stop_at_pregap", g_settings.stop_at_pregap ? L"1" : L"0", ini.c_str());
+}
+
+void ShowConfigDialog(HWND hwnd_parent, HWND hwnd_winamp) {
+    MemoryDialogBuilder dlg;
+    dlg.Begin(L"CUE Sheet Input Plug-in Settings", 0, 0, 260, 118, 0);
+    dlg.AddControl(0x0080, kCtrlAutoExpand,
+                   L"Automatically expand .cue files into playlist tracks",
+                   10, 12, 240, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+    dlg.AddControl(0x0080, kCtrlRemoveDup,
+                   L"Remove duplicate source audio image when expanding .cue",
+                   10, 32, 240, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+    dlg.AddControl(0x0080, kCtrlStopPregap,
+                   L"Stop tracks at next track's INDEX 00 (exclude pregap)",
+                   10, 52, 240, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+    dlg.AddControl(0x0082, 0,
+                   L"Uses WACUP libflac.dll (sample-accurate) and loaded in_*.dll decoders.",
+                   10, 74, 240, 12, SS_LEFT);
+    dlg.AddControl(0x0080, IDOK, L"OK", 140, 94, 52, 16, BS_DEFPUSHBUTTON | WS_TABSTOP);
+    dlg.AddControl(0x0080, IDCANCEL, L"Cancel", 198, 94, 52, 16, BS_PUSHBUTTON | WS_TABSTOP);
+
+    ConfigDlgCtx ctx{hwnd_winamp};
+    DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dlg.Data(), hwnd_parent, ConfigDlgProc,
+                            reinterpret_cast<LPARAM>(&ctx));
+}
+
+void ShowAboutDialog(HWND hwnd_parent) {
+    MessageBoxW(
+        hwnd_parent,
+#ifdef _WIN64
+        L"CUE Sheet Input Plug-in for WACUP (in_cuesheet.dll, x64) v1.0\r\n\r\n"
+#else
+        L"CUE Sheet Input Plug-in for WACUP (in_cuesheet.dll, x86) v1.0\r\n\r\n"
+#endif
+        L"Features:\r\n"
+        L" - Native .cue sheet parsing (UTF-8 / UTF-16 / ANSI)\r\n"
+        L" - Automatic playlist expansion into individual tracks\r\n"
+        L" - Sample-accurate FLAC decoding & seeking via WACUP libflac.dll\r\n"
+        L" - Universal audio format support (APE, WV, WAV, MP3, OGG, Opus, M4A, TTA, MPC)\r\n"
+        L"   via WACUP input plug-ins (winampGetExtendedRead_*)\r\n"
+        L" - Full ExtendedFileInfoW metadata & ExtendedRead support\r\n",
+        L"About CUE Sheet Input Plug-in",
+        MB_OK | MB_ICONINFORMATION);
+}
+
+void ShowTrackInfoDialog(HWND hwnd_parent, const wchar_t* filename) {
+    std::wstring cue_path;
+    int track_num = 0;
+    bool is_virtual = false;
+    if (!ParseCueUri(filename, cue_path, track_num, is_virtual)) {
+        return;
+    }
+
+    auto sheet = GetCachedCueSheet(cue_path);
+    if (!sheet || sheet->tracks.empty()) {
+        MessageBoxW(hwnd_parent, L"Could not parse CUE sheet file.", L"CUE Sheet Info", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    const CueTrack* track = (track_num > 0) ? sheet->FindTrack(track_num) : &sheet->tracks.front();
+    if (!track) track = &sheet->tracks.front();
+
+    AudioFormatInfo fmt;
+    bool has_fmt = ProbeAudioFile(track->audio_file, fmt);
+    int64_t dur_ms = ComputeTrackDurationMs(*sheet, *track, GetSettings().stop_at_pregap);
+
+    std::wostringstream ss;
+    ss << L"Track:         " << track->number << L" / " << sheet->tracks.size() << L"\r\n";
+    ss << L"Title:         " << track->title << L"\r\n";
+    ss << L"Performer:     " << track->performer << L"\r\n";
+    ss << L"Album:         " << sheet->title << L"\r\n";
+    if (!sheet->album_artist.empty()) ss << L"Album Artist:  " << sheet->album_artist << L"\r\n";
+    if (!track->date.empty()) ss << L"Year/Date:     " << track->date << L"\r\n";
+    if (!track->genre.empty()) ss << L"Genre:         " << track->genre << L"\r\n";
+    if (!sheet->discid.empty()) ss << L"Disc ID:       " << sheet->discid << L"\r\n";
+    if (!track->comment.empty()) ss << L"Comment:       " << track->comment << L"\r\n";
+    ss << L"\r\n";
+    ss << L"Start (IDX 01):" << L" " << FormatCueFrames(track->index01_frames) << L"\r\n";
+    if (track->index00_frames >= 0) {
+        ss << L"Pregap (IDX00):" << L" " << FormatCueFrames(track->index00_frames) << L"\r\n";
+    }
+    int64_t eff_end = GetSettings().stop_at_pregap ? track->end_frames_excl_pregap : track->end_frames;
+    ss << L"End:           " << FormatCueFrames(eff_end) << L"\r\n";
+    ss << L"Duration:      " << FormatMsTime(dur_ms) << L"\r\n";
+    if (has_fmt) {
+        ss << L"Audio Format:  " << fmt.codec_name << L", " << fmt.sample_rate << L" Hz, "
+           << fmt.bits_per_sample << L"-bit, " << fmt.channels << L" ch";
+        if (fmt.bitrate_kbps > 0) ss << L", ~" << fmt.bitrate_kbps << L" kbps";
+        ss << L"\r\n";
+    }
+    ss << L"\r\n";
+    ss << L"CUE File:      " << sheet->cue_path << L"\r\n";
+    ss << L"Source Audio:  " << track->audio_file << L"\r\n";
+    ss << L"\r\n--- All Tracks in CUE Sheet ---\r\n";
+    for (const auto& t : sheet->tracks) {
+        int64_t t_ms = ComputeTrackDurationMs(*sheet, t, GetSettings().stop_at_pregap);
+        wchar_t num[16];
+        wsprintfW(num, L"%02d", t.number);
+        ss << (t.number == track->number ? L"> " : L"  ")
+           << num << L". " << FormatTrackDisplayTitle(*sheet, t)
+           << L"  [" << FormatMsTime(t_ms) << L"]\r\n";
+    }
+
+    std::wstring info_text = ss.str();
+
+    MemoryDialogBuilder dlg;
+    dlg.Begin(L"CUE Track Information", 0, 0, 320, 230, 0);
+    dlg.AddControl(0x0081, kCtrlInfoEdit, L"", 8, 8, 304, 196,
+                   ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL | WS_VSCROLL | WS_HSCROLL | WS_BORDER,
+                   WS_EX_CLIENTEDGE);
+    dlg.AddControl(0x0080, IDOK, L"Close", 256, 208, 56, 16, BS_DEFPUSHBUTTON | WS_TABSTOP);
+
+    DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dlg.Data(), hwnd_parent, InfoDlgProc,
+                            reinterpret_cast<LPARAM>(info_text.c_str()));
+}
+
+} // namespace cuesheet

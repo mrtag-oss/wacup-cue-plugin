@@ -1,0 +1,117 @@
+param(
+    [ValidateSet("all", "x86", "x64")]
+    [string]$Arch = "all",
+    [string]$GxxX86Path = "",
+    [string]$GxxX64Path = "",
+    [switch]$SkipTests
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+function Find-Compiler([string]$TargetArch, [string]$OverridePath) {
+    if ($OverridePath -and (Test-Path $OverridePath)) { return $OverridePath }
+
+    $ScratchBase = "C:\Users\selen\.gemini\antigravity\brain\b29d0f63-40a4-4292-b123-99a0560a4c97\scratch\toolchain"
+    if ($TargetArch -eq "x86") {
+        $candidates = @(
+            "$ScratchBase\w64devkit\bin\g++.exe"
+        )
+        foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
+        $cmd = Get-Command i686-w64-mingw32-g++ -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { return $cmd.Source }
+    } else {
+        $candidates = @(
+            "$ScratchBase\x64\w64devkit\bin\g++.exe"
+        )
+        foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
+        $cmd = Get-Command x86_64-w64-mingw32-g++ -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { return $cmd.Source }
+    }
+    throw "$TargetArch g++.exe not found. Pass -GxxX86Path / -GxxX64Path."
+}
+
+function Build-Arch([string]$TargetArch, [string]$GxxPath) {
+    $ToolchainBin = Split-Path -Parent $GxxPath
+    $WindresPath = Join-Path $ToolchainBin "windres.exe"
+    $origPath = $env:PATH
+    $env:PATH = "$ToolchainBin;$origPath"
+
+    try {
+        $BuildDir = Join-Path $Root "build\$TargetArch"
+        New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+
+        $SrcFiles = @(
+            (Join-Path $Root "src\cue_parser.cpp"),
+            (Join-Path $Root "src\flac_decoder.cpp"),
+            (Join-Path $Root "src\wacup_decoder.cpp"),
+            (Join-Path $Root "src\audio_source.cpp"),
+            (Join-Path $Root "src\dialogs.cpp"),
+            (Join-Path $Root "src\playlist_hook.cpp"),
+            (Join-Path $Root "src\in_cuesheet.cpp")
+        )
+        $DefFile = Join-Path $Root "src\in_cuesheet.def"
+        $RcFile = Join-Path $Root "src\in_cuesheet.rc"
+        $ResObj = Join-Path $BuildDir "in_cuesheet_res.o"
+        $OutDll = Join-Path $BuildDir "in_cuesheet.dll"
+        $MFlag = if ($TargetArch -eq "x64") { "-m64" } else { "-m32" }
+
+        $ResArgs = @()
+        if ((Test-Path $RcFile) -and (Test-Path $WindresPath)) {
+            $WinTarget = if ($TargetArch -eq "x64") { "pe-x86-64" } else { "pe-i386" }
+            & $WindresPath -F $WinTarget -O coff $RcFile $ResObj
+            if ($LASTEXITCODE -ne 0) { throw "Failed to compile resources for $TargetArch" }
+            $ResArgs = @($ResObj)
+        }
+
+        $CommonFlags = @(
+            $MFlag,
+            "-std=c++17",
+            "-O2",
+            "-Wall", "-Wextra",
+            "-Wno-unknown-pragmas", "-Wno-comment", "-Wno-cast-function-type",
+            "-DUNICODE", "-D_UNICODE", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+            "-I$Root",
+            "-I$(Join-Path $Root 'sdk\Winamp')"
+        )
+
+        $LinkExtra = if ($TargetArch -eq "x86") { @("-Wl,--enable-stdcall-fixup") } else { @() }
+        $DllArgs = @($CommonFlags) + @("-mwindows", "-s", "-shared") + $SrcFiles + $ResArgs + @($DefFile, "-o", $OutDll, "-static", "-static-libgcc", "-static-libstdc++") + $LinkExtra + @("-luser32", "-lkernel32", "-lgdi32", "-lcomctl32", "-lshlwapi")
+
+        Write-Host "[$TargetArch] Building WACUP plugin: $OutDll ..."
+        & $GxxPath @DllArgs
+        if ($LASTEXITCODE -ne 0) { throw "Failed to build $TargetArch in_cuesheet.dll" }
+        Write-Host "[$TargetArch] Built: $OutDll ($((Get-Item $OutDll).Length) bytes)"
+
+        if (-not $SkipTests) {
+            $TestSrc = @(
+                (Join-Path $Root "src\cue_parser.cpp"),
+                (Join-Path $Root "src\flac_decoder.cpp"),
+                (Join-Path $Root "src\wacup_decoder.cpp"),
+                (Join-Path $Root "src\audio_source.cpp"),
+                (Join-Path $Root "tests\test_cuesheet.cpp")
+            )
+            $OutTest = Join-Path $BuildDir "test_cuesheet.exe"
+            $TestArgs = @($CommonFlags) + @("-municode") + $TestSrc + @("-o", $OutTest, "-static", "-static-libgcc", "-static-libstdc++", "-luser32", "-lkernel32")
+            Write-Host "[$TargetArch] Building test suite: $OutTest ..."
+            & $GxxPath @TestArgs
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build $TargetArch test_cuesheet.exe" }
+            Write-Host "[$TargetArch] Built: $OutTest ($((Get-Item $OutTest).Length) bytes)"
+
+            $OutLiveTest = Join-Path $BuildDir "test_live_wacup.exe"
+            $LiveArgs = @($CommonFlags) + @("-municode", (Join-Path $Root "tests\test_live_wacup.cpp"), "-o", $OutLiveTest, "-static", "-static-libgcc", "-static-libstdc++", "-luser32", "-lkernel32")
+            Write-Host "[$TargetArch] Building live WACUP test harness: $OutLiveTest ..."
+            & $GxxPath @LiveArgs
+            if ($LASTEXITCODE -ne 0) { throw "Failed to build $TargetArch test_live_wacup.exe" }
+            Write-Host "[$TargetArch] Built: $OutLiveTest ($((Get-Item $OutLiveTest).Length) bytes)"
+        }
+    } finally {
+        $env:PATH = $origPath
+    }
+}
+
+$targets = if ($Arch -eq "all") { @("x86", "x64") } else { @($Arch) }
+foreach ($t in $targets) {
+    $gxx = if ($t -eq "x86") { Find-Compiler "x86" $GxxX86Path } else { Find-Compiler "x64" $GxxX64Path }
+    Build-Arch $t $gxx
+}

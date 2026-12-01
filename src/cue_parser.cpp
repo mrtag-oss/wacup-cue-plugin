@@ -1,0 +1,761 @@
+#include "cue_parser.h"
+
+#include <windows.h>
+#include <algorithm>
+#include <cwctype>
+#include <mutex>
+#include <unordered_map>
+
+namespace cuesheet {
+
+namespace {
+
+std::wstring TrimWhitespace(const std::wstring& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == L' ' || s[start] == L'\t' || s[start] == L'\r' || s[start] == L'\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == L' ' || s[end - 1] == L'\t' || s[end - 1] == L'\r' || s[end - 1] == L'\n')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+std::wstring ToUpperAscii(const std::wstring& s) {
+    std::wstring out = s;
+    for (wchar_t& ch : out) {
+        if (ch >= L'a' && ch <= L'z') {
+            ch = static_cast<wchar_t>(ch - L'a' + L'A');
+        }
+    }
+    return out;
+}
+
+std::wstring ToLowerAscii(const std::wstring& s) {
+    std::wstring out = s;
+    for (wchar_t& ch : out) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    return out;
+}
+
+// Reads the next token from line starting at pos.
+// If quoted ("..."), returns exact content inside quotes (preserving spaces).
+// Otherwise reads up to next whitespace.
+bool ReadCueToken(const std::wstring& line, size_t& pos, std::wstring& out) {
+    out.clear();
+    const size_t n = line.size();
+    while (pos < n && (line[pos] == L' ' || line[pos] == L'\t')) {
+        ++pos;
+    }
+    if (pos >= n) {
+        return false;
+    }
+    if (line[pos] == L'"') {
+        ++pos;
+        size_t start = pos;
+        while (pos < n && line[pos] != L'"') {
+            ++pos;
+        }
+        out = line.substr(start, pos - start);
+        if (pos < n && line[pos] == L'"') {
+            ++pos;
+        }
+        return true;
+    } else {
+        size_t start = pos;
+        while (pos < n && line[pos] != L' ' && line[pos] != L'\t') {
+            ++pos;
+        }
+        out = line.substr(start, pos - start);
+        return true;
+    }
+}
+
+// Reads the remainder of the line as a value (unquoting if wrapped in quotes).
+std::wstring ReadCueRest(const std::wstring& line, size_t pos) {
+    std::wstring rest = TrimWhitespace(line.substr(pos));
+    if (rest.size() >= 2 && rest.front() == L'"' && rest.back() == L'"') {
+        return rest.substr(1, rest.size() - 2);
+    }
+    return rest;
+}
+
+// Parses MM:SS:FF (75 frames/sec). Minutes may exceed 99 for long recordings.
+bool ParseCueTimestamp(const std::wstring& s, int64_t& out_frames) {
+    size_t c1 = s.find(L':');
+    if (c1 == std::wstring::npos) return false;
+    size_t c2 = s.find(L':', c1 + 1);
+    if (c2 == std::wstring::npos) return false;
+
+    auto parse_nonneg = [](const std::wstring& part, int64_t& val) -> bool {
+        if (part.empty()) return false;
+        int64_t acc = 0;
+        for (wchar_t ch : part) {
+            if (ch < L'0' || ch > L'9') return false;
+            acc = acc * 10 + (ch - L'0');
+            if (acc > 100000000LL) return false;
+        }
+        val = acc;
+        return true;
+    };
+
+    int64_t mm = 0, ss = 0, ff = 0;
+    if (!parse_nonneg(s.substr(0, c1), mm)) return false;
+    if (!parse_nonneg(s.substr(c1 + 1, c2 - c1 - 1), ss)) return false;
+    if (!parse_nonneg(s.substr(c2 + 1), ff)) return false;
+    if (ss >= 60 || ff >= kCueFramesPerSecond) return false;
+
+    out_frames = (mm * 60 + ss) * kCueFramesPerSecond + ff;
+    return true;
+}
+
+bool ParseSmallInt(const std::wstring& s, int& out_val) {
+    if (s.empty()) return false;
+    int acc = 0;
+    for (wchar_t ch : s) {
+        if (ch < L'0' || ch > L'9') return false;
+        acc = acc * 10 + (ch - L'0');
+        if (acc > 9999) return false;
+    }
+    out_val = acc;
+    return true;
+}
+
+bool IsAbsolutePath(const std::wstring& p) {
+    if (p.size() >= 2 && p[1] == L':') return true;
+    if (p.size() >= 2 && ((p[0] == L'\\' && p[1] == L'\\') || (p[0] == L'/' && p[1] == L'/'))) return true;
+    return false;
+}
+
+std::wstring JoinPath(const std::wstring& dir, const std::wstring& rel) {
+    if (dir.empty()) return rel;
+    if (rel.empty()) return dir;
+    wchar_t last = dir.back();
+    if (last == L'\\' || last == L'/') {
+        return dir + rel;
+    }
+    return dir + L'\\' + rel;
+}
+
+std::wstring StripExtension(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    size_t dot = path.find_last_of(L'.');
+    if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash)) {
+        return path.substr(0, dot);
+    }
+    return path;
+}
+
+std::wstring ResolveAudioFilePath(const std::wstring& cue_path, const std::wstring& raw_file) {
+    std::wstring cue_dir = GetDirectoryOfPath(cue_path);
+    std::wstring candidate = IsAbsolutePath(raw_file) ? raw_file : JoinPath(cue_dir, raw_file);
+
+    // Replace forward slashes with backslashes for Win32 consistency
+    std::replace(candidate.begin(), candidate.end(), L'/', L'\\');
+    if (FileExistsW(candidate)) {
+        return candidate;
+    }
+
+    // If raw_file was an absolute path from another machine, try just its filename in cue_dir
+    std::wstring base_name = GetFileNameOfPath(raw_file);
+    std::wstring local_candidate = JoinPath(cue_dir, base_name);
+    if (FileExistsW(local_candidate)) {
+        return local_candidate;
+    }
+
+    // Common real-world case: CUE references "Album.wav" after compression to .flac/.ape/.wv/.mp3/etc.
+    static const wchar_t* kAudioExts[] = {
+        L".flac", L".wv", L".ape", L".wav", L".mp3", L".tta",
+        L".m4a",  L".ogg", L".opus", L".mpc", L".aiff", L".aif",
+        L".shn",  L".dsf", L".dff", L".wma"
+    };
+
+    std::wstring stem = StripExtension(local_candidate);
+    for (const wchar_t* ext : kAudioExts) {
+        std::wstring alt = stem + ext;
+        if (FileExistsW(alt)) {
+            return alt;
+        }
+    }
+
+    // Fallback: try <cue_filename_stem>.<ext> in cue_dir
+    std::wstring cue_stem = StripExtension(cue_path);
+    for (const wchar_t* ext : kAudioExts) {
+        std::wstring alt = cue_stem + ext;
+        if (FileExistsW(alt)) {
+            return alt;
+        }
+    }
+
+    // Return primary candidate even if missing so callers can report the expected path
+    return candidate;
+}
+
+bool DecodeBytesToWide(const std::vector<uint8_t>& bytes, std::wstring& out) {
+    out.clear();
+    if (bytes.empty()) {
+        return true;
+    }
+
+    // UTF-16 LE BOM
+    if (bytes.size() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+        size_t count = (bytes.size() - 2) / 2;
+        out.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            out[i] = static_cast<wchar_t>(bytes[2 + i * 2] | (bytes[2 + i * 2 + 1] << 8));
+        }
+        return true;
+    }
+
+    // UTF-16 BE BOM
+    if (bytes.size() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+        size_t count = (bytes.size() - 2) / 2;
+        out.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            out[i] = static_cast<wchar_t>((bytes[2 + i * 2] << 8) | bytes[2 + i * 2 + 1]);
+        }
+        return true;
+    }
+
+    size_t offset = 0;
+    bool has_utf8_bom = (bytes.size() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF);
+    if (has_utf8_bom) {
+        offset = 3;
+    }
+
+    const char* data = reinterpret_cast<const char*>(bytes.data() + offset);
+    int len = static_cast<int>(bytes.size() - offset);
+    if (len <= 0) {
+        return true;
+    }
+
+    // Try strict UTF-8 first
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, len, nullptr, 0);
+    if (wlen > 0) {
+        out.resize(static_cast<size_t>(wlen));
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, len, &out[0], wlen);
+        return true;
+    }
+
+    // Fall back to system ANSI code page (e.g. Windows-1251 / Windows-1252)
+    wlen = MultiByteToWideChar(CP_ACP, 0, data, len, nullptr, 0);
+    if (wlen <= 0) {
+        return false;
+    }
+    out.resize(static_cast<size_t>(wlen));
+    MultiByteToWideChar(CP_ACP, 0, data, len, &out[0], wlen);
+    return true;
+}
+
+bool GetFileStatW(const std::wstring& path, uint64_t& out_mtime, uint64_t& out_size) {
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        return false;
+    }
+    out_mtime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    out_size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+               static_cast<uint64_t>(fad.nFileSizeLow);
+    return true;
+}
+
+std::mutex g_cache_mutex;
+std::unordered_map<std::wstring, std::shared_ptr<const CueSheet>> g_cue_cache;
+
+} // namespace
+
+const CueTrack* CueSheet::FindTrack(int track_number) const {
+    for (const auto& t : tracks) {
+        if (t.number == track_number) {
+            return &t;
+        }
+    }
+    return nullptr;
+}
+
+bool FileExistsW(const std::wstring& path) {
+    if (path.empty()) return false;
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+std::wstring GetDirectoryOfPath(const std::wstring& path) {
+    size_t pos = path.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) {
+        return L"";
+    }
+    return path.substr(0, pos);
+}
+
+std::wstring GetFileNameOfPath(const std::wstring& path) {
+    size_t pos = path.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) {
+        return path;
+    }
+    return path.substr(pos + 1);
+}
+
+std::wstring GetFileExtensionLower(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) {
+        return L"";
+    }
+    return ToLowerAscii(path.substr(dot + 1));
+}
+
+std::wstring NormalizePathForCompare(const std::wstring& path) {
+    wchar_t buf[4096];
+    DWORD n = GetFullPathNameW(path.c_str(), 4096, buf, nullptr);
+    std::wstring res = (n > 0 && n < 4096) ? std::wstring(buf, n) : path;
+    for (wchar_t& ch : res) {
+        if (ch == L'/') ch = L'\\';
+        ch = static_cast<wchar_t>(towlower(ch));
+    }
+    return res;
+}
+
+bool PathsEqualInsensitive(const std::wstring& a, const std::wstring& b) {
+    return NormalizePathForCompare(a) == NormalizePathForCompare(b);
+}
+
+int64_t CueFramesToMs(int64_t frames) {
+    if (frames <= 0) return 0;
+    return (frames * 1000LL + (kCueFramesPerSecond / 2)) / kCueFramesPerSecond;
+}
+
+int64_t CueFramesToSamples(int64_t frames, uint32_t sample_rate) {
+    if (frames <= 0 || sample_rate == 0) return 0;
+    // Exact for 44100 Hz: 44100 / 75 = 588 samples/frame.
+    // Using rounded integer math handles 48000 / 96000 Hz cleanly too.
+    return (frames * static_cast<int64_t>(sample_rate) + (kCueFramesPerSecond / 2)) / kCueFramesPerSecond;
+}
+
+int64_t SamplesToMs(int64_t samples, uint32_t sample_rate) {
+    if (samples <= 0 || sample_rate == 0) return 0;
+    return (samples * 1000LL + static_cast<int64_t>(sample_rate) / 2) / static_cast<int64_t>(sample_rate);
+}
+
+int64_t MsToSamples(int64_t ms, uint32_t sample_rate) {
+    if (ms <= 0 || sample_rate == 0) return 0;
+    return (ms * static_cast<int64_t>(sample_rate)) / 1000LL;
+}
+
+bool ParseCueText(const std::wstring& text, const std::wstring& cue_path, CueSheet& out_sheet) {
+    out_sheet = CueSheet{};
+    out_sheet.cue_path = cue_path;
+
+    std::wstring current_raw_file;
+    std::wstring current_audio_file;
+    int current_file_index = -1;
+
+    bool in_track = false;
+    bool current_track_is_audio = false;
+    CueTrack current_track;
+    bool current_track_has_index01 = false;
+
+    auto flush_track = [&]() {
+        if (in_track && current_track_is_audio && current_track.number > 0) {
+            if (!current_track_has_index01 && current_track.index00_frames >= 0) {
+                current_track.index01_frames = current_track.index00_frames;
+            }
+            out_sheet.tracks.push_back(current_track);
+        }
+        in_track = false;
+        current_track_is_audio = false;
+        current_track_has_index01 = false;
+        current_track = CueTrack{};
+    };
+
+    size_t line_start = 0;
+    const size_t total = text.size();
+    while (line_start <= total) {
+        size_t line_end = text.find(L'\n', line_start);
+        if (line_end == std::wstring::npos) {
+            line_end = total;
+        }
+        std::wstring line = TrimWhitespace(text.substr(line_start, line_end - line_start));
+        line_start = line_end + 1;
+
+        if (line.empty()) {
+            continue;
+        }
+
+        size_t pos = 0;
+        std::wstring cmd;
+        if (!ReadCueToken(line, pos, cmd)) {
+            continue;
+        }
+        cmd = ToUpperAscii(cmd);
+
+        if (cmd == L"REM") {
+            std::wstring key;
+            if (!ReadCueToken(line, pos, key)) {
+                continue;
+            }
+            key = ToUpperAscii(key);
+            std::wstring val = ReadCueRest(line, pos);
+            if (in_track) {
+                if (key == L"GENRE") current_track.genre = val;
+                else if (key == L"DATE") current_track.date = val;
+                else if (key == L"COMMENT") current_track.comment = val;
+                else if (key == L"COMPOSER") current_track.songwriter = val;
+                else if (key == L"REPLAYGAIN_TRACK_GAIN") current_track.replaygain_track_gain = val;
+                else if (key == L"REPLAYGAIN_TRACK_PEAK") current_track.replaygain_track_peak = val;
+            } else {
+                if (key == L"GENRE") out_sheet.genre = val;
+                else if (key == L"DATE") out_sheet.date = val;
+                else if (key == L"DISCID") out_sheet.discid = val;
+                else if (key == L"COMMENT") out_sheet.comment = val;
+                else if (key == L"DISCNUMBER") out_sheet.discnumber = val;
+                else if (key == L"TOTALDISCS") out_sheet.totaldiscs = val;
+                else if (key == L"ALBUMARTIST") out_sheet.album_artist = val;
+                else if (key == L"REPLAYGAIN_ALBUM_GAIN") out_sheet.replaygain_album_gain = val;
+                else if (key == L"REPLAYGAIN_ALBUM_PEAK") out_sheet.replaygain_album_peak = val;
+            }
+        } else if (cmd == L"CATALOG") {
+            out_sheet.catalog = ReadCueRest(line, pos);
+        } else if (cmd == L"FILE") {
+            // Note: In multi-file CUE sheets, INDEX 00 of track N+1 may appear
+            // at the end of track N's FILE before the next FILE directive, or FILE
+            // may appear before TRACK. Flush any pending track when a new FILE starts
+            // ONLY if we already saw INDEX 01 for it; wait - standard CUE allows:
+            //   FILE "a.flac" WAVE
+            //     TRACK 01 AUDIO
+            //       INDEX 01 00:00:00
+            //     TRACK 02 AUDIO
+            //       INDEX 00 03:00:00
+            //   FILE "b.flac" WAVE
+            //       INDEX 01 00:00:00
+            // Handle both cases cleanly!
+            std::wstring raw_file;
+            if (!ReadCueToken(line, pos, raw_file)) {
+                continue;
+            }
+            std::wstring resolved = ResolveAudioFilePath(cue_path, raw_file);
+            int fidx = -1;
+            for (size_t i = 0; i < out_sheet.files.size(); ++i) {
+                if (PathsEqualInsensitive(out_sheet.files[i], resolved)) {
+                    fidx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (fidx < 0) {
+                fidx = static_cast<int>(out_sheet.files.size());
+                out_sheet.files.push_back(resolved);
+            }
+            current_raw_file = raw_file;
+            current_audio_file = resolved;
+            current_file_index = fidx;
+
+            if (in_track && !current_track_has_index01) {
+                // Track started before this FILE directive (its INDEX 01 is in this new FILE)
+                current_track.raw_file = current_raw_file;
+                current_track.audio_file = current_audio_file;
+                current_track.file_index = current_file_index;
+                current_track.index00_frames = -1; // pregap was in previous file
+            } else if (in_track) {
+                flush_track();
+            }
+        } else if (cmd == L"TRACK") {
+            flush_track();
+            std::wstring num_tok, type_tok;
+            if (!ReadCueToken(line, pos, num_tok) || !ReadCueToken(line, pos, type_tok)) {
+                continue;
+            }
+            int trk_num = 0;
+            if (!ParseSmallInt(num_tok, trk_num) || trk_num <= 0) {
+                continue;
+            }
+            in_track = true;
+            current_track_is_audio = (ToUpperAscii(type_tok) == L"AUDIO");
+            current_track = CueTrack{};
+            current_track.number = trk_num;
+            current_track.raw_file = current_raw_file;
+            current_track.audio_file = current_audio_file;
+            current_track.file_index = current_file_index;
+        } else if (cmd == L"TITLE") {
+            std::wstring val;
+            if (!ReadCueToken(line, pos, val)) {
+                val = ReadCueRest(line, pos);
+            }
+            if (in_track) current_track.title = val;
+            else out_sheet.title = val;
+        } else if (cmd == L"PERFORMER") {
+            std::wstring val;
+            if (!ReadCueToken(line, pos, val)) {
+                val = ReadCueRest(line, pos);
+            }
+            if (in_track) current_track.performer = val;
+            else out_sheet.performer = val;
+        } else if (cmd == L"SONGWRITER") {
+            std::wstring val;
+            if (!ReadCueToken(line, pos, val)) {
+                val = ReadCueRest(line, pos);
+            }
+            if (in_track) current_track.songwriter = val;
+            else out_sheet.songwriter = val;
+        } else if (cmd == L"ISRC" && in_track) {
+            current_track.isrc = ReadCueRest(line, pos);
+        } else if (cmd == L"PREGAP" && in_track) {
+            std::wstring ts;
+            if (ReadCueToken(line, pos, ts)) {
+                int64_t fr = 0;
+                if (ParseCueTimestamp(ts, fr)) {
+                    current_track.pregap_frames = fr;
+                }
+            }
+        } else if (cmd == L"POSTGAP" && in_track) {
+            std::wstring ts;
+            if (ReadCueToken(line, pos, ts)) {
+                int64_t fr = 0;
+                if (ParseCueTimestamp(ts, fr)) {
+                    current_track.postgap_frames = fr;
+                }
+            }
+        } else if (cmd == L"INDEX" && in_track) {
+            std::wstring idx_tok, ts_tok;
+            if (!ReadCueToken(line, pos, idx_tok) || !ReadCueToken(line, pos, ts_tok)) {
+                continue;
+            }
+            int idx_num = -1;
+            int64_t frames = 0;
+            if (!ParseSmallInt(idx_tok, idx_num) || !ParseCueTimestamp(ts_tok, frames)) {
+                continue;
+            }
+            if (idx_num == 0) {
+                current_track.index00_frames = frames;
+            } else if (idx_num == 1) {
+                current_track.index01_frames = frames;
+                current_track_has_index01 = true;
+            }
+        }
+    }
+
+    flush_track();
+
+    if (out_sheet.tracks.empty()) {
+        return false;
+    }
+
+    if (out_sheet.album_artist.empty()) {
+        out_sheet.album_artist = out_sheet.performer;
+    }
+
+    // Fill defaults and compute end_frames for consecutive tracks in the same FILE
+    for (size_t i = 0; i < out_sheet.tracks.size(); ++i) {
+        CueTrack& tr = out_sheet.tracks[i];
+        if (tr.performer.empty()) tr.performer = out_sheet.performer;
+        if (tr.songwriter.empty()) tr.songwriter = out_sheet.songwriter;
+        if (tr.genre.empty()) tr.genre = out_sheet.genre;
+        if (tr.date.empty()) tr.date = out_sheet.date;
+        if (tr.comment.empty()) tr.comment = out_sheet.comment;
+
+        if (i + 1 < out_sheet.tracks.size()) {
+            const CueTrack& next = out_sheet.tracks[i + 1];
+            if (next.file_index == tr.file_index && next.index01_frames >= tr.index01_frames) {
+                tr.end_frames = next.index01_frames;
+                if (next.index00_frames >= tr.index01_frames && next.index00_frames <= next.index01_frames) {
+                    tr.end_frames_excl_pregap = next.index00_frames;
+                } else {
+                    tr.end_frames_excl_pregap = tr.end_frames;
+                }
+            } else {
+                tr.end_frames = -1;
+                tr.end_frames_excl_pregap = -1;
+            }
+        } else {
+            tr.end_frames = -1;
+            tr.end_frames_excl_pregap = -1;
+        }
+    }
+
+    return true;
+}
+
+bool ParseCueFile(const std::wstring& cue_path, CueSheet& out_sheet) {
+    HANDLE hFile = CreateFileW(cue_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    LARGE_INTEGER li = {};
+    if (!GetFileSizeEx(hFile, &li) || li.QuadPart <= 0 || li.QuadPart > 8 * 1024 * 1024) {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    std::vector<uint8_t> bytes(static_cast<size_t>(li.QuadPart));
+    DWORD read = 0;
+    BOOL ok = ReadFile(hFile, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr);
+    FILETIME ftWrite = {};
+    GetFileTime(hFile, nullptr, nullptr, &ftWrite);
+    CloseHandle(hFile);
+
+    if (!ok || read == 0) {
+        return false;
+    }
+    bytes.resize(read);
+
+    std::wstring text;
+    if (!DecodeBytesToWide(bytes, text)) {
+        return false;
+    }
+
+    // Normalize cue_path to full path if possible
+    wchar_t full_buf[4096];
+    DWORD full_len = GetFullPathNameW(cue_path.c_str(), 4096, full_buf, nullptr);
+    std::wstring norm_path = (full_len > 0 && full_len < 4096) ? std::wstring(full_buf, full_len) : cue_path;
+
+    if (!ParseCueText(text, norm_path, out_sheet)) {
+        return false;
+    }
+
+    out_sheet.file_mtime = (static_cast<uint64_t>(ftWrite.dwHighDateTime) << 32) |
+                           static_cast<uint64_t>(ftWrite.dwLowDateTime);
+    out_sheet.file_size = static_cast<uint64_t>(li.QuadPart);
+    return true;
+}
+
+std::shared_ptr<const CueSheet> GetCachedCueSheet(const std::wstring& cue_path) {
+    if (cue_path.empty()) return nullptr;
+
+    uint64_t mtime = 0, fsize = 0;
+    if (!GetFileStatW(cue_path, mtime, fsize)) {
+        return nullptr;
+    }
+
+    std::wstring key = NormalizePathForCompare(cue_path);
+    {
+        std::lock_guard<std::mutex> lock(g_cache_mutex);
+        auto it = g_cue_cache.find(key);
+        if (it != g_cue_cache.end() && it->second &&
+            it->second->file_mtime == mtime && it->second->file_size == fsize) {
+            return it->second;
+        }
+    }
+
+    auto parsed = std::make_shared<CueSheet>();
+    if (!ParseCueFile(cue_path, *parsed)) {
+        return nullptr;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_cache_mutex);
+        if (g_cue_cache.size() > 64) {
+            g_cue_cache.clear();
+        }
+        g_cue_cache[key] = parsed;
+    }
+    return parsed;
+}
+
+void ClearCueCache() {
+    std::lock_guard<std::mutex> lock(g_cache_mutex);
+    g_cue_cache.clear();
+}
+
+std::wstring MakeCueTrackUri(const std::wstring& cue_path, int track_number) {
+    wchar_t num_buf[16];
+    wsprintfW(num_buf, L"%02d", track_number);
+    return std::wstring(L"cue://") + num_buf + L"|" + cue_path;
+}
+
+bool IsVirtualCueUri(const wchar_t* fn) {
+    if (!fn) return false;
+    return _wcsnicmp(fn, L"cue://", 6) == 0;
+}
+
+bool IsBareCueFile(const wchar_t* fn) {
+    if (!fn || !fn[0]) return false;
+    if (IsVirtualCueUri(fn)) return false;
+    // Reject other URL schemes (http://, zip://, etc.)
+    if (wcsstr(fn, L"://") != nullptr) return false;
+    size_t len = wcslen(fn);
+    return (len >= 4 && _wcsicmp(fn + len - 4, L".cue") == 0);
+}
+
+bool IsAnyCueInput(const wchar_t* fn) {
+    return IsVirtualCueUri(fn) || IsBareCueFile(fn);
+}
+
+bool ParseCueUri(const wchar_t* input, std::wstring& out_cue_path, int& out_track_number, bool& out_is_virtual) {
+    out_cue_path.clear();
+    out_track_number = 0;
+    out_is_virtual = false;
+    if (!input || !input[0]) {
+        return false;
+    }
+
+    if (IsVirtualCueUri(input)) {
+        std::wstring body(input + 6);
+        size_t pipe = body.find(L'|');
+        if (pipe == std::wstring::npos) {
+            // Support "cue://<path>#<nn>" as well
+            size_t hash = body.find_last_of(L'#');
+            if (hash != std::wstring::npos) {
+                int trk = 0;
+                if (ParseSmallInt(body.substr(hash + 1), trk) && trk > 0) {
+                    out_cue_path = body.substr(0, hash);
+                    out_track_number = trk;
+                    out_is_virtual = true;
+                    return !out_cue_path.empty();
+                }
+            }
+            return false;
+        }
+
+        std::wstring left = body.substr(0, pipe);
+        std::wstring right = body.substr(pipe + 1);
+
+        int trk = 0;
+        // Primary format: cue://01|C:\path\to\album.cue
+        if (ParseSmallInt(left, trk) && trk > 0 && !right.empty()) {
+            out_cue_path = right;
+            out_track_number = trk;
+            out_is_virtual = true;
+            return true;
+        }
+        // Alternate format: cue://C:\path\to\album.cue|01
+        if (ParseSmallInt(right, trk) && trk > 0 && !left.empty()) {
+            out_cue_path = left;
+            out_track_number = trk;
+            out_is_virtual = true;
+            return true;
+        }
+        return false;
+    }
+
+    if (IsBareCueFile(input)) {
+        out_cue_path = input;
+        out_track_number = 0;
+        out_is_virtual = false;
+        return true;
+    }
+
+    return false;
+}
+
+std::wstring FormatTrackDisplayTitle(const CueSheet& sheet, const CueTrack& track) {
+    std::wstring artist = !track.performer.empty() ? track.performer : sheet.performer;
+    std::wstring title = track.title;
+    if (title.empty()) {
+        wchar_t buf[32];
+        wsprintfW(buf, L"Track %02d", track.number);
+        title = buf;
+    }
+    if (!artist.empty()) {
+        return artist + L" - " + title;
+    }
+    return title;
+}
+
+} // namespace cuesheet
