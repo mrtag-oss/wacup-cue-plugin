@@ -37,6 +37,9 @@ public:
     // Seek relative to track start (0 == start_sample, in 48 kHz samples).
     bool SeekToTrackSample(int64_t rel_sample);
 
+    // Gapless continuation without resetting Opus decoder state or re-seeking.
+    bool ContinueToRange(int64_t new_start_sample, int64_t new_end_sample);
+
     // Reads interleaved 16-bit signed little-endian PCM bytes into dst.
     // Returns bytes written (0 on EOF, -1 on error).
     int ReadPcm(uint8_t* dst, size_t max_bytes);
@@ -87,6 +90,7 @@ private:
     uint64_t read_offset_ = 0;
     bool discard_leading_continuation_ = false;
     bool eof_ = false;
+    bool stream_eof_ = false;
 
     std::vector<uint8_t> pending_packet_;
     std::vector<uint8_t> pcm_fifo_;

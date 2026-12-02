@@ -37,6 +37,9 @@ public:
     // Seek relative to track start (0 == start_sample).
     bool SeekToTrackSample(int64_t rel_sample);
 
+    // Gapless continuation without re-scanning or seeking.
+    bool ContinueToRange(int64_t new_start_sample, int64_t new_end_sample);
+
     // Reads interleaved signed little-endian PCM bytes into dst.
     // Returns bytes written (0 on EOF, -1 on error).
     int ReadPcm(uint8_t* dst, size_t max_bytes);
@@ -68,6 +71,7 @@ private:
     int64_t skip_samples_ = 0;       // extra samples to discard if seek landed slightly before target
     int64_t delivered_samples_ = 0;  // relative to start_sample_
     bool eof_ = false;
+    bool stream_eof_ = false;
 };
 
 } // namespace cuesheet

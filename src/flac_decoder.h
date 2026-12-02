@@ -45,6 +45,10 @@ public:
     // Seek relative to track start (0 == start_sample).
     bool SeekToTrackSample(int64_t rel_sample);
 
+    // Gapless continuation: re-arms [new_start_sample, new_end_sample) without re-opening or seeking
+    // when this decoder has reached the exact sample boundary new_start_sample == end_sample_.
+    bool ContinueToRange(int64_t new_start_sample, int64_t new_end_sample);
+
     // Reads interleaved signed little-endian PCM bytes into dst.
     // Returns bytes written (0 on EOF, -1 on error).
     int ReadPcm(uint8_t* dst, size_t max_bytes);
@@ -80,6 +84,7 @@ private:
     int64_t clip_min_sample_ = 0;    // ignore decoded samples before this absolute sample
     int64_t delivered_samples_ = 0;  // relative to start_sample_
     bool eof_ = false;
+    bool stream_eof_ = false;
     bool error_ = false;
 
     std::vector<uint8_t> pcm_fifo_;

@@ -47,7 +47,8 @@ Native **x86 (32-bit)** and **x64 (64-bit)** input plug-in for **WACUP (WinAmp C
     - Plug-in Settings dialog (`Configure`): direct `"Import CUE Playlist to Media Library..."` button plus checkboxes for `"Automatically add opened .cue to Media Library Playlists"` (enabled by default) and `"Also add CUE tracks to Local Library (Audio)"` (enabled by default).
 - **Extended WACUP integration (`src/in_cuesheet.cpp`, `src/dialogs.cpp`)**
   - Exports `winampGetExtendedFileInfoW` (title, artist, album, albumartist, year, genre, track, totaltracks, length, bitrate, srate, nch, bps, replaygain).
-  - Exports `winampGetExtendedRead_openW` / `getData` / `setTime` / `close` (compatible with Waveform Seeker, ReplayGain scanner, and Transcoder).
+  - Exports `winampGetExtendedRead_openW` / `openW_float` (32-bit IEEE float PCM) / `getData` / `setTime` / `close` (compatible with Waveform Seeker, ReplayGain scanner, and Transcoder).
+  - Sample-accurate gapless continuation across contiguous tracks of the same audio image (keeps both the open decoder and `outMod` active with zero reopen, zero seek, and zero decoder state reset across all supported formats).
   - Configuration dialog (Preferences -> Plug-ins -> Input -> `CUE Sheet Input Plug-in v1.0` -> Configure) and `Alt+3` Track Info dialog.
 
 ## Installation

@@ -352,6 +352,7 @@ bool OggTrackDecoder::Open(const std::wstring& path, int64_t start_sample, int64
     }
 
     delivered_samples_ = 0;
+    stream_eof_ = false;
     eof_ = (end_sample_ > 0 && start_sample_ >= end_sample_);
 
     if (!eof_ && start_sample_ > 0) {
@@ -385,10 +386,40 @@ void OggTrackDecoder::Close() {
     end_sample_ = 0;
     delivered_samples_ = 0;
     eof_ = false;
+    stream_eof_ = false;
+}
+
+bool OggTrackDecoder::ContinueToRange(int64_t new_start_sample, int64_t new_end_sample) {
+    if (!vf_open_ || stream_eof_ || end_sample_ <= 0 || delivered_samples_ <= 0) {
+        return false;
+    }
+    if ((start_sample_ + delivered_samples_) != end_sample_ || new_start_sample != end_sample_) {
+        return false;
+    }
+
+    int64_t clamped_end = 0;
+    if (new_end_sample >= 0) {
+        clamped_end = new_end_sample;
+        if (total_file_samples_ > 0 && clamped_end > total_file_samples_) {
+            clamped_end = total_file_samples_;
+        }
+        if (clamped_end < new_start_sample) {
+            clamped_end = new_start_sample;
+        }
+    } else {
+        clamped_end = total_file_samples_;
+    }
+
+    start_sample_ = new_start_sample;
+    end_sample_ = clamped_end;
+    delivered_samples_ = 0;
+    eof_ = (end_sample_ > 0 && start_sample_ >= end_sample_);
+    return true;
 }
 
 bool OggTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
     if (!vf_open_) return false;
+    stream_eof_ = false;
 
     if (rel_sample < 0) rel_sample = 0;
     int64_t track_len = TrackSamples();
@@ -461,16 +492,19 @@ int OggTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
             return static_cast<int>(got);
         }
         if (got == 0) {
+            stream_eof_ = true;
             eof_ = true;
             return 0;
         }
         if (got == kOvHole) {
             continue;
         }
+        stream_eof_ = true;
         eof_ = true;
         return -1;
     }
 
+    stream_eof_ = true;
     eof_ = true;
     return 0;
 }

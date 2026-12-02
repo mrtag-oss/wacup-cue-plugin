@@ -444,11 +444,35 @@ void TakTrackDecoder::Close() {
     end_sample_ = 0;
     delivered_samples_ = 0;
     eof_ = false;
+    stream_eof_ = false;
     raw_buf_.clear();
+}
+
+bool TakTrackDecoder::ContinueToRange(int64_t new_start_sample, int64_t new_end_sample) {
+    if (!ssd_ || stream_eof_ || end_sample_ <= 0 || delivered_samples_ <= 0) {
+        return false;
+    }
+    if ((start_sample_ + delivered_samples_) != end_sample_ || new_start_sample != end_sample_) {
+        return false;
+    }
+
+    int64_t clamped_end = 0;
+    if (new_end_sample < 0 || (total_file_samples_ > 0 && new_end_sample > total_file_samples_)) {
+        clamped_end = total_file_samples_;
+    } else {
+        clamped_end = std::max(new_start_sample, new_end_sample);
+    }
+
+    start_sample_ = new_start_sample;
+    end_sample_ = clamped_end;
+    delivered_samples_ = 0;
+    eof_ = (end_sample_ > 0 && start_sample_ >= end_sample_);
+    return true;
 }
 
 bool TakTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
     if (!ssd_) return false;
+    stream_eof_ = false;
     int64_t track_len = end_sample_ - start_sample_;
     if (rel_sample < 0) rel_sample = 0;
     if (track_len > 0 && rel_sample > track_len) rel_sample = track_len;
@@ -494,10 +518,12 @@ int TakTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         int32_t read_num = 0;
         int32_t res = g_tak.ssd_read_audio(ssd_, dst, static_cast<int32_t>(want_samples), &read_num);
         if (res != kTakResOk && read_num <= 0) {
+            stream_eof_ = true;
             eof_ = true;
             return -1;
         }
         if (read_num <= 0) {
+            stream_eof_ = true;
             eof_ = true;
             return 0;
         }
@@ -516,10 +542,12 @@ int TakTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
     int32_t read_num = 0;
     int32_t res = g_tak.ssd_read_audio(ssd_, raw_buf_.data(), static_cast<int32_t>(want_samples), &read_num);
     if (res != kTakResOk && read_num <= 0) {
+        stream_eof_ = true;
         eof_ = true;
         return -1;
     }
     if (read_num <= 0) {
+        stream_eof_ = true;
         eof_ = true;
         return 0;
     }

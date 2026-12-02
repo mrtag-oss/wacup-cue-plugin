@@ -1,5 +1,6 @@
 #define UNICODE_INPUT_PLUGIN
 #include "../sdk/Winamp/in2.h"
+#include "../sdk/Winamp/wa_ipc.h"
 
 #include "../src/audio_source.h"
 #include "../src/cue_parser.h"
@@ -43,6 +44,8 @@ struct MockOutput {
     std::atomic<int> volume{255};
     std::atomic<int> pan{0};
     std::atomic<int> flush_count{0};
+    std::atomic<int> open_calls{0};
+    std::atomic<int> close_calls{0};
     std::atomic<int> write_calls{0};
     std::atomic<int64_t> nonzero_samples{0};
     std::atomic<int> hold_after_initial{0};
@@ -53,6 +56,8 @@ struct MockOutput {
         bytes_written = 0;
         base_ms = 0;
         flush_count = 0;
+        open_calls = 0;
+        close_calls = 0;
         write_calls = 0;
         nonzero_samples = 0;
         hold_after_initial = 0;
@@ -68,9 +73,13 @@ int __cdecl MockOpen(int sr, int ch, int bp, int, int) {
     g_mock_out.bytes_written = 0;
     g_mock_out.base_ms = 0;
     g_mock_out.opened = 1;
+    ++g_mock_out.open_calls;
     return 100;
 }
-void __cdecl MockClose() { g_mock_out.opened = 0; }
+void __cdecl MockClose() {
+    g_mock_out.opened = 0;
+    ++g_mock_out.close_calls;
+}
 int __cdecl MockWrite(char* buf, int len) {
     g_mock_out.bytes_written += len;
     ++g_mock_out.write_calls;
@@ -145,11 +154,39 @@ int __cdecl StubDspDoSamples(short int*, int n, int, int, int) { return n; }
 void __cdecl StubSetInfo(int, int, int, int) {}
 
 std::atomic<int> g_eof_received{0};
+std::vector<std::wstring> g_mock_playlist;
+int g_mock_list_pos = 0;
+int g_mock_shuffle = 0;
+int g_mock_manual_advance = 0;
+int g_mock_is_playing = 0;
 
 LRESULT CALLBACK MockMainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_USER + 2) { // WM_WA_MPEG_EOF
         ++g_eof_received;
         return 0;
+    }
+    if (msg == WM_WA_IPC) {
+        switch (lParam) {
+        case IPC_ISPLAYING:
+            return g_mock_is_playing;
+        case IPC_GETLISTLENGTH:
+            return static_cast<LRESULT>(g_mock_playlist.size());
+        case IPC_GETLISTPOS:
+            return g_mock_list_pos;
+        case IPC_GET_SHUFFLE:
+            return g_mock_shuffle;
+        case IPC_GET_MANUALPLADVANCE:
+            return g_mock_manual_advance;
+        case IPC_GETPLAYLISTFILEW: {
+            int idx = static_cast<int>(wParam);
+            if (idx >= 0 && idx < static_cast<int>(g_mock_playlist.size())) {
+                return reinterpret_cast<LRESULT>(g_mock_playlist[static_cast<size_t>(idx)].c_str());
+            }
+            return 0;
+        }
+        default:
+            break;
+        }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -308,6 +345,7 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
     auto fn_getmod = reinterpret_cast<GetInModFn>(GetProcAddress(hDll, "winampGetInModule2"));
     auto fn_extinfo = reinterpret_cast<GetExtInfoWFn>(GetProcAddress(hDll, "winampGetExtendedFileInfoW"));
     auto fn_open = reinterpret_cast<ExtOpenWFn>(GetProcAddress(hDll, "winampGetExtendedRead_openW"));
+    auto fn_open_float = reinterpret_cast<ExtOpenWFn>(GetProcAddress(hDll, "winampGetExtendedRead_openW_float"));
     auto fn_getdata = reinterpret_cast<ExtGetDataFn>(GetProcAddress(hDll, "winampGetExtendedRead_getData"));
     auto fn_settime = reinterpret_cast<ExtSetTimeFn>(GetProcAddress(hDll, "winampGetExtendedRead_setTime"));
     auto fn_close = reinterpret_cast<ExtCloseFn>(GetProcAddress(hDll, "winampGetExtendedRead_close"));
@@ -315,6 +353,7 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
     CHECK(fn_getmod != nullptr, "Export winampGetInModule2");
     CHECK(fn_extinfo != nullptr, "Export winampGetExtendedFileInfoW");
     CHECK(fn_open != nullptr, "Export winampGetExtendedRead_openW");
+    CHECK(fn_open_float != nullptr, "Export winampGetExtendedRead_openW_float");
     CHECK(fn_getdata != nullptr, "Export winampGetExtendedRead_getData");
     CHECK(fn_settime != nullptr, "Export winampGetExtendedRead_setTime");
     CHECK(fn_close != nullptr, "Export winampGetExtendedRead_close");
@@ -424,6 +463,141 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
         fn_close(h);
     }
 
+    // [Test 4b] Verify winampGetExtendedRead_openW_float matches int16 PCM sample-for-sample
+    std::printf("[Test 4b] Verifying winampGetExtendedRead_openW_float on Track 02...\n");
+    if (fn_open_float) {
+        std::wstring trk2_uri_f = MakeCueTrackUri(cue_path, 2);
+        int fsize = 0, fbps = 0, fnch = 0, fsrate = 0;
+        intptr_t hf = fn_open_float(trk2_uri_f.c_str(), &fsize, &fbps, &fnch, &fsrate);
+        CHECK(hf != 0, "ExtendedRead_openW_float succeeds");
+        CHECK(fbps == 32 && fnch == 2 && static_cast<uint32_t>(fsrate) == expected_srate,
+              "ExtendedRead_openW_float returns 32-bit float format");
+        int64_t exp_float_bytes = expected_track_samples[1] * 8LL;
+        CHECK(fsize == exp_float_bytes, "ExtendedRead_openW_float reported exact float32 byte size");
+
+        int isize = 0, ibps = 16, inch = 0, israte = 0;
+        intptr_t hi = fn_open(trk2_uri_f.c_str(), &isize, &ibps, &inch, &israte);
+        CHECK(hi != 0, "ExtendedRead_openW companion succeeds");
+
+        std::vector<char> fbuf(16384), ibuf(8192);
+        int kill = 0;
+        int64_t total_fbytes = 0;
+        double max_abs_diff = 0.0;
+        double f_sum_sq = 0.0;
+        bool out_of_range = false;
+        while (true) {
+            intptr_t fg = fn_getdata(hf, fbuf.data(), fbuf.size(), &kill);
+            if (fg <= 0) break;
+            size_t samples_read = static_cast<size_t>(fg) / sizeof(float);
+            size_t need_ibytes = samples_read * sizeof(int16_t);
+            size_t ig_total = 0;
+            while (ig_total < need_ibytes) {
+                intptr_t ig = fn_getdata(hi, ibuf.data() + ig_total, need_ibytes - ig_total, &kill);
+                if (ig <= 0) break;
+                ig_total += static_cast<size_t>(ig);
+            }
+            CHECK(ig_total == need_ibytes, "Float and int16 chunks stay aligned");
+            for (size_t s = 0; s < samples_read && (s * 2 + 1) < ig_total; ++s) {
+                float fv = 0.0f;
+                std::memcpy(&fv, fbuf.data() + s * sizeof(float), sizeof(float));
+                if (fv < -1.0001f || fv > 1.0001f) out_of_range = true;
+                int16_t iv = 0;
+                std::memcpy(&iv, ibuf.data() + s * sizeof(int16_t), sizeof(int16_t));
+                double diff = std::fabs(static_cast<double>(fv) - (static_cast<double>(iv) / 32768.0));
+                if (diff > max_abs_diff) max_abs_diff = diff;
+                f_sum_sq += static_cast<double>(fv) * static_cast<double>(fv);
+            }
+            total_fbytes += fg;
+        }
+        double f_rms = std::sqrt(f_sum_sq / (total_fbytes / 4.0));
+        std::printf("  Track 02 float32: %lld / %lld bytes, RMS=%.4f, max_diff=%.2e\n",
+                    static_cast<long long>(total_fbytes), static_cast<long long>(exp_float_bytes), f_rms, max_abs_diff);
+        CHECK(total_fbytes == exp_float_bytes, "ExtendedRead_openW_float decoded exact byte count");
+        CHECK(!out_of_range, "All float32 samples within [-1.0, 1.0]");
+        CHECK(max_abs_diff < 1e-6, "Float32 samples match int16/32768.0 within 1e-6");
+
+        int mid_ms = static_cast<int>(SamplesToMs(expected_track_samples[1], expected_srate) / 2);
+        CHECK(fn_settime(hf, mid_ms) == 1, "ExtendedRead_openW_float setTime(midpoint) succeeds");
+        int64_t rem_fbytes = 0;
+        while (true) {
+            intptr_t fg = fn_getdata(hf, fbuf.data(), fbuf.size(), &kill);
+            if (fg <= 0) break;
+            rem_fbytes += fg;
+        }
+        int64_t exp_rem_fbytes = (expected_track_samples[1] - MsToSamples(mid_ms, expected_srate)) * 8LL;
+        CHECK(rem_fbytes == exp_rem_fbytes, "ExtendedRead_openW_float post-seek remaining bytes exact");
+
+        fn_close(hi);
+        fn_close(hf);
+    }
+
+    // [Test 4c] Verify AudioTrackSource::ContinueTrack sample-exact gapless continuation (Track 01 -> Track 02)
+    std::printf("[Test 4c] Verifying AudioTrackSource::ContinueTrack gapless boundary (Track 01 -> Track 02)...\n");
+    {
+        AudioTrackSource cont_src;
+        CHECK(cont_src.Open(sheet, sheet.tracks[0], false, 16), "Open Track 01 for gapless test");
+        std::vector<uint8_t> tmp_buf(16384);
+        int64_t t1_bytes = 0;
+        while (true) {
+            int g = cont_src.ReadPcm(tmp_buf.data(), tmp_buf.size());
+            if (g <= 0) break;
+            t1_bytes += g;
+        }
+        CHECK(t1_bytes == expected_track_samples[0] * 4LL, "Track 01 decoded exact samples before ContinueTrack");
+        CHECK(!cont_src.ContinueTrack(sheet, sheet.tracks[4], false),
+              "ContinueTrack rejects non-contiguous Track 05");
+        CHECK(cont_src.ContinueTrack(sheet, sheet.tracks[1], false),
+              "ContinueTrack succeeds for contiguous Track 01 -> Track 02");
+        CHECK(cont_src.TotalTrackSamples() == expected_track_samples[1],
+              "ContinueTrack updated TrackSamples to Track 02");
+
+        std::vector<uint8_t> gapless_t2;
+        gapless_t2.reserve(static_cast<size_t>(expected_track_samples[1] * 4LL));
+        while (true) {
+            int g = cont_src.ReadPcm(tmp_buf.data(), tmp_buf.size());
+            if (g <= 0) break;
+            gapless_t2.insert(gapless_t2.end(), tmp_buf.data(), tmp_buf.data() + g);
+        }
+        CHECK(static_cast<int64_t>(gapless_t2.size()) == expected_track_samples[1] * 4LL,
+              "Gapless-continued Track 02 decoded exact byte count");
+
+        // Compare against freshly opened Track 02
+        AudioTrackSource fresh_src;
+        CHECK(fresh_src.Open(sheet, sheet.tracks[1], false, 16), "Open Track 02 freshly for comparison");
+        std::vector<uint8_t> fresh_t2;
+        fresh_t2.reserve(static_cast<size_t>(expected_track_samples[1] * 4LL));
+        while (true) {
+            int g = fresh_src.ReadPcm(tmp_buf.data(), tmp_buf.size());
+            if (g <= 0) break;
+            fresh_t2.insert(fresh_t2.end(), tmp_buf.data(), tmp_buf.data() + g);
+        }
+        CHECK(gapless_t2.size() == fresh_t2.size(), "Gapless vs fresh Track 02 have identical byte length");
+        if (!is_lossy) {
+            bool exact_match = (gapless_t2 == fresh_t2);
+            CHECK(exact_match, "Lossless gapless Track 02 is 100% BIT-FOR-BIT identical to fresh Track 02");
+        } else {
+            // Lossy formats (MP3/OGG/Opus) preserve continuous MDCT state across gapless boundary;
+            // verify RMS matches closely and audio is non-silent.
+            auto calc_rms = [](const std::vector<uint8_t>& b) {
+                const int16_t* s = reinterpret_cast<const int16_t*>(b.data());
+                size_t n = b.size() / 2;
+                double sq = 0.0;
+                for (size_t i = 0; i < n; ++i) {
+                    double v = s[i] / 32768.0;
+                    sq += v * v;
+                }
+                return n ? std::sqrt(sq / static_cast<double>(n)) : 0.0;
+            };
+            double r_gap = calc_rms(gapless_t2);
+            double r_fresh = calc_rms(fresh_t2);
+            std::printf("  Lossy gapless Track 02 RMS=%.5f vs fresh RMS=%.5f\n", r_gap, r_fresh);
+            CHECK(std::fabs(r_gap - r_fresh) < 0.002 && r_gap > 0.005,
+                  "Lossy gapless Track 02 RMS matches fresh decode");
+        }
+        cont_src.Close();
+        fresh_src.Close();
+    }
+
     // Test full live Play -> Seek -> Pause/UnPause -> EOF -> Stop cycle on Track 02 ("Black Betty")
     std::printf("[Test 5] Live Play/Seek/Pause/EOF lifecycle test on Track 02 (Black Betty)...\n");
     g_mock_out.Reset();
@@ -464,6 +638,104 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
 
     mod->Stop();
     CHECK(g_mock_out.opened.load() == 0, "outMod->Close called on Stop");
+
+    // [Test 5b] End-to-end In_Module gapless handoff: Track 01 natural EOF -> Stop() -> Play(Track 02)
+    std::printf("[Test 5b] End-to-end In_Module gapless handoff (Track 01 -> Track 02) & safety guards...\n");
+    {
+        auto pump_until = [&](DWORD max_ms, auto&& pred) {
+            DWORD t_start = GetTickCount();
+            while (!pred() && (GetTickCount() - t_start) < max_ms) {
+                MSG msg;
+                while (PeekMessageW(&msg, hMockWnd, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                Sleep(10);
+            }
+        };
+
+        std::wstring trk1_uri = MakeCueTrackUri(cue_path, 1);
+        std::wstring trk2_uri_g = MakeCueTrackUri(cue_path, 2);
+
+        // Scenario A: contiguous Track 01 -> Track 02 in playlist -> outMod kept open, zero reopen!
+        g_mock_playlist = {trk1_uri, trk2_uri_g};
+        g_mock_list_pos = 0;
+        g_mock_shuffle = 0;
+        g_mock_manual_advance = 0;
+        g_mock_is_playing = 1;
+        g_mock_out.Reset();
+        g_eof_received = 0;
+
+        CHECK(mod->Play(trk1_uri.c_str()) == 0, "Gapless Play(Track 01) returns 0");
+        CHECK(g_mock_out.open_calls.load() == 1, "Initial open_calls == 1");
+        mod->SetOutputTime(mod->GetLength() - 400);
+        pump_until(5000, [&] { return g_eof_received.load() >= 1; });
+        CHECK(g_eof_received.load() == 1, "Track 01 reached natural WM_WA_MPEG_EOF");
+
+        mod->Stop();
+        CHECK(g_mock_out.opened.load() == 1 && g_mock_out.close_calls.load() == 0,
+              "Stop() deferred outMod->Close() for contiguous Track 02");
+
+        g_mock_list_pos = 1;
+        g_eof_received = 0;
+        g_mock_out.write_calls = 0;
+        g_mock_out.hold_after_initial = 1;
+        CHECK(mod->Play(trk2_uri_g.c_str()) == 0, "Gapless Play(Track 02) returns 0");
+        CHECK(g_mock_out.open_calls.load() == 1 && g_mock_out.close_calls.load() == 0,
+              "Gapless handoff reused open outMod (open_calls == 1, close_calls == 0)");
+        CHECK(mod->GetLength() == CueFramesToMs(expected_len_sectors[1]),
+              "Gapless Track 02 GetLength() matches Track 02 duration");
+
+        // Verify relative GetOutputTime() starts near 0 on Track 02 even though outMod kept running,
+        // and verify seeking during gapless Track 02 resets base offset cleanly.
+        Sleep(40);
+        int rel_t2 = mod->GetOutputTime();
+        CHECK(rel_t2 >= 0 && rel_t2 <= 2000, "Gapless Track 02 GetOutputTime() starts near 0");
+
+        int prev_flushes = g_mock_out.flush_count.load();
+        mod->SetOutputTime(10000);
+        Sleep(50);
+        CHECK(g_mock_out.flush_count.load() > prev_flushes, "Seek during gapless Track 02 flushed outMod");
+        CHECK(mod->GetOutputTime() >= 9900, "Seek during gapless Track 02 landed >= 10000 ms");
+        g_mock_out.hold_after_initial = 0;
+
+        // Manual stop while playing must close outMod IMMEDIATELY
+        g_mock_is_playing = 0;
+        mod->Stop();
+        CHECK(g_mock_out.opened.load() == 0 && g_mock_out.close_calls.load() == 1,
+              "Manual Stop() closed outMod immediately");
+
+        // Scenario B: deferred stop safety timer closes outMod automatically if no Play() follows
+        g_mock_playlist = {trk1_uri, trk2_uri_g};
+        g_mock_list_pos = 0;
+        g_mock_is_playing = 1;
+        g_mock_out.Reset();
+        g_eof_received = 0;
+        CHECK(mod->Play(trk1_uri.c_str()) == 0, "Timer test Play(Track 01) returns 0");
+        mod->SetOutputTime(mod->GetLength() - 300);
+        pump_until(5000, [&] { return g_eof_received.load() >= 1; });
+        g_mock_is_playing = 0;
+        mod->Stop();
+        CHECK(g_mock_out.opened.load() == 1, "Deferred stop armed before timer");
+        pump_until(1000, [&] { return g_mock_out.opened.load() == 0; });
+        CHECK(g_mock_out.opened.load() == 0 && g_mock_out.close_calls.load() == 1,
+              "Deferred stop fallback timer closed outMod cleanly");
+
+        // Scenario C: next track is a non-CUE file -> Stop() closes outMod IMMEDIATELY (never defers!)
+        g_mock_playlist = {trk1_uri, L"C:\\Music\\other_song.mp3"};
+        g_mock_list_pos = 0;
+        g_mock_is_playing = 1;
+        g_mock_out.Reset();
+        g_eof_received = 0;
+        CHECK(mod->Play(trk1_uri.c_str()) == 0, "Non-CUE next test Play(Track 01) returns 0");
+        mod->SetOutputTime(mod->GetLength() - 300);
+        pump_until(5000, [&] { return g_eof_received.load() >= 1; });
+        mod->Stop();
+        CHECK(g_mock_out.opened.load() == 0 && g_mock_out.close_calls.load() == 1,
+              "Non-CUE next track closed outMod immediately without deferral");
+
+        g_mock_playlist.clear();
+    }
 
     mod->Quit();
     DestroyWindow(hMockWnd);

@@ -429,6 +429,7 @@ bool WacupExtendedDecoder::Open(const std::wstring& path, int64_t start_frames, 
     delivered_samples_ = 0;
     need_initial_skip_ = false;
     eof_ = false;
+    stream_eof_ = false;
 
     start_sample_ = CueFramesToSamples(start_frames, sample_rate_);
     end_sample_ = (end_frames >= 0) ? CueFramesToSamples(end_frames, sample_rate_) : 0;
@@ -479,6 +480,31 @@ void WacupExtendedDecoder::Close() {
     delivered_samples_ = 0;
     need_initial_skip_ = false;
     eof_ = false;
+    stream_eof_ = false;
+}
+
+bool WacupExtendedDecoder::ContinueToRange(int64_t new_start_frames, int64_t new_end_frames) {
+    if (!handle_ || stream_eof_ || need_initial_skip_ || end_sample_ <= 0 || delivered_samples_ <= 0 || sample_rate_ == 0) {
+        return false;
+    }
+    int64_t new_start = CueFramesToSamples(new_start_frames, sample_rate_);
+    if (cur_abs_sample_ != end_sample_ || new_start != end_sample_) {
+        return false;
+    }
+
+    int64_t new_end = (new_end_frames >= 0) ? CueFramesToSamples(new_end_frames, sample_rate_) : 0;
+    if (new_end <= 0 && !path_.empty()) {
+        AudioFormatInfo info;
+        if (ProbeViaWacupPlugin(path_, info) && info.total_samples > 0) {
+            new_end = info.total_samples;
+        }
+    }
+
+    start_sample_ = new_start;
+    end_sample_ = new_end;
+    delivered_samples_ = 0;
+    eof_ = (end_sample_ > 0 && cur_abs_sample_ >= end_sample_);
+    return true;
 }
 
 bool WacupExtendedDecoder::SkipForwardTo(int64_t target_abs, int* killswitch) {
@@ -500,6 +526,7 @@ bool WacupExtendedDecoder::SkipForwardTo(int64_t target_abs, int* killswitch) {
             return false;
         }
         if (got <= 0) {
+            stream_eof_ = true;
             eof_ = true;
             delivered_samples_ = std::max<int64_t>(0, cur_abs_sample_ - start_sample_);
             return true;
@@ -527,6 +554,7 @@ bool WacupExtendedDecoder::SeekToTrackMs(int64_t rel_ms, int* killswitch) {
         if (r) {
             cur_abs_sample_ = target_abs;
             delivered_samples_ = rel_samples;
+            stream_eof_ = false;
             eof_ = (end_sample_ > 0 && cur_abs_sample_ >= end_sample_);
             return true;
         }
@@ -542,6 +570,7 @@ bool WacupExtendedDecoder::SeekToTrackMs(int64_t rel_ms, int* killswitch) {
         handle_ = fn_open_(path_.c_str(), &sz, &b, &nc, &sr);
         if (!handle_) return false;
         cur_abs_sample_ = 0;
+        stream_eof_ = false;
     }
 
     if (!SkipForwardTo(target_abs, killswitch)) {
@@ -597,6 +626,7 @@ int WacupExtendedDecoder::ReadPcm(uint8_t* dst, size_t max_bytes, int* killswitc
     intptr_t got = fn_getdata_(handle_, reinterpret_cast<char*>(dst), want_bytes,
                                killswitch ? killswitch : &dummy_kill);
     if (got <= 0) {
+        stream_eof_ = true;
         eof_ = true;
         return static_cast<int>(got);
     }

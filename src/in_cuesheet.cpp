@@ -37,16 +37,21 @@ static wchar_t g_plugin_desc[] = L"CUE Sheet Input Plug-in v1.0 (x86)";
 #endif
 static char g_file_exts[] = "CUE\0CUE Sheet (*.CUE)\0";
 
+constexpr UINT_PTR kTimerDeferredStop = 0x43554750;
+
 // Playback state (guarded across UI and decode threads)
 struct PlaybackState {
     AudioTrackSource source;
     std::wstring current_uri;
     std::wstring current_title;
+    std::wstring current_audio_norm;
+    int64_t current_end_frames = -1;
     int duration_ms = 0;
     int sample_rate = 0;
     int channels = 0;
     int bps = 16;
     int bitrate = 0;
+    int last_maxlatency = 0;
 
     HANDLE thread = nullptr;
     std::atomic<int> kill_thread{0};
@@ -54,7 +59,10 @@ struct PlaybackState {
     std::atomic<int> seek_needed{-1};
     std::atomic<int> paused{0};
     std::atomic<int> decode_pos_ms{0};
+    std::atomic<int> natural_eof{0};
+    std::atomic<int> out_time_base_ms{0};
     bool out_opened = false;
+    bool deferred_stop = false;
 };
 
 PlaybackState g_play;
@@ -180,6 +188,7 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
                 seek_ms = g_play.duration_ms;
             }
             if (g_play.source.SeekMs(seek_ms, &g_play.kill_flag_raw)) {
+                g_play.out_time_base_ms.store(0, std::memory_order_release);
                 g_play.decode_pos_ms.store(seek_ms, std::memory_order_release);
                 if (g_mod.outMod) {
                     g_mod.outMod->Flush(seek_ms);
@@ -196,6 +205,7 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
             }
             if (!g_play.kill_thread.load(std::memory_order_acquire) &&
                 g_play.seek_needed.load(std::memory_order_acquire) == -1) {
+                g_play.natural_eof.store(1, std::memory_order_release);
                 if (g_mod.hMainWindow) {
                     PostMessageW(g_mod.hMainWindow, WM_WA_MPEG_EOF, 0, 0);
                 }
@@ -228,7 +238,12 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
         }
 
         int cur_pos_ms = g_play.decode_pos_ms.load(std::memory_order_relaxed);
-        int vis_ts = (g_mod.outMod) ? g_mod.outMod->GetWrittenTime() : cur_pos_ms;
+        int vis_ts = cur_pos_ms;
+        if (g_mod.outMod) {
+            int raw_written = g_mod.outMod->GetWrittenTime();
+            int base_ms = g_play.out_time_base_ms.load(std::memory_order_acquire);
+            vis_ts = std::max(0, raw_written - base_ms);
+        }
 
         if (g_mod.SAAddPCMData) {
             g_mod.SAAddPCMData(pcm_buf.data(), nch, bps, vis_ts);
@@ -279,7 +294,100 @@ int __cdecl Init() {
     return IN_INIT_SUCCESS;
 }
 
+void FinalizeDeferredStop(bool called_from_timer) {
+    if (g_mod.hMainWindow && IsWindow(g_mod.hMainWindow)) {
+        KillTimer(g_mod.hMainWindow, kTimerDeferredStop);
+    }
+    if (!g_play.deferred_stop) {
+        return;
+    }
+    g_play.deferred_stop = false;
+    g_play.natural_eof.store(0, std::memory_order_release);
+
+    // If the fallback timer fired and another input plugin is already playing,
+    // do not close outMod (it is now owned by that plugin).
+    bool other_playing = false;
+    if (called_from_timer && g_mod.hMainWindow && IsWindow(g_mod.hMainWindow)) {
+        other_playing = (SendMessageW(g_mod.hMainWindow, WM_WA_IPC, 0, IPC_ISPLAYING) != 0);
+    }
+    if (g_play.out_opened && g_mod.outMod) {
+        if (!other_playing) {
+            g_mod.outMod->Close();
+        }
+        g_play.out_opened = false;
+    }
+    if (!other_playing && g_mod.SAVSADeInit) {
+        g_mod.SAVSADeInit();
+    }
+    g_play.source.Close();
+    g_play.current_audio_norm.clear();
+    g_play.current_end_frames = -1;
+    g_play.out_time_base_ms.store(0, std::memory_order_release);
+    g_play.paused.store(0, std::memory_order_release);
+    g_play.seek_needed.store(-1, std::memory_order_release);
+}
+
+VOID CALLBACK DeferredStopTimerProc(HWND, UINT, UINT_PTR, DWORD) {
+    DebugLog(L"DeferredStopTimerProc fired -> finalizing deferred stop");
+    FinalizeDeferredStop(true);
+}
+
+// Checks on the UI thread whether WACUP is immediately advancing from the just-finished track
+// onto the contiguous next CUE track in the exact same underlying audio image.
+bool IsNextPlaylistTrackContiguous() {
+    if (g_play.current_end_frames < 0 || g_play.current_audio_norm.empty()) {
+        return false;
+    }
+    if (!g_mod.hMainWindow || !IsWindow(g_mod.hMainWindow)) {
+        return false;
+    }
+
+    if (SendMessageW(g_mod.hMainWindow, WM_WA_IPC, 0, IPC_GET_SHUFFLE) != 0) {
+        return false;
+    }
+    if (SendMessageW(g_mod.hMainWindow, WM_WA_IPC, 0, IPC_GET_MANUALPLADVANCE) != 0) {
+        return false;
+    }
+
+    int len = static_cast<int>(SendMessageW(g_mod.hMainWindow, WM_WA_IPC, 0, IPC_GETLISTLENGTH));
+    int pos = static_cast<int>(SendMessageW(g_mod.hMainWindow, WM_WA_IPC, 0, IPC_GETLISTPOS));
+    if (len <= 0 || pos < 0 || pos >= len) {
+        return false;
+    }
+
+    auto matches_contiguous = [&](int idx) -> bool {
+        if (idx < 0 || idx >= len) return false;
+        const wchar_t* next_fn = reinterpret_cast<const wchar_t*>(
+            SendMessageW(g_mod.hMainWindow, WM_WA_IPC, static_cast<WPARAM>(idx), IPC_GETPLAYLISTFILEW));
+        if (!next_fn || !next_fn[0] || !IsAnyCueInput(next_fn)) {
+            return false;
+        }
+        std::shared_ptr<const CueSheet> next_sheet;
+        const CueTrack* next_track = nullptr;
+        bool is_virt = false;
+        if (!ResolveCueAndTrack(next_fn, next_sheet, next_track, is_virt) || !next_track) {
+            return false;
+        }
+        return NormalizePathForCompare(next_track->audio_file) == g_play.current_audio_norm &&
+               next_track->index01_frames == g_play.current_end_frames;
+    };
+
+    const wchar_t* cur_fn = reinterpret_cast<const wchar_t*>(
+        SendMessageW(g_mod.hMainWindow, WM_WA_IPC, static_cast<WPARAM>(pos), IPC_GETPLAYLISTFILEW));
+    std::wstring active_uri;
+    {
+        std::lock_guard<std::mutex> lock(g_meta_mutex);
+        active_uri = g_play.current_uri;
+    }
+    if (cur_fn && !active_uri.empty() && _wcsicmp(cur_fn, active_uri.c_str()) == 0) {
+        return matches_contiguous(pos + 1);
+    }
+    // Some hosts advance playlist position before calling Stop() on the old track.
+    return matches_contiguous(pos);
+}
+
 void __cdecl Quit() {
+    FinalizeDeferredStop(false);
     Stop();
     ShutdownMediaLibraryIntegration();
     UninstallPlaylistHook();
@@ -355,10 +463,15 @@ int __cdecl IsOurFile(const wchar_t* fn) {
 int __cdecl Play(const wchar_t* fn) {
     DebugLog(L"Play(%ls)", fn ? fn : L"(null)");
     if (!fn || !fn[0]) {
+        FinalizeDeferredStop(false);
         return -1;
     }
 
-    if (g_play.thread || g_play.out_opened || g_play.source.IsOpen()) {
+    if (g_play.deferred_stop && g_mod.hMainWindow && IsWindow(g_mod.hMainWindow)) {
+        KillTimer(g_mod.hMainWindow, kTimerDeferredStop);
+    }
+
+    if (!g_play.deferred_stop && (g_play.thread || g_play.out_opened || g_play.source.IsOpen())) {
         Stop();
     }
 
@@ -367,6 +480,7 @@ int __cdecl Play(const wchar_t* fn) {
     if (IsBareCueFile(fn) && GetSettings().auto_expand) {
         auto sheet = GetCachedCueSheet(fn);
         if (sheet && !sheet->tracks.empty() && IsFileInWinampPlaylist(fn)) {
+            FinalizeDeferredStop(false);
             ScheduleCuePlaylistExpansion(true);
             return 1; // stop cleanly; WM_APP_EXPAND_CUE will replace entry and trigger IPC_STARTPLAY
         }
@@ -376,40 +490,68 @@ int __cdecl Play(const wchar_t* fn) {
     const CueTrack* track = nullptr;
     bool is_virtual = false;
     if (!ResolveCueAndTrack(fn, sheet, track, is_virtual) || !track) {
+        FinalizeDeferredStop(false);
         return -1;
     }
 
-    if (!g_play.source.Open(*sheet, *track, GetSettings().stop_at_pregap, 0)) {
-        return -1;
+    const bool stop_at_pregap = GetSettings().stop_at_pregap;
+    bool gapless_hit = false;
+
+    if (g_play.deferred_stop && g_play.out_opened && g_play.source.IsOpen()) {
+        if (g_play.source.ContinueTrack(*sheet, *track, stop_at_pregap) &&
+            static_cast<int>(g_play.source.SampleRate()) == g_play.sample_rate &&
+            static_cast<int>(g_play.source.Channels()) == g_play.channels &&
+            static_cast<int>(g_play.source.BitsPerSample()) == g_play.bps) {
+            gapless_hit = true;
+            g_play.deferred_stop = false;
+            DebugLog(L"Play() GAPLESS HIT track %d (reused decoder & outMod)", track->number);
+        } else {
+            FinalizeDeferredStop(false);
+        }
     }
 
-    const int srate = static_cast<int>(g_play.source.SampleRate());
-    const int nch = static_cast<int>(g_play.source.Channels());
-    const int bps = static_cast<int>(g_play.source.BitsPerSample());
-    const int bitrate = g_play.source.BitrateKbps();
-    const int dur_ms = static_cast<int>(std::max<int64_t>(0, g_play.source.DurationMs()));
+    int maxlatency = g_play.last_maxlatency;
+    if (!gapless_hit) {
+        if (!g_play.source.Open(*sheet, *track, stop_at_pregap, 0)) {
+            return -1;
+        }
 
-    if (srate <= 0 || nch <= 0 || bps <= 0 || !g_mod.outMod) {
-        g_play.source.Close();
-        return 1;
+        const int srate = static_cast<int>(g_play.source.SampleRate());
+        const int nch = static_cast<int>(g_play.source.Channels());
+        const int bps = static_cast<int>(g_play.source.BitsPerSample());
+
+        if (srate <= 0 || nch <= 0 || bps <= 0 || !g_mod.outMod) {
+            g_play.source.Close();
+            return 1;
+        }
+
+        maxlatency = g_mod.outMod->Open(srate, nch, bps, -1, -1);
+        if (maxlatency < 0) {
+            g_play.source.Close();
+            return 1;
+        }
+
+        g_play.out_opened = true;
+        g_play.last_maxlatency = maxlatency;
+        g_play.sample_rate = srate;
+        g_play.channels = nch;
+        g_play.bps = bps;
+        g_play.out_time_base_ms.store(0, std::memory_order_release);
+    } else {
+        int base_ms = g_mod.outMod ? g_mod.outMod->GetWrittenTime() : 0;
+        if (base_ms < 0) base_ms = 0;
+        g_play.out_time_base_ms.store(base_ms, std::memory_order_release);
     }
 
-    int maxlatency = g_mod.outMod->Open(srate, nch, bps, -1, -1);
-    if (maxlatency < 0) {
-        g_play.source.Close();
-        return 1;
-    }
-
-    g_play.out_opened = true;
-    g_play.sample_rate = srate;
-    g_play.channels = nch;
-    g_play.bps = bps;
-    g_play.bitrate = bitrate;
-    g_play.duration_ms = dur_ms;
+    g_play.bitrate = g_play.source.BitrateKbps();
+    g_play.duration_ms = static_cast<int>(std::max<int64_t>(0, g_play.source.DurationMs()));
+    g_play.current_audio_norm = NormalizePathForCompare(track->audio_file);
+    g_play.current_end_frames = stop_at_pregap ? track->end_frames_excl_pregap : track->end_frames;
     g_play.paused.store(0, std::memory_order_release);
     g_play.seek_needed.store(-1, std::memory_order_release);
     g_play.kill_flag_raw = 0;
     g_play.kill_thread.store(0, std::memory_order_release);
+    g_play.natural_eof.store(0, std::memory_order_release);
     g_play.decode_pos_ms.store(0, std::memory_order_release);
 
     {
@@ -419,23 +561,30 @@ int __cdecl Play(const wchar_t* fn) {
     }
 
     if (g_mod.SetInfo) {
-        g_mod.SetInfo(bitrate, srate / 1000, nch, 1);
+        g_mod.SetInfo(g_play.bitrate, g_play.sample_rate / 1000, g_play.channels, 1);
+    }
+    if (gapless_hit && g_mod.SAVSADeInit) {
+        g_mod.SAVSADeInit();
     }
     if (g_mod.SAVSAInit) {
-        g_mod.SAVSAInit(maxlatency, srate);
+        g_mod.SAVSAInit(maxlatency, g_play.sample_rate);
     }
     if (g_mod.VSASetInfo) {
-        g_mod.VSASetInfo(srate, nch);
+        g_mod.VSASetInfo(g_play.sample_rate, g_play.channels);
     }
-    g_mod.outMod->SetVolume(-666);
+    if (!gapless_hit && g_mod.outMod) {
+        g_mod.outMod->SetVolume(-666);
+    }
 
     DWORD tid = 0;
     g_play.thread = CreateThread(nullptr, 0, DecodeThreadProc, nullptr, 0, &tid);
     if (!g_play.thread) {
-        g_mod.outMod->Close();
+        if (g_mod.outMod) g_mod.outMod->Close();
         g_play.out_opened = false;
         if (g_mod.SAVSADeInit) g_mod.SAVSADeInit();
         g_play.source.Close();
+        g_play.current_audio_norm.clear();
+        g_play.current_end_frames = -1;
         return 1;
     }
 
@@ -461,6 +610,11 @@ int __cdecl IsPaused() {
 }
 
 void __cdecl Stop() {
+    if (g_play.deferred_stop) {
+        FinalizeDeferredStop(false);
+        return;
+    }
+
     if (g_play.thread) {
         g_play.kill_flag_raw = 1;
         g_play.kill_thread.store(1, std::memory_order_release);
@@ -470,6 +624,16 @@ void __cdecl Stop() {
         CloseHandle(g_play.thread);
         g_play.thread = nullptr;
     }
+
+    if (g_play.natural_eof.load(std::memory_order_acquire) == 1 &&
+        g_play.out_opened && g_play.source.IsOpen() &&
+        IsNextPlaylistTrackContiguous()) {
+        g_play.deferred_stop = true;
+        SetTimer(g_mod.hMainWindow, kTimerDeferredStop, 200, DeferredStopTimerProc);
+        DebugLog(L"Stop() deferred for sample-accurate gapless continuation");
+        return;
+    }
+
     if (g_play.out_opened && g_mod.outMod) {
         g_mod.outMod->Close();
         g_play.out_opened = false;
@@ -478,6 +642,10 @@ void __cdecl Stop() {
         g_mod.SAVSADeInit();
     }
     g_play.source.Close();
+    g_play.current_audio_norm.clear();
+    g_play.current_end_frames = -1;
+    g_play.natural_eof.store(0, std::memory_order_release);
+    g_play.out_time_base_ms.store(0, std::memory_order_release);
     g_play.paused.store(0, std::memory_order_release);
     g_play.seek_needed.store(-1, std::memory_order_release);
 }
@@ -492,7 +660,14 @@ int __cdecl GetOutputTime() {
         return pending;
     }
     if (g_mod.outMod && g_play.out_opened) {
-        return g_mod.outMod->GetOutputTime();
+        int raw = g_mod.outMod->GetOutputTime();
+        int base = g_play.out_time_base_ms.load(std::memory_order_acquire);
+        int rel = raw - base;
+        if (rel < 0) rel = 0;
+        if (g_play.duration_ms > 0 && rel > g_play.duration_ms) {
+            rel = g_play.duration_ms;
+        }
+        return rel;
     }
     return g_play.decode_pos_ms.load(std::memory_order_acquire);
 }
@@ -523,7 +698,49 @@ void __cdecl EQSet(int, char[10], int) {
 
 struct ExtendedReadContext {
     AudioTrackSource source;
+    bool as_float = false;
+    std::vector<uint8_t> pcm_scratch;
 };
+
+intptr_t OpenExtendedReadInternal(const wchar_t* fn, int* size, int* bps, int* nch, int* srate, bool as_float) {
+    if (!fn || !fn[0] || !IsAnyCueInput(fn)) {
+        return 0;
+    }
+
+    std::shared_ptr<const CueSheet> sheet;
+    const CueTrack* track = nullptr;
+    bool is_virtual = false;
+    if (!ResolveCueAndTrack(fn, sheet, track, is_virtual) || !track) {
+        return 0;
+    }
+
+    int pref_bps = (!as_float && bps && (*bps == 16 || *bps == 24)) ? *bps : 0;
+    auto* ctx = new ExtendedReadContext();
+    ctx->as_float = as_float;
+    if (!ctx->source.Open(*sheet, *track, GetSettings().stop_at_pregap, pref_bps)) {
+        delete ctx;
+        return 0;
+    }
+
+    const int out_bps = as_float ? 32 : static_cast<int>(ctx->source.BitsPerSample());
+    if (bps) *bps = out_bps;
+    if (nch) *nch = static_cast<int>(ctx->source.Channels());
+    if (srate) *srate = static_cast<int>(ctx->source.SampleRate());
+    if (size) {
+        int64_t total_bytes = ctx->source.TotalTrackSamples() *
+                              static_cast<int64_t>(ctx->source.Channels()) *
+                              static_cast<int64_t>(out_bps / 8);
+        if (total_bytes <= 0) {
+            *size = -1;
+        } else if (total_bytes > INT_MAX) {
+            *size = INT_MAX;
+        } else {
+            *size = static_cast<int>(total_bytes);
+        }
+    }
+
+    return reinterpret_cast<intptr_t>(ctx);
+}
 
 } // namespace
 
@@ -727,41 +944,12 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
 
 __declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_openW(
     const wchar_t* fn, int* size, int* bps, int* nch, int* srate) {
-    if (!fn || !fn[0] || !IsAnyCueInput(fn)) {
-        return 0;
-    }
+    return OpenExtendedReadInternal(fn, size, bps, nch, srate, false);
+}
 
-    std::shared_ptr<const CueSheet> sheet;
-    const CueTrack* track = nullptr;
-    bool is_virtual = false;
-    if (!ResolveCueAndTrack(fn, sheet, track, is_virtual) || !track) {
-        return 0;
-    }
-
-    int pref_bps = (bps && (*bps == 16 || *bps == 24)) ? *bps : 0;
-    auto* ctx = new ExtendedReadContext();
-    if (!ctx->source.Open(*sheet, *track, GetSettings().stop_at_pregap, pref_bps)) {
-        delete ctx;
-        return 0;
-    }
-
-    if (bps) *bps = static_cast<int>(ctx->source.BitsPerSample());
-    if (nch) *nch = static_cast<int>(ctx->source.Channels());
-    if (srate) *srate = static_cast<int>(ctx->source.SampleRate());
-    if (size) {
-        int64_t total_bytes = ctx->source.TotalTrackSamples() *
-                              static_cast<int64_t>(ctx->source.Channels()) *
-                              static_cast<int64_t>(ctx->source.BitsPerSample() / 8);
-        if (total_bytes <= 0) {
-            *size = -1;
-        } else if (total_bytes > INT_MAX) {
-            *size = INT_MAX;
-        } else {
-            *size = static_cast<int>(total_bytes);
-        }
-    }
-
-    return reinterpret_cast<intptr_t>(ctx);
+__declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_openW_float(
+    const wchar_t* fn, int* size, int* bps, int* nch, int* srate) {
+    return OpenExtendedReadInternal(fn, size, bps, nch, srate, true);
 }
 
 __declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_getData(
@@ -773,7 +961,81 @@ __declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_getData(
     if (killswitch && *killswitch) {
         return 0;
     }
-    return ctx->source.ReadPcm(reinterpret_cast<uint8_t*>(dest), len, killswitch);
+    if (!ctx->as_float) {
+        return ctx->source.ReadPcm(reinterpret_cast<uint8_t*>(dest), len, killswitch);
+    }
+
+    const size_t nch = static_cast<size_t>(ctx->source.Channels());
+    const uint32_t src_bps = ctx->source.BitsPerSample();
+    if (nch == 0 || (src_bps != 8 && src_bps != 16 && src_bps != 24 && src_bps != 32)) {
+        return -1;
+    }
+
+    const size_t out_frame_bytes = nch * sizeof(float);
+    const size_t src_frame_bytes = nch * (src_bps / 8);
+    const size_t max_frames = len / out_frame_bytes;
+    if (max_frames == 0) {
+        return 0;
+    }
+
+    const size_t src_bytes_needed = max_frames * src_frame_bytes;
+    if (ctx->pcm_scratch.size() < src_bytes_needed) {
+        ctx->pcm_scratch.resize(src_bytes_needed);
+    }
+
+    int got = ctx->source.ReadPcm(ctx->pcm_scratch.data(), src_bytes_needed, killswitch);
+    if (got <= 0) {
+        return got;
+    }
+
+    const size_t frames_got = static_cast<size_t>(got) / src_frame_bytes;
+    const size_t total_samples = frames_got * nch;
+    const uint8_t* src = ctx->pcm_scratch.data();
+    char* out_bytes = dest;
+
+    if (src_bps == 16) {
+        constexpr float kScale16 = 1.0f / 32768.0f;
+        for (size_t i = 0; i < total_samples; ++i) {
+            int16_t s16 = static_cast<int16_t>(static_cast<uint16_t>(src[0]) |
+                                               (static_cast<uint16_t>(src[1]) << 8));
+            float fv = static_cast<float>(s16) * kScale16;
+            std::memcpy(out_bytes, &fv, sizeof(float));
+            out_bytes += sizeof(float);
+            src += 2;
+        }
+    } else if (src_bps == 24) {
+        constexpr float kScale24 = 1.0f / 8388608.0f;
+        for (size_t i = 0; i < total_samples; ++i) {
+            int32_t s24 = static_cast<int32_t>(src[0]) |
+                          (static_cast<int32_t>(src[1]) << 8) |
+                          (static_cast<int32_t>(static_cast<int8_t>(src[2])) << 16);
+            float fv = static_cast<float>(s24) * kScale24;
+            std::memcpy(out_bytes, &fv, sizeof(float));
+            out_bytes += sizeof(float);
+            src += 3;
+        }
+    } else if (src_bps == 32) {
+        constexpr double kScale32 = 1.0 / 2147483648.0;
+        for (size_t i = 0; i < total_samples; ++i) {
+            uint32_t u32 = static_cast<uint32_t>(src[0]) |
+                           (static_cast<uint32_t>(src[1]) << 8) |
+                           (static_cast<uint32_t>(src[2]) << 16) |
+                           (static_cast<uint32_t>(src[3]) << 24);
+            float fv = static_cast<float>(static_cast<double>(static_cast<int32_t>(u32)) * kScale32);
+            std::memcpy(out_bytes, &fv, sizeof(float));
+            out_bytes += sizeof(float);
+            src += 4;
+        }
+    } else {
+        constexpr float kScale8 = 1.0f / 128.0f;
+        for (size_t i = 0; i < total_samples; ++i) {
+            float fv = static_cast<float>(static_cast<int>(src[i]) - 128) * kScale8;
+            std::memcpy(out_bytes, &fv, sizeof(float));
+            out_bytes += sizeof(float);
+        }
+    }
+
+    return static_cast<intptr_t>(frames_got * out_frame_bytes);
 }
 
 __declspec(dllexport) int __cdecl winampGetExtendedRead_setTime(

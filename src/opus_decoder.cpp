@@ -579,6 +579,7 @@ bool OpusTrackDecoder::Open(const std::wstring& path, int64_t start_sample, int6
 
     clip_max_granule_ = static_cast<int64_t>(pre_skip_) + end_sample_;
     delivered_samples_ = 0;
+    stream_eof_ = false;
     eof_ = (start_sample_ >= end_sample_);
 
     if (!eof_) {
@@ -626,8 +627,35 @@ void OpusTrackDecoder::Close() {
     read_offset_ = 0;
     discard_leading_continuation_ = false;
     eof_ = false;
+    stream_eof_ = false;
     pending_packet_.clear();
     ClearFifo();
+}
+
+bool OpusTrackDecoder::ContinueToRange(int64_t new_start_sample, int64_t new_end_sample) {
+    if (!decoder_ || !file_handle_ || end_sample_ <= 0 || delivered_samples_ <= 0) {
+        return false;
+    }
+    if ((start_sample_ + delivered_samples_) != end_sample_ || new_start_sample != end_sample_) {
+        return false;
+    }
+    if (stream_eof_ && pcm_fifo_pos_ >= pcm_fifo_.size()) {
+        return false;
+    }
+
+    int64_t clamped_end = 0;
+    if (new_end_sample >= 0) {
+        clamped_end = std::max(new_start_sample, std::min(new_end_sample, total_file_samples_));
+    } else {
+        clamped_end = total_file_samples_;
+    }
+
+    start_sample_ = new_start_sample;
+    end_sample_ = clamped_end;
+    clip_max_granule_ = static_cast<int64_t>(pre_skip_) + end_sample_;
+    delivered_samples_ = 0;
+    eof_ = (start_sample_ >= end_sample_);
+    return true;
 }
 
 bool OpusTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
@@ -642,6 +670,7 @@ bool OpusTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
 
     ClearFifo();
     pending_packet_.clear();
+    stream_eof_ = false;
 
     if (target_granule >= clip_max_granule_) {
         delivered_samples_ = end_sample_ - start_sample_;
@@ -752,15 +781,9 @@ void OpusTrackDecoder::EmitDecodedPacket(const int16_t* pcm, int nsamp,
     if (page_end_granule >= 0 && eff_end > page_end_granule) {
         eff_end = page_end_granule;
     }
-    if (eff_end > clip_max_granule_) {
-        eff_end = clip_max_granule_;
-    }
 
     int64_t emit_start = std::max<int64_t>(pkt_start_granule, clip_min_granule_);
     if (emit_start >= eff_end) {
-        if (pkt_end_granule >= clip_max_granule_) {
-            eof_ = true;
-        }
         return;
     }
 
@@ -786,15 +809,14 @@ void OpusTrackDecoder::EmitDecodedPacket(const int16_t* pcm, int nsamp,
         }
     }
 
-    if (eff_end >= clip_max_granule_) {
-        eof_ = true;
-    }
+    // Keep trailing samples past clip_max_granule_ in pcm_fifo_ for zero-reset gapless continuation.
+    clip_min_granule_ = eff_end;
 }
 
 bool OpusTrackDecoder::DecodeNextPage() {
     OggPage page;
     if (!ReadNextStreamPage(page)) {
-        eof_ = true;
+        stream_eof_ = true;
         return false;
     }
 
@@ -882,22 +904,38 @@ bool OpusTrackDecoder::DecodeNextPage() {
         cur_granule_ = pkt_granule;
     }
     if (is_eos) {
-        eof_ = true;
+        stream_eof_ = true;
     }
     return true;
 }
 
 int OpusTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
-    if (!decoder_ || !dst || max_bytes == 0) {
+    if (!decoder_ || !dst || max_bytes == 0 || eof_) {
         return 0;
     }
 
     const size_t frame_bytes = static_cast<size_t>(channels_) * 2;
     if (frame_bytes == 0) return -1;
 
+    int64_t remaining_samples = end_sample_ - (start_sample_ + delivered_samples_);
+    if (remaining_samples <= 0) {
+        eof_ = true;
+        return 0;
+    }
+
+    size_t want_bytes = (max_bytes / frame_bytes) * frame_bytes;
+    int64_t remaining_bytes = remaining_samples * static_cast<int64_t>(frame_bytes);
+    if (static_cast<int64_t>(want_bytes) > remaining_bytes) {
+        want_bytes = static_cast<size_t>(remaining_bytes);
+    }
+    if (want_bytes == 0) {
+        return 0;
+    }
+
     while (pcm_fifo_pos_ >= pcm_fifo_.size()) {
         ClearFifo();
-        if (eof_) {
+        if (stream_eof_) {
+            eof_ = true;
             return 0;
         }
         if (!DecodeNextPage()) {
@@ -907,10 +945,14 @@ int OpusTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
 
     size_t avail = pcm_fifo_.size() - pcm_fifo_pos_;
     if (avail == 0) {
+        if (stream_eof_) {
+            eof_ = true;
+        }
         return 0;
     }
 
-    size_t to_copy = std::min(avail, (max_bytes / frame_bytes) * frame_bytes);
+    size_t to_copy = std::min(avail, want_bytes);
+    to_copy = (to_copy / frame_bytes) * frame_bytes;
     if (to_copy == 0) {
         return 0;
     }
@@ -922,6 +964,9 @@ int OpusTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
     }
 
     delivered_samples_ += static_cast<int64_t>(to_copy / frame_bytes);
+    if (start_sample_ + delivered_samples_ >= end_sample_) {
+        eof_ = true;
+    }
     return static_cast<int>(to_copy);
 }
 

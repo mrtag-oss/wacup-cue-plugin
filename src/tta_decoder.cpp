@@ -435,6 +435,7 @@ void TtaTrackDecoder::Close() {
     end_sample_ = 0;
     delivered_samples_ = 0;
     eof_ = false;
+    stream_eof_ = false;
     cur_frame_index_ = UINT32_MAX;
     cur_frame_samples_ = 0;
     cur_frame_pos_ = 0;
@@ -593,8 +594,31 @@ bool TtaTrackDecoder::DecodeFrame(uint32_t frame_index) {
     return true;
 }
 
+bool TtaTrackDecoder::ContinueToRange(int64_t new_start_sample, int64_t new_end_sample) {
+    if (!file_handle_ || stream_eof_ || end_sample_ <= 0 || delivered_samples_ <= 0) {
+        return false;
+    }
+    if ((start_sample_ + delivered_samples_) != end_sample_ || new_start_sample != end_sample_) {
+        return false;
+    }
+
+    int64_t clamped_end = 0;
+    if (new_end_sample < 0 || new_end_sample > total_file_samples_) {
+        clamped_end = total_file_samples_;
+    } else {
+        clamped_end = std::max(new_start_sample, new_end_sample);
+    }
+
+    start_sample_ = new_start_sample;
+    end_sample_ = clamped_end;
+    delivered_samples_ = 0;
+    eof_ = (start_sample_ >= end_sample_);
+    return true;
+}
+
 bool TtaTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
     if (!file_handle_ || frame_len_ == 0) return false;
+    stream_eof_ = false;
     int64_t track_len = end_sample_ - start_sample_;
     if (rel_sample < 0) rel_sample = 0;
     if (rel_sample > track_len) rel_sample = track_len;
@@ -640,12 +664,14 @@ int TtaTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         if (cur_frame_index_ >= total_frames_ || cur_frame_pos_ >= cur_frame_samples_) {
             int64_t abs_sample = start_sample_ + delivered_samples_;
             if (abs_sample >= end_sample_ || abs_sample >= total_file_samples_) {
+                if (abs_sample >= total_file_samples_) stream_eof_ = true;
                 eof_ = true;
                 break;
             }
             uint32_t next_frame = static_cast<uint32_t>(abs_sample / frame_len_);
             uint32_t next_pos = static_cast<uint32_t>(abs_sample % frame_len_);
             if (!DecodeFrame(next_frame)) {
+                stream_eof_ = true;
                 eof_ = true;
                 return written_samples > 0 ? static_cast<int>(written_samples * frame_bytes) : -1;
             }

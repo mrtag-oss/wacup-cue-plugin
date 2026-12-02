@@ -3,6 +3,7 @@ EXPORTS
     winampGetInModule2
     winampGetExtendedFileInfoW
     winampGetExtendedRead_openW
+    winampGetExtendedRead_openW_float
     winampGetExtendedRead_getData
     winampGetExtendedRead_setTime
     winampGetExtendedRead_close

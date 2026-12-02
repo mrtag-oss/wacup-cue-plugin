@@ -512,6 +512,7 @@ bool FlacTrackDecoder::Open(const std::wstring& path, int64_t start_sample, int6
     clip_min_sample_ = start_sample_;
     delivered_samples_ = 0;
     eof_ = (start_sample_ >= end_sample_ && total_file_samples_ > 0);
+    stream_eof_ = false;
     error_ = false;
     ClearFifo();
 
@@ -564,7 +565,33 @@ void FlacTrackDecoder::Close() {
     }
     ClearFifo();
     eof_ = false;
+    stream_eof_ = false;
     error_ = false;
+}
+
+bool FlacTrackDecoder::ContinueToRange(int64_t new_start_sample, int64_t new_end_sample) {
+    if (!decoder_ || error_ || end_sample_ <= 0 || delivered_samples_ <= 0) {
+        return false;
+    }
+    if ((start_sample_ + delivered_samples_) != end_sample_ || new_start_sample != end_sample_) {
+        return false;
+    }
+    if (stream_eof_ && pcm_fifo_pos_ >= pcm_fifo_.size()) {
+        return false;
+    }
+
+    int64_t clamped_end = 0;
+    if (new_end_sample < 0 || (total_file_samples_ > 0 && new_end_sample > total_file_samples_)) {
+        clamped_end = total_file_samples_;
+    } else {
+        clamped_end = std::max(new_start_sample, new_end_sample);
+    }
+
+    start_sample_ = new_start_sample;
+    end_sample_ = clamped_end;
+    delivered_samples_ = 0;
+    eof_ = (start_sample_ >= end_sample_ && total_file_samples_ > 0);
+    return true;
 }
 
 bool FlacTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
@@ -577,6 +604,7 @@ bool FlacTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
     ClearFifo();
     clip_min_sample_ = abs_target;
     delivered_samples_ = rel_sample;
+    stream_eof_ = false;
     eof_ = (end_sample_ > 0 && abs_target >= end_sample_);
     error_ = false;
 
@@ -618,12 +646,9 @@ void FlacTrackDecoder::AppendFramePcm(const void* frame_ptr, const int32_t* cons
     int64_t frame_end = frame_start + static_cast<int64_t>(blocksize);
 
     int64_t keep_start = std::max(frame_start, clip_min_sample_);
-    int64_t keep_end = (end_sample_ > 0) ? std::min(frame_end, end_sample_) : frame_end;
+    int64_t keep_end = frame_end;
 
     if (keep_start >= keep_end) {
-        if (end_sample_ > 0 && frame_end >= end_sample_) {
-            eof_ = true;
-        }
         return;
     }
 
@@ -685,15 +710,13 @@ void FlacTrackDecoder::AppendFramePcm(const void* frame_ptr, const int32_t* cons
         }
     }
 
-    // Advance clip_min_sample_ so duplicate frames can never repeat samples
+    // Advance clip_min_sample_ so duplicate frames can never repeat samples.
+    // Trailing samples past end_sample_ stay in pcm_fifo_ for zero-seek gapless continuation.
     clip_min_sample_ = keep_end;
-    if (end_sample_ > 0 && keep_end >= end_sample_) {
-        eof_ = true;
-    }
 }
 
 int FlacTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
-    if (!decoder_ || !dst || max_bytes == 0) {
+    if (!decoder_ || !dst || max_bytes == 0 || eof_) {
         return 0;
     }
 
@@ -702,15 +725,27 @@ int FlacTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
     max_bytes = (max_bytes / frame_bytes) * frame_bytes;
     if (max_bytes == 0) return 0;
 
+    if (end_sample_ > 0) {
+        int64_t remaining_samples = end_sample_ - (start_sample_ + delivered_samples_);
+        if (remaining_samples <= 0) {
+            eof_ = true;
+            return 0;
+        }
+        int64_t remaining_bytes = remaining_samples * static_cast<int64_t>(frame_bytes);
+        if (static_cast<int64_t>(max_bytes) > remaining_bytes) {
+            max_bytes = static_cast<size_t>(remaining_bytes);
+        }
+    }
+
     auto* dec = static_cast<FLAC__StreamDecoder*>(decoder_);
-    while ((pcm_fifo_.size() - pcm_fifo_pos_) < max_bytes && !eof_) {
+    while ((pcm_fifo_.size() - pcm_fifo_pos_) < max_bytes && !stream_eof_) {
         error_ = false;
         int ok = g_flac_api.decoder_process_single(dec);
         FLAC__StreamDecoderState st = g_flac_api.decoder_get_state(dec);
         if (!ok || st == FLAC__STREAM_DECODER_END_OF_STREAM ||
             st == FLAC__STREAM_DECODER_ABORTED ||
             st == FLAC__STREAM_DECODER_MEMORY_ALLOCATION_ERROR) {
-            eof_ = true;
+            stream_eof_ = true;
             break;
         }
     }
@@ -727,6 +762,12 @@ int FlacTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
             pcm_fifo_.clear();
             pcm_fifo_pos_ = 0;
         }
+    }
+
+    if (end_sample_ > 0 && (start_sample_ + delivered_samples_) >= end_sample_) {
+        eof_ = true;
+    } else if (to_copy == 0 && stream_eof_) {
+        eof_ = true;
     }
     return static_cast<int>(to_copy);
 }

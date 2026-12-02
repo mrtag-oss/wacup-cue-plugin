@@ -83,6 +83,7 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
 
     int64_t end_frames = stop_at_pregap ? track.end_frames_excl_pregap : track.end_frames;
     std::wstring ext = GetFileExtensionLower(track.audio_file);
+    std::wstring path_norm = NormalizePathForCompare(track.audio_file);
 
     // Primary path for FLAC: direct sample-accurate decoding via WACUP's libflac.dll
     if (ext == L"flac" || ext == L"fla") {
@@ -99,6 +100,7 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
                 track_samples_ = flac_.TrackSamples();
                 duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
                 codec_name_ = L"FLAC";
+                audio_path_norm_ = path_norm;
                 return true;
             }
         }
@@ -119,6 +121,7 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
                 track_samples_ = mp3_.TrackSamples();
                 duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
                 codec_name_ = mp3_.CodecName();
+                audio_path_norm_ = path_norm;
                 return true;
             }
         }
@@ -140,6 +143,7 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
                 track_samples_ = ogg_.TrackSamples();
                 duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
                 codec_name_ = L"OGG";
+                audio_path_norm_ = path_norm;
                 return true;
             }
         }
@@ -160,6 +164,7 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
                 track_samples_ = opus_.TrackSamples();
                 duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
                 codec_name_ = L"OPUS";
+                audio_path_norm_ = path_norm;
                 return true;
             }
         }
@@ -180,6 +185,7 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
                 track_samples_ = wav_.TrackSamples();
                 duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
                 codec_name_ = L"WAV";
+                audio_path_norm_ = path_norm;
                 return true;
             }
         }
@@ -200,6 +206,7 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
                 track_samples_ = tta_.TrackSamples();
                 duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
                 codec_name_ = L"TTA";
+                audio_path_norm_ = path_norm;
                 return true;
             }
         }
@@ -220,6 +227,7 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
                 track_samples_ = tak_.TrackSamples();
                 duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
                 codec_name_ = L"TAK";
+                audio_path_norm_ = path_norm;
                 return true;
             }
         }
@@ -242,9 +250,73 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
         for (wchar_t& ch : codec_name_) {
             if (ch >= L'a' && ch <= L'z') ch = static_cast<wchar_t>(ch - L'a' + L'A');
         }
+        audio_path_norm_ = path_norm;
         return true;
     }
 
+    return false;
+}
+
+bool AudioTrackSource::ContinueTrack(const CueSheet& sheet, const CueTrack& track, bool stop_at_pregap) {
+    if (mode_ == Mode::None || sample_rate_ == 0 || track.audio_file.empty()) {
+        return false;
+    }
+    if (NormalizePathForCompare(track.audio_file) != audio_path_norm_) {
+        return false;
+    }
+
+    int64_t end_frames = stop_at_pregap ? track.end_frames_excl_pregap : track.end_frames;
+    int64_t start_sample = CueFramesToSamples(track.index01_frames, sample_rate_);
+    int64_t end_sample = (end_frames >= 0) ? CueFramesToSamples(end_frames, sample_rate_) : -1;
+
+    switch (mode_) {
+    case Mode::Flac:
+        if (!flac_.ContinueToRange(start_sample, end_sample)) return false;
+        track_samples_ = flac_.TrackSamples();
+        duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+        return true;
+    case Mode::Mp3:
+        if (!mp3_.ContinueToRange(start_sample, end_sample)) return false;
+        track_samples_ = mp3_.TrackSamples();
+        duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+        return true;
+    case Mode::Ogg:
+        if (!ogg_.ContinueToRange(start_sample, end_sample)) return false;
+        track_samples_ = ogg_.TrackSamples();
+        duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+        return true;
+    case Mode::Opus:
+        if (!opus_.ContinueToRange(start_sample, end_sample)) return false;
+        track_samples_ = opus_.TrackSamples();
+        duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+        return true;
+    case Mode::Wav:
+        if (!wav_.ContinueToRange(start_sample, end_sample)) return false;
+        track_samples_ = wav_.TrackSamples();
+        duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+        return true;
+    case Mode::Tta:
+        if (!tta_.ContinueToRange(start_sample, end_sample)) return false;
+        track_samples_ = tta_.TrackSamples();
+        duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+        return true;
+    case Mode::Tak:
+        if (!tak_.ContinueToRange(start_sample, end_sample)) return false;
+        track_samples_ = tak_.TrackSamples();
+        duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+        return true;
+    case Mode::WacupExtended:
+        if (!wacup_.ContinueToRange(track.index01_frames, end_frames)) return false;
+        track_samples_ = wacup_.TrackSamples();
+        if (track_samples_ > 0 && sample_rate_ > 0) {
+            duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+        } else {
+            duration_ms_ = ComputeTrackDurationMs(sheet, track, stop_at_pregap);
+        }
+        return true;
+    case Mode::None:
+        break;
+    }
     return false;
 }
 
@@ -265,6 +337,7 @@ void AudioTrackSource::Close() {
     duration_ms_ = 0;
     track_samples_ = 0;
     codec_name_.clear();
+    audio_path_norm_.clear();
 }
 
 bool AudioTrackSource::SeekMs(int64_t track_ms, int* killswitch) {

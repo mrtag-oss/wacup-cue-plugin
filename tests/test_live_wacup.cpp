@@ -134,19 +134,60 @@ int wmain(int argc, wchar_t** argv) {
     std::printf("  Post-seek pos: %d ms\n", seek_pos);
     CHECK(seek_pos >= 84500 && seek_pos <= 88000, "Live seek landed accurately near 85000 ms");
 
-    // Test Next Track (Track 02: Black Betty, 87s)
-    std::printf("[Live 3] Testing Next Track -> Track 02 (Black Betty)...\n");
-    SendMessageW(hwnd, WM_COMMAND, WINAMP_BUTTON5, 0);
-    Sleep(700);
+    // Test natural EOF -> live gapless transition from Track 01 (170s) into Track 02 (Black Betty, 87s)
+    std::printf("[Live 2b] Testing live gapless transition (Track 01 EOF -> Track 02)...\n");
+    SendMessageW(hwnd, WM_WA_IPC, 168500, IPC_JUMPTOTIME);
+    {
+        DWORD g_wait = GetTickCount();
+        while (GetTickCount() - g_wait < 8000) {
+            int idx_now = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETLISTPOS));
+            if (idx_now == 1) break;
+            Sleep(100);
+        }
+    }
+    Sleep(450);
     int cur_idx = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETLISTPOS));
     int t2_len_sec = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 1, IPC_GETOUTPUTTIME));
-    int t2_pos = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETOUTPUTTIME));
+    int t2_pos_a = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETOUTPUTTIME));
+    Sleep(500);
+    int t2_pos_b = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETOUTPUTTIME));
     GetWindowTextW(hwnd, wnd_title, 512);
-    std::printf("  Track 02: idx=%d, len=%ds, pos=%dms, title=%ls\n", cur_idx, t2_len_sec, t2_pos, wnd_title);
-    CHECK(cur_idx == 1, "Playlist advanced to index 1 (Track 02)");
-    CHECK(t2_len_sec == 87 || t2_len_sec == 88, "Track 02 length == 87-88s (1:27)");
-    CHECK(t2_pos > 0, "Track 02 playing and advancing");
-    CHECK(wcsstr(wnd_title, L"Black Betty") != nullptr, "Window title shows 'Black Betty'");
+    std::printf("  Gapless Track 02: idx=%d, len=%ds, pos_a=%dms, pos_b=%dms, title=%ls\n",
+                cur_idx, t2_len_sec, t2_pos_a, t2_pos_b, wnd_title);
+    CHECK(cur_idx == 1, "Natural EOF advanced playlist to index 1 (Track 02)");
+    CHECK(t2_len_sec == 87 || t2_len_sec == 88, "Gapless Track 02 length == 87-88s (1:27)");
+    CHECK(t2_pos_a >= 0 && t2_pos_a < 10000 && t2_pos_b > t2_pos_a,
+          "Gapless Track 02 relative time started near 0 and actively advanced");
+    CHECK(wcsstr(wnd_title, L"Black Betty") != nullptr, "Window title updated to 'Black Betty' on gapless handoff");
+
+    // Verify live seek works cleanly AFTER gapless handoff
+    SendMessageW(hwnd, WM_WA_IPC, 30000, IPC_JUMPTOTIME);
+    Sleep(500);
+    int t2_seek_pos = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETOUTPUTTIME));
+    std::printf("  Gapless Track 02 post-seek pos: %d ms\n", t2_seek_pos);
+    CHECK(t2_seek_pos >= 29500 && t2_seek_pos <= 33000, "Live seek after gapless handoff landed accurately near 30000 ms");
+
+    // Test Next Track button -> Track 03 (203s)
+    std::printf("[Live 3] Testing Next Track -> Track 03...\n");
+    SendMessageW(hwnd, WM_COMMAND, WINAMP_BUTTON5, 0);
+    Sleep(500);
+    int t3_pos = 0;
+    {
+        DWORD t_wait = GetTickCount();
+        while (GetTickCount() - t_wait < 6000) {
+            t3_pos = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETOUTPUTTIME));
+            int st = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_ISPLAYING));
+            if (t3_pos > 0 || st != 1) break;
+            Sleep(100);
+        }
+    }
+    cur_idx = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETLISTPOS));
+    int t3_len_sec = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 1, IPC_GETOUTPUTTIME));
+    GetWindowTextW(hwnd, wnd_title, 512);
+    std::printf("  Track 03: idx=%d, len=%ds, pos=%dms, title=%ls\n", cur_idx, t3_len_sec, t3_pos, wnd_title);
+    CHECK(cur_idx == 2, "Next Track advanced to index 2 (Track 03)");
+    CHECK(t3_len_sec == 203 || t3_len_sec == 204, "Track 03 length == 203-204s");
+    CHECK(t3_pos > 0, "Track 03 playing and advancing");
 
     // Test Jump to Track 20 (Hammer Ring, 161s)
     std::printf("[Live 4] Testing Jump to Track 20 (Hammer Ring)...\n");

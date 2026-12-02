@@ -34,6 +34,7 @@ public:
     bool IsOpen() const { return handle_ != 0; }
 
     bool SeekToTrackMs(int64_t rel_ms, int* killswitch = nullptr);
+    bool ContinueToRange(int64_t new_start_frames, int64_t new_end_frames);
     int ReadPcm(uint8_t* dst, size_t max_bytes, int* killswitch = nullptr);
 
     uint32_t SampleRate() const { return sample_rate_; }
@@ -68,6 +69,7 @@ private:
     int64_t delivered_samples_ = 0;
     bool need_initial_skip_ = false;
     bool eof_ = false;
+    bool stream_eof_ = false;
 
     bool SkipForwardTo(int64_t target_abs, int* killswitch);
 };

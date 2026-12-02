@@ -310,11 +310,35 @@ void WavTrackDecoder::Close() {
     end_sample_ = 0;
     delivered_samples_ = 0;
     eof_ = false;
+    stream_eof_ = false;
     raw_buf_.clear();
+}
+
+bool WavTrackDecoder::ContinueToRange(int64_t new_start_sample, int64_t new_end_sample) {
+    if (!file_handle_ || stream_eof_ || end_sample_ <= 0 || delivered_samples_ <= 0) {
+        return false;
+    }
+    if ((start_sample_ + delivered_samples_) != end_sample_ || new_start_sample != end_sample_) {
+        return false;
+    }
+
+    int64_t clamped_end = 0;
+    if (new_end_sample < 0 || new_end_sample > total_file_samples_) {
+        clamped_end = total_file_samples_;
+    } else {
+        clamped_end = std::max(new_start_sample, new_end_sample);
+    }
+
+    start_sample_ = new_start_sample;
+    end_sample_ = clamped_end;
+    delivered_samples_ = 0;
+    eof_ = (start_sample_ >= end_sample_);
+    return true;
 }
 
 bool WavTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
     if (!file_handle_) return false;
+    stream_eof_ = false;
     int64_t track_len = end_sample_ - start_sample_;
     if (rel_sample < 0) rel_sample = 0;
     if (rel_sample > track_len) rel_sample = track_len;
@@ -355,10 +379,12 @@ int WavTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
     if (!src_is_float_ && src_bps_ == output_bps_ && src_block_align_ == out_frame_bytes) {
         DWORD got = 0;
         if (!ReadFile(static_cast<HANDLE>(file_handle_), dst, static_cast<DWORD>(raw_bytes_needed), &got, nullptr)) {
+            stream_eof_ = true;
             eof_ = true;
             return -1;
         }
         if (got == 0) {
+            stream_eof_ = true;
             eof_ = true;
             return 0;
         }
@@ -377,16 +403,19 @@ int WavTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
     }
     DWORD got = 0;
     if (!ReadFile(static_cast<HANDLE>(file_handle_), raw_buf_.data(), static_cast<DWORD>(raw_bytes_needed), &got, nullptr)) {
+        stream_eof_ = true;
         eof_ = true;
         return -1;
     }
     if (got == 0) {
+        stream_eof_ = true;
         eof_ = true;
         return 0;
     }
 
     size_t frames_got = static_cast<size_t>(got) / src_block_align_;
     if (frames_got == 0) {
+        stream_eof_ = true;
         eof_ = true;
         return 0;
     }

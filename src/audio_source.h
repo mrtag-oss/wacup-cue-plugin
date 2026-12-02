@@ -35,6 +35,9 @@ public:
     AudioTrackSource& operator=(const AudioTrackSource&) = delete;
 
     bool Open(const CueSheet& sheet, const CueTrack& track, bool stop_at_pregap = false, int preferred_bps = 0);
+    // Sample-accurate gapless continuation onto the immediately contiguous next track
+    // of the same underlying audio file (no reopen, no seek, no decoder state reset).
+    bool ContinueTrack(const CueSheet& sheet, const CueTrack& track, bool stop_at_pregap = false);
     void Close();
 
     bool IsOpen() const { return mode_ != Mode::None; }
@@ -69,6 +72,7 @@ private:
     int64_t duration_ms_ = 0;
     int64_t track_samples_ = 0;
     std::wstring codec_name_;
+    std::wstring audio_path_norm_;
 };
 
 } // namespace cuesheet
