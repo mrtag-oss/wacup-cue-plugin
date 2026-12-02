@@ -1,0 +1,73 @@
+#pragma once
+
+#include "flac_decoder.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace cuesheet {
+
+// Returns true if extension is a WAVE audio file (.wav, .wave).
+bool IsWavExtension(const std::wstring& ext_lower);
+
+// Fast direct header probe for uncompressed PCM / IEEE-float WAVE (.wav) files.
+bool ProbeWavFile(const std::wstring& path, AudioFormatInfo& out_info);
+
+// Sample-accurate direct PCM/IEEE-float WAV decoder bounded to [start_sample, end_sample).
+// Zero external dependencies; works identically on x86 and x64.
+class WavTrackDecoder {
+public:
+    WavTrackDecoder();
+    ~WavTrackDecoder();
+
+    WavTrackDecoder(const WavTrackDecoder&) = delete;
+    WavTrackDecoder& operator=(const WavTrackDecoder&) = delete;
+
+    // Opens a PCM or IEEE-float WAV file and restricts decoding to [start_sample, end_sample).
+    // If end_sample < 0, decodes until end of data chunk.
+    // preferred_bps: 0 = native (16 for <=16-bit/float, 24 for 24/32-bit), or 16 / 24.
+    bool Open(const std::wstring& path, int64_t start_sample, int64_t end_sample, int preferred_bps = 0);
+    void Close();
+
+    bool IsOpen() const { return file_handle_ != nullptr; }
+
+    // Seek relative to track start (0 == start_sample).
+    bool SeekToTrackSample(int64_t rel_sample);
+
+    // Reads interleaved signed little-endian PCM bytes into dst.
+    // Returns bytes written (0 on EOF, -1 on error).
+    int ReadPcm(uint8_t* dst, size_t max_bytes);
+
+    uint32_t SampleRate() const { return sample_rate_; }
+    uint32_t Channels() const { return channels_; }
+    uint32_t OutputBps() const { return output_bps_; }
+    int64_t StartSample() const { return start_sample_; }
+    int64_t EndSample() const { return end_sample_; }
+    int64_t TrackSamples() const { return end_sample_ > start_sample_ ? (end_sample_ - start_sample_) : 0; }
+    int64_t CurrentTrackSample() const { return delivered_samples_; }
+    int BitrateKbps() const { return bitrate_kbps_; }
+
+private:
+    void* file_handle_ = nullptr; // HANDLE
+    uint64_t data_offset_ = 0;
+    uint64_t data_bytes_ = 0;
+
+    uint32_t sample_rate_ = 0;
+    uint32_t channels_ = 0;
+    uint32_t src_bps_ = 0;
+    uint32_t src_block_align_ = 0;
+    bool src_is_float_ = false;
+    uint32_t output_bps_ = 16;
+    int64_t total_file_samples_ = 0;
+    int bitrate_kbps_ = 0;
+
+    int64_t start_sample_ = 0;
+    int64_t end_sample_ = 0;
+    int64_t delivered_samples_ = 0;
+    bool eof_ = false;
+
+    std::vector<uint8_t> raw_buf_;
+};
+
+} // namespace cuesheet

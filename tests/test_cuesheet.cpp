@@ -4,6 +4,9 @@
 #include "../src/audio_source.h"
 #include "../src/cue_parser.h"
 #include "../src/flac_decoder.h"
+#include "../src/mp3_decoder.h"
+#include "../src/ogg_decoder.h"
+#include "../src/opus_decoder.h"
 
 #include <windows.h>
 #include <atomic>
@@ -208,10 +211,9 @@ void TestUnitParserAndUri() {
 }
 
 void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dll_path, const std::wstring& wacup_dir) {
-    std::printf("[Test 2] Real album CUE + FLAC TOC verification...\n");
+    std::printf("[Test 2] Real album CUE + audio TOC verification...\n");
 
     SetDllDirectoryW(wacup_dir.c_str());
-    CHECK(EnsureLibFlacLoaded(wacup_dir), "Load WACUP libflac.dll");
 
     CueSheet sheet;
     CHECK(ParseCueFile(cue_path, sheet), "Parse Big Brazos .cue");
@@ -221,18 +223,47 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
     CHECK(sheet.genre == L"Folk", "Genre == Folk");
     CHECK(sheet.date == L"2000", "Date == 2000");
     CHECK(sheet.discid == L"F90D6814", "DiscID == F90D6814");
-    CHECK(sheet.files.size() == 1 && FileExistsW(sheet.files[0]), "Resolved .flac file exists");
+    CHECK(sheet.files.size() == 1 && FileExistsW(sheet.files[0]), "Resolved audio file exists");
 
-    AudioFormatInfo flac_info;
-    CHECK(ProbeFlacFile(sheet.files[0], flac_info), "ProbeFlacFile succeeds");
-    CHECK(flac_info.sample_rate == 44100, "FLAC sample rate == 44100");
-    CHECK(flac_info.channels == 2, "FLAC channels == 2");
-    CHECK(flac_info.bits_per_sample == 16, "FLAC bits per sample == 16");
-    CHECK(flac_info.total_samples == 257450LL * 588LL, "FLAC total samples == 257450 sectors * 588");
-    std::printf("  FLAC: %u Hz, %u-bit, %u ch, %lld samples (%lld ms, ~%d kbps)\n",
-                flac_info.sample_rate, flac_info.bits_per_sample, flac_info.channels,
-                static_cast<long long>(flac_info.total_samples),
-                static_cast<long long>(flac_info.duration_ms), flac_info.bitrate_kbps);
+    std::wstring audio_ext = GetFileExtensionLower(sheet.files[0]);
+    bool is_mp3 = IsMp3Extension(audio_ext);
+    bool is_ogg = IsOggExtension(audio_ext);
+    bool is_opus = IsOpusExtension(audio_ext);
+    bool is_wav = IsWavExtension(audio_ext);
+    bool is_tta = IsTtaExtension(audio_ext);
+    bool is_tak = IsTakExtension(audio_ext);
+    bool is_lossy = is_mp3 || is_ogg || is_opus;
+    if (is_mp3) {
+        CHECK(EnsureMpg123Loaded(wacup_dir), "Load WACUP mpg123.dll");
+    } else if (is_ogg) {
+        CHECK(EnsureLibVorbisLoaded(wacup_dir), "Load WACUP libvorbis.dll");
+    } else if (is_opus) {
+        CHECK(EnsureLibOpusLoaded(wacup_dir), "Load WACUP libopus.dll");
+    } else if (is_tak) {
+        CHECK(EnsureTakDecoLibLoaded(GetDirectoryOfPath(dll_path)), "Load tak_deco_lib.dll");
+    } else if (!is_wav && !is_tta) {
+        CHECK(EnsureLibFlacLoaded(wacup_dir), "Load WACUP libflac.dll");
+    }
+
+    const uint32_t expected_srate = is_opus ? 48000u : 44100u;
+    const int64_t samples_per_sector = is_opus ? 640LL : 588LL;
+
+    AudioFormatInfo audio_info;
+    CHECK(ProbeAudioFile(sheet.files[0], audio_info), "ProbeAudioFile succeeds");
+    CHECK(audio_info.sample_rate == expected_srate, "Audio sample rate matches expected");
+    CHECK(audio_info.channels == 2, "Audio channels == 2");
+    CHECK(audio_info.bits_per_sample == 16, "Audio bits per sample == 16");
+    if (!is_lossy) {
+        CHECK(audio_info.total_samples == 257450LL * samples_per_sector, "FLAC total samples == 257450 sectors * 588");
+    } else {
+        int64_t expected_samples = 257450LL * samples_per_sector;
+        int64_t diff_samples = std::llabs(audio_info.total_samples - expected_samples);
+        CHECK(diff_samples <= static_cast<int64_t>(expected_srate), "Lossy total samples within 1s of CD TOC");
+    }
+    std::printf("  %ls: %u Hz, %u-bit, %u ch, %lld samples (%lld ms, ~%d kbps)\n",
+                audio_info.codec_name.c_str(), audio_info.sample_rate, audio_info.bits_per_sample,
+                audio_info.channels, static_cast<long long>(audio_info.total_samples),
+                static_cast<long long>(audio_info.duration_ms), audio_info.bitrate_kbps);
 
     // Exact sector counts from the EAC rip log TOC!
     const int64_t expected_start_sector[20] = {
@@ -244,13 +275,22 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
         16195, 12148, 7735, 7937, 12160, 15485, 13318, 27642, 16450, 12113
     };
 
+    int64_t expected_track_samples[20] = {};
+    for (int i = 0; i < 20; ++i) {
+        if (i < 19 || !is_lossy) {
+            expected_track_samples[i] = expected_len_sectors[i] * samples_per_sector;
+        } else {
+            expected_track_samples[i] = audio_info.total_samples - expected_start_sector[19] * samples_per_sector;
+        }
+    }
+
     for (int i = 0; i < 20; ++i) {
         const CueTrack& tr = sheet.tracks[static_cast<size_t>(i)];
         CHECK(tr.number == i + 1, "Track number sequential");
         CHECK(tr.index01_frames == expected_start_sector[i], "Track start sector matches EAC TOC");
         int64_t dur_ms = ComputeTrackDurationMs(sheet, tr, false);
-        int64_t exp_ms = CueFramesToMs(expected_len_sectors[i]);
-        CHECK(dur_ms == exp_ms, "Track duration matches EAC TOC exactly");
+        int64_t exp_ms = SamplesToMs(expected_track_samples[i], expected_srate);
+        CHECK(dur_ms == exp_ms, "Track duration matches TOC exactly");
     }
 
     std::printf("[Test 3] Loading compiled in_cuesheet.dll and testing Winamp/WACUP exports...\n");
@@ -317,7 +357,7 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
         int len_ms = -1;
         mod->GetFileInfo(uri.c_str(), title, &len_ms);
         CHECK(wcslen(title) > 0, "GetFileInfo returns non-empty title");
-        CHECK(len_ms == CueFramesToMs(expected_len_sectors[i]), "GetFileInfo length matches TOC");
+        CHECK(len_ms == SamplesToMs(expected_track_samples[i], expected_srate), "GetFileInfo length matches TOC");
 
         wchar_t val[512] = {};
         CHECK(fn_extinfo(uri.c_str(), "title", val, 512) == 1 && wcslen(val) > 0, "ExtendedInfo title");
@@ -342,9 +382,9 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
         int size = 0, bps = 16, nch = 0, srate = 0;
         intptr_t h = fn_open(uri.c_str(), &size, &bps, &nch, &srate);
         CHECK(h != 0, "ExtendedRead_openW succeeds");
-        CHECK(srate == 44100 && nch == 2 && bps == 16, "ExtendedRead format 44100/16/2");
+        CHECK(static_cast<uint32_t>(srate) == expected_srate && nch == 2 && bps == 16, "ExtendedRead format matches expected");
 
-        int64_t expected_bytes = expected_len_sectors[trk_num - 1] * 588LL * 4LL;
+        int64_t expected_bytes = expected_track_samples[trk_num - 1] * 4LL;
         CHECK(size == expected_bytes, "ExtendedRead reported exact PCM byte size");
 
         int64_t total_read = 0;
@@ -364,11 +404,11 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
         double rms = std::sqrt(sum_sq / (total_read / 2.0));
         std::printf("  Track %02d: decoded %lld / %lld bytes (RMS=%.4f)\n",
                     trk_num, static_cast<long long>(total_read), static_cast<long long>(expected_bytes), rms);
-        CHECK(total_read == expected_bytes, "Decoded byte count matches EAC TOC to the EXACT sample");
+        CHECK(total_read == expected_bytes, "Decoded byte count matches TOC to the EXACT sample");
         CHECK(rms > 0.005, "Decoded PCM contains real non-silent audio");
 
         // Test seeking to midpoint and reading remaining bytes
-        int mid_ms = static_cast<int>(CueFramesToMs(expected_len_sectors[trk_num - 1]) / 2);
+        int mid_ms = static_cast<int>(SamplesToMs(expected_track_samples[trk_num - 1], expected_srate) / 2);
         CHECK(fn_settime(h, mid_ms) == 1, "ExtendedRead_setTime(midpoint) succeeds");
         int64_t rem_read = 0;
         while (true) {
@@ -376,7 +416,7 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
             if (got <= 0) break;
             rem_read += got;
         }
-        int64_t expected_rem_bytes = (expected_len_sectors[trk_num - 1] * 588LL - MsToSamples(mid_ms, 44100)) * 4LL;
+        int64_t expected_rem_bytes = (expected_track_samples[trk_num - 1] - MsToSamples(mid_ms, expected_srate)) * 4LL;
         std::printf("  Track %02d seek(%d ms): remaining %lld / %lld bytes\n",
                     trk_num, mid_ms, static_cast<long long>(rem_read), static_cast<long long>(expected_rem_bytes));
         CHECK(rem_read == expected_rem_bytes, "Post-seek remaining bytes exact to the single sample");

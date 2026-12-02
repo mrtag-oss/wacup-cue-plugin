@@ -1,5 +1,6 @@
 #include "wacup_decoder.h"
 #include "cue_parser.h"
+#include "debug_log.h"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -34,7 +35,7 @@ struct WacupPluginProcs {
     ExtReadCloseFn ext_close = nullptr;
 };
 
-bool ExtensionMatchesFileExtensions(const char* ext_list, const std::string& target_ext_lower) {
+bool ExtensionMatchesFileExtensionsA(const char* ext_list, const std::string& target_ext_lower) {
     if (!ext_list || target_ext_lower.empty()) return false;
 
     const char* p = ext_list;
@@ -68,6 +69,60 @@ bool ExtensionMatchesFileExtensions(const char* ext_list, const std::string& tar
     return false;
 }
 
+bool ExtensionMatchesFileExtensionsW(const wchar_t* ext_list, const std::wstring& target_ext_lower) {
+    if (!ext_list || target_ext_lower.empty()) return false;
+
+    const wchar_t* p = ext_list;
+    while (*p) {
+        // WACUP IN_VER_WACUP (0xFF000102) plugins store FileExtensions as UTF-16LE pairs:
+        // L"OGG;OGA\0Ogg Vorbis Audio\0\0"
+        const wchar_t* seg = p;
+        while (*seg) {
+            const wchar_t* semi = seg;
+            while (*semi && *semi != L';') ++semi;
+            size_t len = static_cast<size_t>(semi - seg);
+            if (len == target_ext_lower.size()) {
+                bool match = true;
+                for (size_t i = 0; i < len; ++i) {
+                    wchar_t c = seg[i];
+                    if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+                    if (c != target_ext_lower[i]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) return true;
+            }
+            seg = (*semi == L';') ? (semi + 1) : semi;
+        }
+        p += wcslen(p) + 1;
+        if (!*p) break;
+        p += wcslen(p) + 1;
+    }
+    return false;
+}
+
+bool ExtensionMatchesModule(const In_Module* mod, const std::wstring& ext_w, const std::string& ext_a) {
+    if (!mod || !mod->FileExtensions) return false;
+    // WACUP 0xFF000102+ input plugins use UTF-16LE FileExtensions; older Winamp plugins (0x100/0x101) use ANSI char*.
+    const int ver_low = (mod->version & 0xFFFF);
+    if (ver_low >= 0x102) {
+        if (ExtensionMatchesFileExtensionsW(reinterpret_cast<const wchar_t*>(mod->FileExtensions), ext_w)) {
+            return true;
+        }
+        // Fallback in case a 0x102 plugin still stores narrow FileExtensions
+        return ExtensionMatchesFileExtensionsA(mod->FileExtensions, ext_a);
+    }
+    if (ExtensionMatchesFileExtensionsA(mod->FileExtensions, ext_a)) {
+        return true;
+    }
+    // Heuristic fallback if a plugin has UTF-16 ASCII ext list (byte[0] != 0, byte[1] == 0)
+    if (mod->FileExtensions[0] != 0 && mod->FileExtensions[1] == 0) {
+        return ExtensionMatchesFileExtensionsW(reinterpret_cast<const wchar_t*>(mod->FileExtensions), ext_w);
+    }
+    return false;
+}
+
 std::string WideToAsciiLower(const std::wstring& ws) {
     std::string out;
     out.reserve(ws.size());
@@ -90,12 +145,52 @@ bool ShouldSkipPluginName(const wchar_t* name) {
     return false;
 }
 
-bool FindWacupPluginForFile(const std::wstring& path, WacupPluginProcs& out_procs) {
-    out_procs = WacupPluginProcs{};
-    std::string ext = WideToAsciiLower(GetFileExtensionLower(path));
-    if (ext.empty() || ext == "cue") {
-        return false;
+bool ExtractPluginProcs(HMODULE hmod, WacupPluginProcs& out_procs) {
+    WacupPluginProcs procs;
+    procs.hmod = hmod;
+    procs.get_ext_info = reinterpret_cast<GetExtendedFileInfoWFn>(
+        GetProcAddress(hmod, "winampGetExtendedFileInfoW"));
+    procs.ext_open = reinterpret_cast<ExtReadOpenWFn>(
+        GetProcAddress(hmod, "winampGetExtendedRead_openW"));
+    procs.ext_getdata = reinterpret_cast<ExtReadGetDataFn>(
+        GetProcAddress(hmod, "winampGetExtendedRead_getData"));
+    procs.ext_settime = reinterpret_cast<ExtReadSetTimeFn>(
+        GetProcAddress(hmod, "winampGetExtendedRead_setTime"));
+    procs.ext_close = reinterpret_cast<ExtReadCloseFn>(
+        GetProcAddress(hmod, "winampGetExtendedRead_close"));
+
+    if (procs.ext_open && procs.ext_getdata && procs.ext_close) {
+        out_procs = procs;
+        return true;
     }
+    if (!out_procs.hmod && procs.get_ext_info) {
+        out_procs = procs;
+    }
+    return false;
+}
+
+const wchar_t* GuessBundledWacupPluginForExt(const std::string& ext) {
+    // WACUP defers populating mod->FileExtensions on its bundled 0xFF000102 input plug-ins
+    // until shortly after startup even though the DLLs are already loaded in memory.
+    // Match known bundled WACUP plug-in names via GetModuleHandleW as a fast startup fallback.
+    if (ext == "wv" || ext == "wvc") return L"in_wv.dll";
+    if (ext == "ape" || ext == "mac") return L"in_ape.dll";
+    if (ext == "m4a" || ext == "mp4" || ext == "m4b" || ext == "aac" || ext == "alac" || ext == "3gp") return L"in_mp4.dll";
+    if (ext == "wma" || ext == "asf") return L"in_what.dll";
+    if (ext == "wav" || ext == "wave" || ext == "aif" || ext == "aiff" || ext == "au" || ext == "snd" || ext == "caf" || ext == "w64" || ext == "rf64") return L"in_wave.dll";
+    if (ext == "mpc" || ext == "mp+" || ext == "mpp") return L"in_mpc.dll";
+    if (ext == "shn") return L"in_shnobi.dll";
+    if (ext == "dsf" || ext == "dff") return L"in_dsd.dll";
+    if (ext == "flac" || ext == "fla") return L"in_flac.dll";
+    if (ext == "ogg" || ext == "oga") return L"in_vorbis.dll";
+    if (ext == "opus") return L"in_magnumopus.dll";
+    if (ext == "tta") return L"in_tta.dll";
+    if (ext == "mka" || ext == "mkv" || ext == "webm") return L"in_webmkv.dll";
+    return nullptr;
+}
+
+bool ScanLoadedWacupPlugin(const std::wstring& ext_w, const std::string& ext, WacupPluginProcs& out_procs) {
+    out_procs = WacupPluginProcs{};
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
     if (snap == INVALID_HANDLE_VALUE) {
@@ -118,36 +213,50 @@ bool FindWacupPluginForFile(const std::wstring& path, WacupPluginProcs& out_proc
             In_Module* mod = get_mod();
             if (!mod || !mod->FileExtensions) continue;
 
-            if (!ExtensionMatchesFileExtensions(mod->FileExtensions, ext)) {
+            if (!ExtensionMatchesModule(mod, ext_w, ext)) {
                 continue;
             }
 
-            WacupPluginProcs procs;
-            procs.hmod = me.hModule;
-            procs.get_ext_info = reinterpret_cast<GetExtendedFileInfoWFn>(
-                GetProcAddress(me.hModule, "winampGetExtendedFileInfoW"));
-            procs.ext_open = reinterpret_cast<ExtReadOpenWFn>(
-                GetProcAddress(me.hModule, "winampGetExtendedRead_openW"));
-            procs.ext_getdata = reinterpret_cast<ExtReadGetDataFn>(
-                GetProcAddress(me.hModule, "winampGetExtendedRead_getData"));
-            procs.ext_settime = reinterpret_cast<ExtReadSetTimeFn>(
-                GetProcAddress(me.hModule, "winampGetExtendedRead_setTime"));
-            procs.ext_close = reinterpret_cast<ExtReadCloseFn>(
-                GetProcAddress(me.hModule, "winampGetExtendedRead_close"));
-
-            if (procs.ext_open && procs.ext_getdata && procs.ext_close) {
-                out_procs = procs;
+            if (ExtractPluginProcs(me.hModule, out_procs)) {
                 found = true;
+                DebugLog(L"FindWacupPluginForFile('.%ls') -> %ls (ver=0x%08X)",
+                         ext_w.c_str(), me.szModule, static_cast<unsigned>(mod->version));
                 break;
-            }
-            if (!out_procs.hmod && procs.get_ext_info) {
-                out_procs = procs;
             }
         } while (Module32NextW(snap, &me));
     }
 
     CloseHandle(snap);
-    return found || (out_procs.hmod != nullptr);
+    if (found || out_procs.hmod != nullptr) {
+        return true;
+    }
+
+    // Fallback for already-loaded bundled WACUP plugins whose FileExtensions list
+    // has not been lazily populated yet during early startup / restart.
+    const wchar_t* known_dll = GuessBundledWacupPluginForExt(ext);
+    if (known_dll) {
+        HMODULE hmod = GetModuleHandleW(known_dll);
+        if (hmod && hmod != g_self_module) {
+            if (ExtractPluginProcs(hmod, out_procs) || out_procs.hmod != nullptr) {
+                DebugLog(L"FindWacupPluginForFile('.%ls') -> %ls (early-startup loaded match)",
+                         ext_w.c_str(), known_dll);
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool FindWacupPluginForFile(const std::wstring& path, WacupPluginProcs& out_procs) {
+    out_procs = WacupPluginProcs{};
+    std::wstring ext_w = GetFileExtensionLower(path);
+    std::string ext = WideToAsciiLower(ext_w);
+    if (ext.empty() || ext == "cue") {
+        return false;
+    }
+
+    return ScanLoadedWacupPlugin(ext_w, ext, out_procs);
 }
 
 struct GenericProbeCacheEntry {
@@ -159,107 +268,10 @@ struct GenericProbeCacheEntry {
 std::mutex g_generic_probe_mutex;
 std::unordered_map<std::wstring, GenericProbeCacheEntry> g_generic_probe_cache;
 
-uint32_t ReadLE32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
-
-uint16_t ReadLE16(const uint8_t* p) {
-    return static_cast<uint16_t>(p[0] | (p[1] << 8));
-}
-
-bool ReadExactBytes(HANDLE h, void* buf, DWORD len) {
-    uint8_t* dst = static_cast<uint8_t*>(buf);
-    DWORD total = 0;
-    while (total < len) {
-        DWORD got = 0;
-        if (!ReadFile(h, dst + total, len - total, &got, nullptr) || got == 0) {
-            return false;
-        }
-        total += got;
-    }
-    return true;
-}
-
 } // namespace
 
 void SetSelfPluginModule(HMODULE hmod) {
     g_self_module = hmod;
-}
-
-bool ProbeWavFile(const std::wstring& path, AudioFormatInfo& out_info) {
-    WIN32_FILE_ATTRIBUTE_DATA fad = {};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) ||
-        (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        return false;
-    }
-
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    uint8_t riff[12] = {};
-    if (!ReadExactBytes(h, riff, 12) ||
-        std::memcmp(riff, "RIFF", 4) != 0 ||
-        std::memcmp(riff + 8, "WAVE", 4) != 0) {
-        CloseHandle(h);
-        return false;
-    }
-
-    AudioFormatInfo info;
-    info.file_size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-    info.codec_name = L"WAV";
-
-    bool got_fmt = false;
-    bool got_data = false;
-    uint32_t block_align = 0;
-    uint32_t data_bytes = 0;
-
-    for (int i = 0; i < 64; ++i) {
-        uint8_t chdr[8] = {};
-        if (!ReadExactBytes(h, chdr, 8)) break;
-        uint32_t csize = ReadLE32(chdr + 4);
-
-        if (std::memcmp(chdr, "fmt ", 4) == 0 && csize >= 16) {
-            uint8_t fmt[16] = {};
-            if (!ReadExactBytes(h, fmt, 16)) break;
-            info.channels = ReadLE16(fmt + 2);
-            info.sample_rate = ReadLE32(fmt + 4);
-            block_align = ReadLE16(fmt + 12);
-            info.bits_per_sample = ReadLE16(fmt + 14);
-            got_fmt = true;
-            if (csize > 16) {
-                LARGE_INTEGER skip = {};
-                skip.QuadPart = static_cast<LONGLONG>(csize - 16 + (csize & 1));
-                SetFilePointerEx(h, skip, nullptr, FILE_CURRENT);
-            }
-        } else if (std::memcmp(chdr, "data", 4) == 0) {
-            data_bytes = csize;
-            got_data = true;
-            break;
-        } else {
-            LARGE_INTEGER skip = {};
-            skip.QuadPart = static_cast<LONGLONG>(csize + (csize & 1));
-            if (!SetFilePointerEx(h, skip, nullptr, FILE_CURRENT)) break;
-        }
-    }
-
-    CloseHandle(h);
-    if (!got_fmt || !got_data || info.sample_rate == 0 || info.channels == 0 || block_align == 0) {
-        return false;
-    }
-
-    info.total_samples = static_cast<int64_t>(data_bytes / block_align);
-    info.duration_ms = SamplesToMs(info.total_samples, info.sample_rate);
-    if (info.duration_ms > 0) {
-        info.bitrate_kbps = static_cast<int>((info.file_size * 8ULL) / static_cast<uint64_t>(info.duration_ms));
-    }
-    out_info = info;
-    return true;
 }
 
 bool QueryUnderlyingMetadata(const std::wstring& path, const char* key, std::wstring& out_val) {
@@ -336,7 +348,7 @@ bool ProbeViaWacupPlugin(const std::wstring& path, AudioFormatInfo& out_info) {
 
     if ((info.duration_ms <= 0 || info.sample_rate == 0 || info.channels == 0) &&
         procs.ext_open && procs.ext_close) {
-        int size = -1, bps = 0, nch = 0, srate = 0;
+        int size = -1, bps = 16, nch = 0, srate = 0;
         intptr_t h = procs.ext_open(path.c_str(), &size, &bps, &nch, &srate);
         if (h) {
             if (srate > 0) info.sample_rate = static_cast<uint32_t>(srate);
@@ -393,7 +405,7 @@ bool WacupExtendedDecoder::Open(const std::wstring& path, int64_t start_frames, 
     }
 
     int size = -1;
-    int bps = preferred_bps;
+    int bps = (preferred_bps > 0) ? preferred_bps : 16;
     int nch = 0;
     int srate = 0;
 
@@ -408,10 +420,14 @@ bool WacupExtendedDecoder::Open(const std::wstring& path, int64_t start_frames, 
     fn_settime_ = procs.ext_settime;
     fn_close_ = procs.ext_close;
     handle_ = h;
+    path_ = path;
+    preferred_bps_ = (preferred_bps > 0) ? preferred_bps : 16;
     sample_rate_ = static_cast<uint32_t>(srate);
     channels_ = static_cast<uint32_t>(nch);
     bps_ = static_cast<uint32_t>(bps);
+    cur_abs_sample_ = 0;
     delivered_samples_ = 0;
+    need_initial_skip_ = false;
     eof_ = false;
 
     start_sample_ = CueFramesToSamples(start_frames, sample_rate_);
@@ -426,9 +442,23 @@ bool WacupExtendedDecoder::Open(const std::wstring& path, int64_t start_frames, 
     }
 
     if (start_frames > 0) {
-        if (!SeekToTrackMs(0)) {
-            Close();
-            return false;
+        int64_t abs_ms = SamplesToMs(start_sample_, sample_rate_);
+        int r = 0;
+        if (fn_settime_) {
+            r = fn_settime_(handle_, static_cast<int>(abs_ms));
+            if (!r) {
+                r = fn_settime_(handle_, static_cast<int>(abs_ms));
+            }
+        }
+        if (r) {
+            cur_abs_sample_ = start_sample_;
+            delivered_samples_ = 0;
+            eof_ = (end_sample_ > 0 && cur_abs_sample_ >= end_sample_);
+        } else {
+            // Plugin's setTime is a stub (e.g. in_ape.dll, in_mpc.dll, in_shnobi.dll):
+            // defer decode-and-skip to the first ReadPcm() on the decode/worker thread
+            // so Play() never freezes WACUP's UI thread and Stop()/killswitch cancels immediately.
+            need_initial_skip_ = true;
         }
     }
     return true;
@@ -439,31 +469,107 @@ void WacupExtendedDecoder::Close() {
         fn_close_(handle_);
     }
     handle_ = 0;
+    path_.clear();
+    preferred_bps_ = 16;
     fn_open_ = nullptr;
     fn_getdata_ = nullptr;
     fn_settime_ = nullptr;
     fn_close_ = nullptr;
+    cur_abs_sample_ = 0;
     delivered_samples_ = 0;
+    need_initial_skip_ = false;
     eof_ = false;
 }
 
-bool WacupExtendedDecoder::SeekToTrackMs(int64_t rel_ms) {
-    if (!handle_ || !fn_settime_) return false;
-    if (rel_ms < 0) rel_ms = 0;
-    int64_t start_ms = SamplesToMs(start_sample_, sample_rate_);
-    int64_t abs_ms = start_ms + rel_ms;
+bool WacupExtendedDecoder::SkipForwardTo(int64_t target_abs, int* killswitch) {
+    const size_t frame_bytes = static_cast<size_t>(channels_) * (bps_ / 8);
+    if (frame_bytes == 0) return false;
 
-    if (!fn_settime_(handle_, static_cast<int>(abs_ms))) {
+    std::vector<char> skip_buf(262144 - (262144 % frame_bytes));
+    int dummy_kill = 0;
+    int* kptr = killswitch ? killswitch : &dummy_kill;
+    while (cur_abs_sample_ < target_abs) {
+        if (*kptr) {
+            return false;
+        }
+        int64_t rem_samples = target_abs - cur_abs_sample_;
+        int64_t rem_bytes = rem_samples * static_cast<int64_t>(frame_bytes);
+        size_t want = static_cast<size_t>(std::min<int64_t>(rem_bytes, static_cast<int64_t>(skip_buf.size())));
+        intptr_t got = fn_getdata_(handle_, skip_buf.data(), want, kptr);
+        if (*kptr) {
+            return false;
+        }
+        if (got <= 0) {
+            eof_ = true;
+            delivered_samples_ = std::max<int64_t>(0, cur_abs_sample_ - start_sample_);
+            return true;
+        }
+        cur_abs_sample_ += static_cast<int64_t>(got) / static_cast<int64_t>(frame_bytes);
+    }
+    return true;
+}
+
+bool WacupExtendedDecoder::SeekToTrackMs(int64_t rel_ms, int* killswitch) {
+    if (!handle_ || !fn_getdata_) return false;
+    if (rel_ms < 0) rel_ms = 0;
+    int64_t rel_samples = MsToSamples(rel_ms, sample_rate_);
+    int64_t target_abs = start_sample_ + rel_samples;
+    int64_t abs_ms = SamplesToMs(target_abs, sample_rate_);
+    need_initial_skip_ = false;
+
+    if (fn_settime_) {
+        int r = fn_settime_(handle_, static_cast<int>(abs_ms));
+        if (!r) {
+            // DirectShow/WMF-based plugins (e.g. WACUP's in_what.dll for WMA) can return 0 on the first
+            // SetPositions call while actively streaming after getData, then succeed immediately on retry.
+            r = fn_settime_(handle_, static_cast<int>(abs_ms));
+        }
+        if (r) {
+            cur_abs_sample_ = target_abs;
+            delivered_samples_ = rel_samples;
+            eof_ = (end_sample_ > 0 && cur_abs_sample_ >= end_sample_);
+            return true;
+        }
+    }
+
+    // Fallback for WACUP plugins whose winampGetExtendedRead_setTime is a stub returning 0
+    // (e.g. in_ape.dll, in_mpc.dll, in_shnobi.dll): reopen if seeking backward, then decode-and-skip forward.
+    if (target_abs < cur_abs_sample_) {
+        if (!fn_open_ || !fn_close_ || path_.empty()) return false;
+        fn_close_(handle_);
+        handle_ = 0;
+        int sz = -1, b = preferred_bps_, nc = 0, sr = 0;
+        handle_ = fn_open_(path_.c_str(), &sz, &b, &nc, &sr);
+        if (!handle_) return false;
+        cur_abs_sample_ = 0;
+    }
+
+    if (!SkipForwardTo(target_abs, killswitch)) {
         return false;
     }
-    delivered_samples_ = MsToSamples(rel_ms, sample_rate_);
-    eof_ = (end_sample_ > 0 && (start_sample_ + delivered_samples_) >= end_sample_);
+
+    if (!eof_) {
+        delivered_samples_ = rel_samples;
+        eof_ = (end_sample_ > 0 && cur_abs_sample_ >= end_sample_);
+    }
     return true;
 }
 
 int WacupExtendedDecoder::ReadPcm(uint8_t* dst, size_t max_bytes, int* killswitch) {
     if (!handle_ || !fn_getdata_ || !dst || max_bytes == 0 || eof_) {
         return 0;
+    }
+
+    if (need_initial_skip_) {
+        if (!SkipForwardTo(start_sample_, killswitch)) {
+            return 0;
+        }
+        need_initial_skip_ = false;
+        delivered_samples_ = 0;
+        if (eof_ || (end_sample_ > 0 && cur_abs_sample_ >= end_sample_)) {
+            eof_ = true;
+            return 0;
+        }
     }
 
     const size_t frame_bytes = static_cast<size_t>(channels_) * (bps_ / 8);
@@ -495,7 +601,9 @@ int WacupExtendedDecoder::ReadPcm(uint8_t* dst, size_t max_bytes, int* killswitc
         return static_cast<int>(got);
     }
 
-    delivered_samples_ += static_cast<int64_t>(got) / static_cast<int64_t>(frame_bytes);
+    int64_t frames_got = static_cast<int64_t>(got) / static_cast<int64_t>(frame_bytes);
+    cur_abs_sample_ += frames_got;
+    delivered_samples_ += frames_got;
     if (end_sample_ > 0 && (start_sample_ + delivered_samples_) >= end_sample_) {
         eof_ = true;
     }

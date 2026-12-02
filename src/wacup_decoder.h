@@ -11,10 +11,7 @@ namespace cuesheet {
 // Set our own plugin HMODULE so we never recursively delegate to ourselves.
 void SetSelfPluginModule(HMODULE hmod);
 
-// Fast direct header probe for PCM/WAVE (.wav) files.
-bool ProbeWavFile(const std::wstring& path, AudioFormatInfo& out_info);
-
-// Probes audio format/duration via an already-loaded WACUP input plugin (in_*.dll).
+// Probes audio format/duration via a WACUP input plugin (in_*.dll).
 bool ProbeViaWacupPlugin(const std::wstring& path, AudioFormatInfo& out_info);
 
 // Queries a metadata field from the underlying audio file via WACUP's input plugin (e.g., replaygain).
@@ -36,7 +33,7 @@ public:
 
     bool IsOpen() const { return handle_ != 0; }
 
-    bool SeekToTrackMs(int64_t rel_ms);
+    bool SeekToTrackMs(int64_t rel_ms, int* killswitch = nullptr);
     int ReadPcm(uint8_t* dst, size_t max_bytes, int* killswitch = nullptr);
 
     uint32_t SampleRate() const { return sample_rate_; }
@@ -58,6 +55,8 @@ private:
     CloseFn fn_close_ = nullptr;
 
     intptr_t handle_ = 0;
+    std::wstring path_;
+    int preferred_bps_ = 16;
     uint32_t sample_rate_ = 0;
     uint32_t channels_ = 0;
     uint32_t bps_ = 16;
@@ -65,8 +64,12 @@ private:
 
     int64_t start_sample_ = 0;
     int64_t end_sample_ = 0;      // <= 0 means unbounded (until underlying EOF)
+    int64_t cur_abs_sample_ = 0;  // current absolute PCM sample position of handle_
     int64_t delivered_samples_ = 0;
+    bool need_initial_skip_ = false;
     bool eof_ = false;
+
+    bool SkipForwardTo(int64_t target_abs, int* killswitch);
 };
 
 } // namespace cuesheet

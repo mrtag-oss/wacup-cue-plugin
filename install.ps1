@@ -62,6 +62,23 @@ function Install-Target([string]$TargetArch, [string]$WacupDir) {
     }
     Write-Host "[$TargetArch] Installed: $DstDll"
     Write-Host "[$TargetArch] SHA256: $dstHash"
+
+    $TakCandidates = @(
+        (Join-Path $Root "build\$TargetArch\tak_deco_lib.dll"),
+        (Join-Path $Root "third_party\tak\$TargetArch\tak_deco_lib.dll")
+    )
+    $TakSrc = $TakCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($TakSrc) {
+        $TakDst = Join-Path $PluginsDir "tak_deco_lib.dll"
+        Copy-Item -Force $TakSrc $TakDst
+        $takSrcHash = (Get-FileHash $TakSrc -Algorithm SHA256).Hash
+        $takDstHash = (Get-FileHash $TakDst -Algorithm SHA256).Hash
+        if ($takSrcHash -ne $takDstHash) {
+            throw "[$TargetArch] tak_deco_lib.dll hash mismatch after copy!"
+        }
+        Write-Host "[$TargetArch] Installed: $TakDst"
+        Write-Host "[$TargetArch] SHA256: $takDstHash"
+    }
 }
 
 $doX86 = ($Arch -eq "x86" -or $Arch -eq "both" -or ($Arch -eq "auto" -and (Test-Path (Join-Path $WacupX86Dir "Plugins"))))

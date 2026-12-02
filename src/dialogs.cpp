@@ -254,7 +254,7 @@ void ShowConfigDialog(HWND hwnd_parent, HWND hwnd_winamp) {
                    L"Import CUE Playlist to Media Library...",
                    10, 108, 160, 18, BS_PUSHBUTTON | WS_TABSTOP);
     dlg.AddControl(0x0082, 0,
-                   L"Uses WACUP libflac.dll (sample-accurate) and loaded in_*.dll decoders.",
+                   L"Native FLAC/MP3/OGG/Opus/WAV/TTA/TAK + WACUP in_*.dll decoders.",
                    10, 132, 256, 12, SS_LEFT);
     dlg.AddControl(0x0080, IDOK, L"OK", 156, 148, 52, 16, BS_DEFPUSHBUTTON | WS_TABSTOP);
     dlg.AddControl(0x0080, IDCANCEL, L"Cancel", 214, 148, 52, 16, BS_PUSHBUTTON | WS_TABSTOP);
@@ -274,9 +274,9 @@ void ShowAboutDialog(HWND hwnd_parent) {
 #endif
         L"Features:\r\n"
         L" - Native .cue sheet parsing (UTF-8 / UTF-16 / ANSI)\r\n"
-        L" - Automatic playlist expansion into individual tracks\r\n"
-        L" - Sample-accurate FLAC decoding & seeking via WACUP libflac.dll\r\n"
-        L" - Universal audio format support (APE, WV, WAV, MP3, OGG, Opus, M4A, TTA, MPC)\r\n"
+        L" - Automatic playlist expansion & Media Library integration\r\n"
+        L" - Sample-accurate native decoders: FLAC, MP3/MP2/MP1, OGG Vorbis, Opus, WAV, TTA, TAK\r\n"
+        L" - Universal audio format support (WV, APE, M4A AAC/ALAC, WMA, MPC, SHN, DSD)\r\n"
         L"   via WACUP input plug-ins (winampGetExtendedRead_*)\r\n"
         L" - Full ExtendedFileInfoW metadata & ExtendedRead support\r\n",
         L"About CUE Sheet Input Plug-in",

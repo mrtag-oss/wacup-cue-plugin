@@ -45,6 +45,12 @@ function Invoke-ArchBuild([string]$TargetArch, [string]$GxxPath) {
         $SrcFiles = @(
             (Join-Path $Root "src\cue_parser.cpp"),
             (Join-Path $Root "src\flac_decoder.cpp"),
+            (Join-Path $Root "src\mp3_decoder.cpp"),
+            (Join-Path $Root "src\ogg_decoder.cpp"),
+            (Join-Path $Root "src\opus_decoder.cpp"),
+            (Join-Path $Root "src\wav_decoder.cpp"),
+            (Join-Path $Root "src\tta_decoder.cpp"),
+            (Join-Path $Root "src\tak_decoder.cpp"),
             (Join-Path $Root "src\wacup_decoder.cpp"),
             (Join-Path $Root "src\audio_source.cpp"),
             (Join-Path $Root "src\dialogs.cpp"),
@@ -66,8 +72,18 @@ function Invoke-ArchBuild([string]$TargetArch, [string]$GxxPath) {
             $ResArgs = @($ResObj)
         }
 
+        $ArchExtraFlags = if ($TargetArch -eq "x86") {
+            # MSVC-built 32-bit WACUP only guarantees 4-byte stack alignment and 8-byte msvcrt malloc alignment.
+            # Disable SSE/SSE2 auto-vectorization and force stack realignment on x86 so GCC never emits
+            # 16-byte aligned movaps instructions on 4/8-byte aligned stack or heap memory.
+            @("-mstackrealign", "-mno-sse", "-mno-sse2")
+        } else {
+            @()
+        }
+
         $CommonFlags = @(
-            $MFlag,
+            $MFlag
+        ) + $ArchExtraFlags + @(
             "-std=c++17",
             "-O2",
             "-Wall", "-Wextra",
@@ -85,10 +101,23 @@ function Invoke-ArchBuild([string]$TargetArch, [string]$GxxPath) {
         if ($LASTEXITCODE -ne 0) { throw "Failed to build $TargetArch in_cuesheet.dll" }
         Write-Host "[$TargetArch] Built: $OutDll ($((Get-Item $OutDll).Length) bytes)"
 
+        $TakSrc = Join-Path $Root "third_party\tak\$TargetArch\tak_deco_lib.dll"
+        if (Test-Path $TakSrc) {
+            $TakDst = Join-Path $BuildDir "tak_deco_lib.dll"
+            Copy-Item -Force $TakSrc $TakDst
+            Write-Host "[$TargetArch] Staged: $TakDst ($((Get-Item $TakDst).Length) bytes)"
+        }
+
         if (-not $SkipTests) {
             $TestSrc = @(
                 (Join-Path $Root "src\cue_parser.cpp"),
                 (Join-Path $Root "src\flac_decoder.cpp"),
+                (Join-Path $Root "src\mp3_decoder.cpp"),
+                (Join-Path $Root "src\ogg_decoder.cpp"),
+                (Join-Path $Root "src\opus_decoder.cpp"),
+                (Join-Path $Root "src\wav_decoder.cpp"),
+                (Join-Path $Root "src\tta_decoder.cpp"),
+                (Join-Path $Root "src\tak_decoder.cpp"),
                 (Join-Path $Root "src\wacup_decoder.cpp"),
                 (Join-Path $Root "src\audio_source.cpp"),
                 (Join-Path $Root "tests\test_cuesheet.cpp")

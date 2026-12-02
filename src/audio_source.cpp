@@ -13,8 +13,31 @@ bool ProbeAudioFile(const std::wstring& path, AudioFormatInfo& out_info) {
         if (ProbeFlacFile(path, out_info)) {
             return true;
         }
-    } else if (ext == L"wav") {
+    } else if (IsMp3Extension(ext)) {
+        if (ProbeMp3File(path, out_info)) {
+            return true;
+        }
+    } else if (IsOpusExtension(ext)) {
+        if (ProbeOpusFile(path, out_info)) {
+            return true;
+        }
+    } else if (IsOggExtension(ext)) {
+        if (ProbeOggFile(path, out_info)) {
+            return true;
+        }
+        if (ProbeOpusFile(path, out_info)) {
+            return true;
+        }
+    } else if (IsWavExtension(ext)) {
         if (ProbeWavFile(path, out_info)) {
+            return true;
+        }
+    } else if (IsTtaExtension(ext)) {
+        if (ProbeTtaFile(path, out_info)) {
+            return true;
+        }
+    } else if (IsTakExtension(ext)) {
+        if (ProbeTakFile(path, out_info)) {
             return true;
         }
     }
@@ -81,7 +104,128 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
         }
     }
 
-    // Universal fallback: delegate to WACUP's loaded input plugin (APE, WV, WAV, MP3, OGG, Opus, M4A, TTA, etc.)
+    // Primary path for MP3/MP2/MP1: direct sample-accurate decoding via WACUP's mpg123.dll
+    if (IsMp3Extension(ext)) {
+        AudioFormatInfo info;
+        if (ProbeMp3File(track.audio_file, info) && EnsureMpg123Loaded()) {
+            int64_t start_sample = CueFramesToSamples(track.index01_frames, info.sample_rate);
+            int64_t end_sample = (end_frames >= 0) ? CueFramesToSamples(end_frames, info.sample_rate) : -1;
+            if (mp3_.Open(track.audio_file, start_sample, end_sample, preferred_bps)) {
+                mode_ = Mode::Mp3;
+                sample_rate_ = mp3_.SampleRate();
+                channels_ = mp3_.Channels();
+                bps_ = mp3_.OutputBps();
+                bitrate_kbps_ = mp3_.BitrateKbps();
+                track_samples_ = mp3_.TrackSamples();
+                duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+                codec_name_ = mp3_.CodecName();
+                return true;
+            }
+        }
+    }
+
+    // Primary path for Ogg Vorbis: direct sample-accurate decoding via WACUP's libvorbis.dll
+    // (non-Vorbis Ogg streams such as Ogg Opus/FLAC return false and fall through to WacupExtendedDecoder).
+    if (IsOggExtension(ext)) {
+        AudioFormatInfo info;
+        if (ProbeOggFile(track.audio_file, info) && EnsureLibVorbisLoaded()) {
+            int64_t start_sample = CueFramesToSamples(track.index01_frames, info.sample_rate);
+            int64_t end_sample = (end_frames >= 0) ? CueFramesToSamples(end_frames, info.sample_rate) : -1;
+            if (ogg_.Open(track.audio_file, start_sample, end_sample)) {
+                mode_ = Mode::Ogg;
+                sample_rate_ = ogg_.SampleRate();
+                channels_ = ogg_.Channels();
+                bps_ = ogg_.OutputBps();
+                bitrate_kbps_ = ogg_.BitrateKbps();
+                track_samples_ = ogg_.TrackSamples();
+                duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+                codec_name_ = L"OGG";
+                return true;
+            }
+        }
+    }
+
+    // Primary path for Ogg Opus (.opus, or .ogg/.oga carrying Opus): direct sample-accurate decoding via WACUP's libopus.dll
+    if (IsOpusExtension(ext) || IsOggExtension(ext)) {
+        AudioFormatInfo info;
+        if (ProbeOpusFile(track.audio_file, info) && EnsureLibOpusLoaded()) {
+            int64_t start_sample = CueFramesToSamples(track.index01_frames, info.sample_rate);
+            int64_t end_sample = (end_frames >= 0) ? CueFramesToSamples(end_frames, info.sample_rate) : -1;
+            if (opus_.Open(track.audio_file, start_sample, end_sample)) {
+                mode_ = Mode::Opus;
+                sample_rate_ = opus_.SampleRate();
+                channels_ = opus_.Channels();
+                bps_ = opus_.OutputBps();
+                bitrate_kbps_ = opus_.BitrateKbps();
+                track_samples_ = opus_.TrackSamples();
+                duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+                codec_name_ = L"OPUS";
+                return true;
+            }
+        }
+    }
+
+    // Primary path for uncompressed PCM / IEEE-float WAV: direct sample-accurate decoding (x86 & x64)
+    if (IsWavExtension(ext)) {
+        AudioFormatInfo info;
+        if (ProbeWavFile(track.audio_file, info)) {
+            int64_t start_sample = CueFramesToSamples(track.index01_frames, info.sample_rate);
+            int64_t end_sample = (end_frames >= 0) ? CueFramesToSamples(end_frames, info.sample_rate) : -1;
+            if (wav_.Open(track.audio_file, start_sample, end_sample, preferred_bps)) {
+                mode_ = Mode::Wav;
+                sample_rate_ = wav_.SampleRate();
+                channels_ = wav_.Channels();
+                bps_ = wav_.OutputBps();
+                bitrate_kbps_ = wav_.BitrateKbps();
+                track_samples_ = wav_.TrackSamples();
+                duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+                codec_name_ = L"WAV";
+                return true;
+            }
+        }
+    }
+
+    // Primary path for TTA1 (True Audio): direct sample-accurate decoding via seek table (x86 & x64)
+    if (IsTtaExtension(ext)) {
+        AudioFormatInfo info;
+        if (ProbeTtaFile(track.audio_file, info)) {
+            int64_t start_sample = CueFramesToSamples(track.index01_frames, info.sample_rate);
+            int64_t end_sample = (end_frames >= 0) ? CueFramesToSamples(end_frames, info.sample_rate) : -1;
+            if (tta_.Open(track.audio_file, start_sample, end_sample, preferred_bps)) {
+                mode_ = Mode::Tta;
+                sample_rate_ = tta_.SampleRate();
+                channels_ = tta_.Channels();
+                bps_ = tta_.OutputBps();
+                bitrate_kbps_ = tta_.BitrateKbps();
+                track_samples_ = tta_.TrackSamples();
+                duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+                codec_name_ = L"TTA";
+                return true;
+            }
+        }
+    }
+
+    // Primary path for TAK (Tom's lossless Audio Kompressor): sample-accurate decoding via tak_deco_lib.dll
+    if (IsTakExtension(ext)) {
+        AudioFormatInfo info;
+        if (ProbeTakFile(track.audio_file, info) && EnsureTakDecoLibLoaded()) {
+            int64_t start_sample = CueFramesToSamples(track.index01_frames, info.sample_rate);
+            int64_t end_sample = (end_frames >= 0) ? CueFramesToSamples(end_frames, info.sample_rate) : -1;
+            if (tak_.Open(track.audio_file, start_sample, end_sample, preferred_bps)) {
+                mode_ = Mode::Tak;
+                sample_rate_ = tak_.SampleRate();
+                channels_ = tak_.Channels();
+                bps_ = tak_.OutputBps();
+                bitrate_kbps_ = tak_.BitrateKbps();
+                track_samples_ = tak_.TrackSamples();
+                duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+                codec_name_ = L"TAK";
+                return true;
+            }
+        }
+    }
+
+    // Universal fallback: delegate to WACUP's input plugin (APE, WV, M4A, WMA, MPC, compressed WAV, etc.)
     if (wacup_.Open(track.audio_file, track.index01_frames, end_frames, preferred_bps)) {
         mode_ = Mode::WacupExtended;
         sample_rate_ = wacup_.SampleRate();
@@ -106,6 +250,12 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
 
 void AudioTrackSource::Close() {
     flac_.Close();
+    mp3_.Close();
+    ogg_.Close();
+    opus_.Close();
+    wav_.Close();
+    tta_.Close();
+    tak_.Close();
     wacup_.Close();
     mode_ = Mode::None;
     sample_rate_ = 0;
@@ -117,15 +267,33 @@ void AudioTrackSource::Close() {
     codec_name_.clear();
 }
 
-bool AudioTrackSource::SeekMs(int64_t track_ms) {
+bool AudioTrackSource::SeekMs(int64_t track_ms, int* killswitch) {
     if (track_ms < 0) track_ms = 0;
     if (duration_ms_ > 0 && track_ms > duration_ms_) track_ms = duration_ms_;
 
     if (mode_ == Mode::Flac) {
         return flac_.SeekToTrackSample(MsToSamples(track_ms, sample_rate_));
     }
+    if (mode_ == Mode::Mp3) {
+        return mp3_.SeekToTrackSample(MsToSamples(track_ms, sample_rate_));
+    }
+    if (mode_ == Mode::Ogg) {
+        return ogg_.SeekToTrackSample(MsToSamples(track_ms, sample_rate_));
+    }
+    if (mode_ == Mode::Opus) {
+        return opus_.SeekToTrackSample(MsToSamples(track_ms, sample_rate_));
+    }
+    if (mode_ == Mode::Wav) {
+        return wav_.SeekToTrackSample(MsToSamples(track_ms, sample_rate_));
+    }
+    if (mode_ == Mode::Tta) {
+        return tta_.SeekToTrackSample(MsToSamples(track_ms, sample_rate_));
+    }
+    if (mode_ == Mode::Tak) {
+        return tak_.SeekToTrackSample(MsToSamples(track_ms, sample_rate_));
+    }
     if (mode_ == Mode::WacupExtended) {
-        return wacup_.SeekToTrackMs(track_ms);
+        return wacup_.SeekToTrackMs(track_ms, killswitch);
     }
     return false;
 }
@@ -133,6 +301,24 @@ bool AudioTrackSource::SeekMs(int64_t track_ms) {
 int AudioTrackSource::ReadPcm(uint8_t* dst, size_t max_bytes, int* killswitch) {
     if (mode_ == Mode::Flac) {
         return flac_.ReadPcm(dst, max_bytes);
+    }
+    if (mode_ == Mode::Mp3) {
+        return mp3_.ReadPcm(dst, max_bytes);
+    }
+    if (mode_ == Mode::Ogg) {
+        return ogg_.ReadPcm(dst, max_bytes);
+    }
+    if (mode_ == Mode::Opus) {
+        return opus_.ReadPcm(dst, max_bytes);
+    }
+    if (mode_ == Mode::Wav) {
+        return wav_.ReadPcm(dst, max_bytes);
+    }
+    if (mode_ == Mode::Tta) {
+        return tta_.ReadPcm(dst, max_bytes);
+    }
+    if (mode_ == Mode::Tak) {
+        return tak_.ReadPcm(dst, max_bytes);
     }
     if (mode_ == Mode::WacupExtended) {
         return wacup_.ReadPcm(dst, max_bytes, killswitch);

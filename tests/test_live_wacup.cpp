@@ -153,9 +153,18 @@ int wmain(int argc, wchar_t** argv) {
     SendMessageW(hwnd, WM_WA_IPC, 19, IPC_SETPLAYLISTPOS);
     SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(WINAMP_BUTTON2, 0), 0);
     Sleep(700);
+    int t20_pos = 0;
+    {
+        DWORD t_wait = GetTickCount();
+        while (GetTickCount() - t_wait < 20000) {
+            t20_pos = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETOUTPUTTIME));
+            int st = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_ISPLAYING));
+            if (t20_pos > 0 || st != 1) break;
+            Sleep(150);
+        }
+    }
     cur_idx = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETLISTPOS));
     int t20_len_sec = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 1, IPC_GETOUTPUTTIME));
-    int t20_pos = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETOUTPUTTIME));
     GetWindowTextW(hwnd, wnd_title, 512);
     std::printf("  Track 20: idx=%d, len=%ds, pos=%dms, title=%ls\n", cur_idx, t20_len_sec, t20_pos, wnd_title);
     CHECK(cur_idx == 19, "Playlist jumped to index 19 (Track 20)");
@@ -352,8 +361,17 @@ int wmain(int argc, wchar_t** argv) {
             SendMessageW(hwnd2, WM_WA_IPC, 4, IPC_SETPLAYLISTPOS);
             SendMessageW(hwnd2, WM_COMMAND, MAKEWPARAM(WINAMP_BUTTON2, 0), 0);
             Sleep(700);
+            int t5_pos = 0;
+            {
+                DWORD t_wait = GetTickCount();
+                while (GetTickCount() - t_wait < 12000) {
+                    t5_pos = static_cast<int>(SendMessageW(hwnd2, WM_WA_IPC, 0, IPC_GETOUTPUTTIME));
+                    int st = static_cast<int>(SendMessageW(hwnd2, WM_WA_IPC, 0, IPC_ISPLAYING));
+                    if (t5_pos > 0 || st != 1) break;
+                    Sleep(150);
+                }
+            }
             int t5_len = static_cast<int>(SendMessageW(hwnd2, WM_WA_IPC, 1, IPC_GETOUTPUTTIME));
-            int t5_pos = static_cast<int>(SendMessageW(hwnd2, WM_WA_IPC, 0, IPC_GETOUTPUTTIME));
             wchar_t t5_title[512] = {};
             GetWindowTextW(hwnd2, t5_title, 512);
             std::printf("  Persisted Track 05: len=%ds, pos=%dms, title=%ls\n", t5_len, t5_pos, t5_title);

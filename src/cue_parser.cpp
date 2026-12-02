@@ -171,7 +171,7 @@ std::wstring ResolveAudioFilePath(const std::wstring& cue_path, const std::wstri
     static const wchar_t* kAudioExts[] = {
         L".flac", L".wv", L".ape", L".wav", L".mp3", L".tta",
         L".m4a",  L".ogg", L".opus", L".mpc", L".aiff", L".aif",
-        L".shn",  L".dsf", L".dff", L".wma"
+        L".shn",  L".dsf", L".dff", L".wma", L".tak"
     };
 
     std::wstring stem = StripExtension(local_candidate);

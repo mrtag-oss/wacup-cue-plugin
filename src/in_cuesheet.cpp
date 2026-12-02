@@ -50,6 +50,7 @@ struct PlaybackState {
 
     HANDLE thread = nullptr;
     std::atomic<int> kill_thread{0};
+    int kill_flag_raw = 0; // non-atomic mirror for Winamp ExtendedRead int* killswitch API
     std::atomic<int> seek_needed{-1};
     std::atomic<int> paused{0};
     std::atomic<int> decode_pos_ms{0};
@@ -169,7 +170,6 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
     std::vector<uint8_t> pcm_buf(static_cast<size_t>(chunk_bytes) * 2 + 64);
 
     bool eof_reached = false;
-    int kill_flag = 0;
 
     while (!g_play.kill_thread.load(std::memory_order_acquire)) {
         // Handle seek requests
@@ -179,7 +179,7 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
             if (g_play.duration_ms > 0 && seek_ms > g_play.duration_ms) {
                 seek_ms = g_play.duration_ms;
             }
-            if (g_play.source.SeekMs(seek_ms)) {
+            if (g_play.source.SeekMs(seek_ms, &g_play.kill_flag_raw)) {
                 g_play.decode_pos_ms.store(seek_ms, std::memory_order_release);
                 if (g_mod.outMod) {
                     g_mod.outMod->Flush(seek_ms);
@@ -212,8 +212,10 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
             continue;
         }
 
-        kill_flag = g_play.kill_thread.load(std::memory_order_acquire);
-        int got = g_play.source.ReadPcm(pcm_buf.data(), static_cast<size_t>(chunk_bytes), &kill_flag);
+        int got = g_play.source.ReadPcm(pcm_buf.data(), static_cast<size_t>(chunk_bytes), &g_play.kill_flag_raw);
+        if (g_play.kill_thread.load(std::memory_order_acquire)) {
+            break;
+        }
         if (got <= 0) {
             eof_reached = true;
             continue;
@@ -406,6 +408,7 @@ int __cdecl Play(const wchar_t* fn) {
     g_play.duration_ms = dur_ms;
     g_play.paused.store(0, std::memory_order_release);
     g_play.seek_needed.store(-1, std::memory_order_release);
+    g_play.kill_flag_raw = 0;
     g_play.kill_thread.store(0, std::memory_order_release);
     g_play.decode_pos_ms.store(0, std::memory_order_release);
 
@@ -459,6 +462,7 @@ int __cdecl IsPaused() {
 
 void __cdecl Stop() {
     if (g_play.thread) {
+        g_play.kill_flag_raw = 1;
         g_play.kill_thread.store(1, std::memory_order_release);
         if (WaitForSingleObject(g_play.thread, 10000) == WAIT_TIMEOUT) {
             TerminateThread(g_play.thread, 0);

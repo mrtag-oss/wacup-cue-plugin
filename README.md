@@ -17,8 +17,22 @@ Native **x86 (32-bit)** and **x64 (64-bit)** input plug-in for **WACUP (WinAmp C
   - Smart source audio file resolution (handles double spaces in filenames and `.wav`-to-`.flac`/`.wv`/`.ape`/`.mp3`/etc. remapping).
 - **Sample-accurate FLAC decoding (`src/flac_decoder.cpp`)**
   - Uses WACUP's bundled `libflac.dll` directly for exact sample-accurate track boundaries and seeking (16-bit and 24-bit PCM).
+- **Sample-accurate MP3/MP2/MP1 decoding (`src/mp3_decoder.cpp`)**
+  - Uses WACUP's bundled `mpg123.dll` directly (both x86 and x64) with Unicode `CreateFileW` callbacks, LAME gapless handling, and full frame-table scanning (`mpg123_scan`) for sample-accurate track boundaries and seeking on CBR/ABR/VBR MP3 images.
+- **Sample-accurate Ogg Vorbis decoding (`src/ogg_decoder.cpp`)**
+  - Uses WACUP's bundled `libvorbis.dll` directly (both x86 and x64) with Unicode `CreateFileW` callbacks (`ov_open_callbacks`) and sample-exact `ov_pcm_seek`.
+- **Sample-accurate Ogg Opus decoding (`src/opus_decoder.cpp`)**
+  - Uses WACUP's bundled `libopus.dll` directly (both x86 and x64) with full RFC 7845 `OggS` / `OpusHead` / `OpusTags` parsing, `pre_skip` and EOS end-trimming, `output_gain`, binary-search `OggS` page seeking with 80 ms Opus pre-roll, and multistream (>2 ch) support.
+- **Sample-accurate PCM/IEEE-float WAV decoding (`src/wav_decoder.cpp`)**
+  - Direct zero-dependency decoding and instant `< 1 ms` sample-exact seeking for 8/16/24/32-bit PCM, 32/64-bit IEEE float, `WAVE_FORMAT_EXTENSIBLE`, and RF64 WAV images (both x86 and x64), falling back to `in_wave.dll` for compressed WAV codecs.
+- **Sample-accurate TTA1 (True Audio) decoding (`src/tta_decoder.cpp`)**
+  - Native zero-dependency TTA1 decoder (8/16/24-bit, mono/stereo/multi-channel, optional ID3v2 skip, CRC-32 verified) using TTA1's frame seek table for instant sample-exact track boundaries and seeking (both x86 and x64), avoiding frame-granularity seek drift and crash bugs in `in_tta.dll`.
+- **Sample-accurate TAK decoding (`src/tak_decoder.cpp`)**
+  - Dynamically loads Thomas Becker's official `tak_deco_lib.dll` (both x86 and x64, staged in `build\{x86,x64}\tak_deco_lib.dll` and installed automatically alongside `in_cuesheet.dll` by `install.bat` / `install.ps1`) using Unicode `CreateFileW` stream callbacks (`tak_SSD_Create_FromStream`) and exact sample-accurate `tak_SSD_Seek` / `tak_SSD_ReadAudio`.
+  - Works even though Winamp's `in_tak.dll` does not export `winampGetExtendedRead_*`.
 - **Universal format support (`src/wacup_decoder.cpp`)**
-  - Automatically delegates non-FLAC CUE images (`.ape`, `.wv`, `.wav`, `.mp3`, `.tta`, `.ogg`, `.opus`, `.m4a`, `.mpc`, `.shn`, `.dsf`, etc.) to WACUP's loaded `in_*.dll` plug-ins via `winampGetExtendedRead_*`.
+  - Automatically delegates other CUE images (`.wv`, `.ape`, `.m4a`/`.mp4` AAC & ALAC, `.wma` Lossy & Lossless, `.mpc`, `.shn`, `.dsf`/`.dsd`, etc.) to WACUP's loaded `in_*.dll` plug-ins via `winampGetExtendedRead_*`.
+  - Handles WACUP `0xFF000102` UTF-16 `FileExtensions` (including early-startup pre-init plug-in lookup), DirectShow/WMF `setTime` retry (`in_what.dll`), and non-blocking cancellable background decode-and-skip fallback for plug-ins whose `setTime` is unimplemented (`in_ape.dll`, `in_mpc.dll`, `in_shnobi.dll`).
 - **Automatic playlist expansion (`src/playlist_hook.cpp`)**
   - Opening or dropping a `.cue` file automatically expands it into individual `<path>.cue#NN.cue` virtual track entries (with full backward compatibility for legacy `cue://NN|<path>` playlists) with artist, title, and exact track durations.
   - Deduplicates the standalone source audio image file (e.g. `album.flac`) when a folder containing both `.cue` and `.flac` is dropped into WACUP.
