@@ -12,6 +12,8 @@
 #include "wacup_decoder.h"
 
 #include <windows.h>
+#include <mmsystem.h>
+#include <objbase.h>
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -57,6 +59,7 @@ struct PlaybackState {
     std::atomic<int> kill_thread{0};
     int kill_flag_raw = 0; // non-atomic mirror for Winamp ExtendedRead int* killswitch API
     std::atomic<int> seek_needed{-1};
+    std::atomic<int> active_seek_ms{-1};
     std::atomic<int> paused{0};
     std::atomic<int> decode_pos_ms{0};
     std::atomic<int> natural_eof{0};
@@ -167,6 +170,23 @@ bool ResolveCueAndTrack(const wchar_t* fn,
 }
 
 DWORD WINAPI DecodeThreadProc(LPVOID) {
+    struct ScopedHighResTimer {
+        bool active = false;
+        ScopedHighResTimer() { active = (timeBeginPeriod(1) == TIMERR_NOERROR); }
+        ~ScopedHighResTimer() { if (active) timeEndPeriod(1); }
+    } timer_guard;
+
+    struct ScopedThreadCom {
+        bool active = false;
+        ScopedThreadCom() {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            active = (hr == S_OK || hr == S_FALSE);
+        }
+        ~ScopedThreadCom() { if (active) CoUninitialize(); }
+    } com_guard;
+
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
     constexpr int kChunkSamples = 576;
     const int nch = g_play.channels;
     const int bps = g_play.bps;
@@ -178,16 +198,28 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
     std::vector<uint8_t> pcm_buf(static_cast<size_t>(chunk_bytes) * 2 + 64);
 
     bool eof_reached = false;
+    int64_t decoded_frames = 0;
 
     while (!g_play.kill_thread.load(std::memory_order_acquire)) {
-        // Handle seek requests
-        int seek_ms = g_play.seek_needed.exchange(-1, std::memory_order_acq_rel);
+        // Handle seek requests without letting GetOutputTime() snap back while SeekMs() runs
+        int seek_ms = g_play.seek_needed.load(std::memory_order_acquire);
         if (seek_ms != -1) {
             if (seek_ms < 0) seek_ms = 0;
             if (g_play.duration_ms > 0 && seek_ms > g_play.duration_ms) {
                 seek_ms = g_play.duration_ms;
             }
+            g_play.active_seek_ms.store(seek_ms, std::memory_order_release);
+            int latest = g_play.seek_needed.exchange(-1, std::memory_order_acq_rel);
+            if (latest != -1) {
+                if (latest < 0) latest = 0;
+                if (g_play.duration_ms > 0 && latest > g_play.duration_ms) {
+                    latest = g_play.duration_ms;
+                }
+                seek_ms = latest;
+                g_play.active_seek_ms.store(seek_ms, std::memory_order_release);
+            }
             if (g_play.source.SeekMs(seek_ms, &g_play.kill_flag_raw)) {
+                decoded_frames = MsToSamples(seek_ms, static_cast<uint32_t>(srate));
                 g_play.out_time_base_ms.store(0, std::memory_order_release);
                 g_play.decode_pos_ms.store(seek_ms, std::memory_order_release);
                 if (g_mod.outMod) {
@@ -195,12 +227,13 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
                 }
                 eof_reached = false;
             }
+            g_play.active_seek_ms.store(-1, std::memory_order_release);
         }
 
         if (eof_reached) {
             // Wait for output buffer to drain completely before signaling EOF
             if (g_mod.outMod && g_mod.outMod->IsPlaying()) {
-                Sleep(10);
+                Sleep(5);
                 continue;
             }
             if (!g_play.kill_thread.load(std::memory_order_acquire) &&
@@ -218,7 +251,12 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
         const int dsp_active = (g_mod.dsp_isactive && g_mod.dsp_isactive()) ? 1 : 0;
         const int needed_space = dsp_active ? (chunk_bytes * 2) : chunk_bytes;
         if (g_mod.outMod && g_mod.outMod->CanWrite() < needed_space) {
-            Sleep(10);
+            if (g_play.paused.load(std::memory_order_acquire)) {
+                Sleep(10);
+            } else {
+                int buffered_ms = g_mod.outMod->GetWrittenTime() - g_mod.outMod->GetOutputTime();
+                Sleep((buffered_ms < 80) ? 1 : 5);
+            }
             continue;
         }
 
@@ -264,13 +302,14 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
             int written_res = g_mod.outMod->Write(reinterpret_cast<char*>(pcm_buf.data()), out_bytes);
             while (written_res != 0 && !g_play.kill_thread.load(std::memory_order_acquire) &&
                    g_play.seek_needed.load(std::memory_order_acquire) == -1) {
-                Sleep(5);
+                Sleep(1);
                 written_res = g_mod.outMod->Write(reinterpret_cast<char*>(pcm_buf.data()), out_bytes);
             }
         }
 
-        int delta_ms = static_cast<int>((static_cast<int64_t>(num_samples) * 1000LL) / srate);
-        g_play.decode_pos_ms.fetch_add(delta_ms, std::memory_order_relaxed);
+        decoded_frames += static_cast<int64_t>(num_samples);
+        int pos_ms = static_cast<int>((decoded_frames * 1000LL) / static_cast<int64_t>(srate));
+        g_play.decode_pos_ms.store(pos_ms, std::memory_order_relaxed);
     }
 
     return 0;
@@ -325,6 +364,7 @@ void FinalizeDeferredStop(bool called_from_timer) {
     g_play.out_time_base_ms.store(0, std::memory_order_release);
     g_play.paused.store(0, std::memory_order_release);
     g_play.seek_needed.store(-1, std::memory_order_release);
+    g_play.active_seek_ms.store(-1, std::memory_order_release);
 }
 
 VOID CALLBACK DeferredStopTimerProc(HWND, UINT, UINT_PTR, DWORD) {
@@ -456,7 +496,12 @@ int __cdecl InfoBox(const wchar_t* file, HWND hwndParent) {
 
 int __cdecl IsOurFile(const wchar_t* fn) {
     int r = IsAnyCueInput(fn) ? 1 : 0;
-    if (r) DebugLog(L"IsOurFile(%ls) -> 1", fn ? fn : L"(null)");
+    if (r) {
+        DebugLog(L"IsOurFile(%ls) -> 1", fn ? fn : L"(null)");
+        if (IsBareCueFile(fn) && GetSettings().auto_expand) {
+            ScheduleCuePlaylistExpansion(false);
+        }
+    }
     return r;
 }
 
@@ -549,6 +594,7 @@ int __cdecl Play(const wchar_t* fn) {
     g_play.current_end_frames = stop_at_pregap ? track->end_frames_excl_pregap : track->end_frames;
     g_play.paused.store(0, std::memory_order_release);
     g_play.seek_needed.store(-1, std::memory_order_release);
+    g_play.active_seek_ms.store(-1, std::memory_order_release);
     g_play.kill_flag_raw = 0;
     g_play.kill_thread.store(0, std::memory_order_release);
     g_play.natural_eof.store(0, std::memory_order_release);
@@ -648,6 +694,7 @@ void __cdecl Stop() {
     g_play.out_time_base_ms.store(0, std::memory_order_release);
     g_play.paused.store(0, std::memory_order_release);
     g_play.seek_needed.store(-1, std::memory_order_release);
+    g_play.active_seek_ms.store(-1, std::memory_order_release);
 }
 
 int __cdecl GetLength() {
@@ -658,6 +705,10 @@ int __cdecl GetOutputTime() {
     int pending = g_play.seek_needed.load(std::memory_order_acquire);
     if (pending != -1) {
         return pending;
+    }
+    int active_seek = g_play.active_seek_ms.load(std::memory_order_acquire);
+    if (active_seek != -1) {
+        return active_seek;
     }
     if (g_mod.outMod && g_play.out_opened) {
         int raw = g_mod.outMod->GetOutputTime();
@@ -712,6 +763,9 @@ intptr_t OpenExtendedReadInternal(const wchar_t* fn, int* size, int* bps, int* n
     bool is_virtual = false;
     if (!ResolveCueAndTrack(fn, sheet, track, is_virtual) || !track) {
         return 0;
+    }
+    if (!is_virtual && IsBareCueFile(fn)) {
+        NotifyMediaLibraryBareCueQueried(fn);
     }
 
     int pref_bps = (!as_float && bps && (*bps == 16 || *bps == 24)) ? *bps : 0;
@@ -799,6 +853,9 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
     bool is_virtual = false;
     if (!ResolveCueAndTrack(fn, sheet, track, is_virtual) || !track) {
         return 0;
+    }
+    if (!is_virtual && IsBareCueFile(fn)) {
+        NotifyMediaLibraryBareCueQueried(fn);
     }
 
     auto set_nonempty = [&](const std::wstring& val) -> int {

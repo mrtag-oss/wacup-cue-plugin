@@ -102,4 +102,13 @@ bool PathsEqualInsensitive(const std::wstring& a, const std::wstring& b);
 // Format display title for a CUE track (e.g. "Artist - Title").
 std::wstring FormatTrackDisplayTitle(const CueSheet& sheet, const CueTrack& track);
 
+// Case-folding and album-slot comparison helpers shared by Playlist Editor and Media Library.
+std::wstring ToLowerUnicodeW(const std::wstring& s);
+std::wstring StripFormatDisambiguationSuffix(const std::wstring& label);
+bool AreCueSheetsSameAlbumSlot(const CueSheet& a, const CueSheet& b);
+
+// Scans the same directory as `audio_path` for a .cue sheet whose FILE list references `audio_path`.
+// Returns nullptr if none exists or if `audio_path` is not a local file path.
+std::shared_ptr<const CueSheet> FindCompanionCueForAudioFile(const std::wstring& audio_path);
+
 } // namespace cuesheet

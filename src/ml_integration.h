@@ -43,6 +43,17 @@ void QueueAutoImportCueToMediaLibrary(const std::wstring& cue_path);
 // Adds or updates all tracks of a parsed CUE sheet into Media Library -> Local Library.
 bool AddCueTracksToLocalLibrary(const CueSheet& sheet);
 
+// Scans Local Library for bare .cue entries (expanding them into virtual tracks) and removes
+// standalone linked audio image files that duplicate CUE tracks already in Local Library.
+void ReconcileMediaLibraryCueDuplicates();
+
+// Schedules debounced UI-thread Media Library reconciliation (safe to call from any thread).
+void ScheduleMediaLibraryReconcile(bool delayed_followups = true);
+
+// Notifications from playback/metadata hooks so Media Library stays free of linked-audio duplicates.
+void NotifyMediaLibraryFilePlayed(const wchar_t* fn);
+void NotifyMediaLibraryBareCueQueried(const wchar_t* cue_path);
+
 // Opens a multi-select file dialog for .cue file(s) and imports them to Media Library.
 void PromptImportCuePlaylistToMediaLibrary(HWND hwnd_parent, bool playlist_and_maybe_db, bool db_only);
 

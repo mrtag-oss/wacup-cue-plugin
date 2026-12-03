@@ -51,6 +51,7 @@ function Invoke-ArchBuild([string]$TargetArch, [string]$GxxPath) {
             (Join-Path $Root "src\wav_decoder.cpp"),
             (Join-Path $Root "src\tta_decoder.cpp"),
             (Join-Path $Root "src\tak_decoder.cpp"),
+            (Join-Path $Root "src\wma_decoder.cpp"),
             (Join-Path $Root "src\wacup_decoder.cpp"),
             (Join-Path $Root "src\audio_source.cpp"),
             (Join-Path $Root "src\dialogs.cpp"),
@@ -94,7 +95,7 @@ function Invoke-ArchBuild([string]$TargetArch, [string]$GxxPath) {
         )
 
         $LinkExtra = if ($TargetArch -eq "x86") { @("-Wl,--enable-stdcall-fixup") } else { @() }
-        $DllArgs = @($CommonFlags) + @("-mwindows", "-s", "-shared") + $SrcFiles + $ResArgs + @($DefFile, "-o", $OutDll, "-static", "-static-libgcc", "-static-libstdc++") + $LinkExtra + @("-luser32", "-lkernel32", "-lgdi32", "-lcomctl32", "-lcomdlg32", "-lshlwapi")
+        $DllArgs = @($CommonFlags) + @("-mwindows", "-s", "-shared") + $SrcFiles + $ResArgs + @($DefFile, "-o", $OutDll, "-static", "-static-libgcc", "-static-libstdc++") + $LinkExtra + @("-luser32", "-lkernel32", "-lgdi32", "-lcomctl32", "-lcomdlg32", "-lshlwapi", "-lole32", "-lwinmm")
 
         Write-Host "[$TargetArch] Building WACUP plugin: $OutDll ..."
         & $GxxPath @DllArgs
@@ -118,12 +119,13 @@ function Invoke-ArchBuild([string]$TargetArch, [string]$GxxPath) {
                 (Join-Path $Root "src\wav_decoder.cpp"),
                 (Join-Path $Root "src\tta_decoder.cpp"),
                 (Join-Path $Root "src\tak_decoder.cpp"),
+                (Join-Path $Root "src\wma_decoder.cpp"),
                 (Join-Path $Root "src\wacup_decoder.cpp"),
                 (Join-Path $Root "src\audio_source.cpp"),
                 (Join-Path $Root "tests\test_cuesheet.cpp")
             )
             $OutTest = Join-Path $BuildDir "test_cuesheet.exe"
-            $TestArgs = @($CommonFlags) + @("-municode") + $TestSrc + @("-o", $OutTest, "-static", "-static-libgcc", "-static-libstdc++", "-luser32", "-lkernel32")
+            $TestArgs = @($CommonFlags) + @("-municode") + $TestSrc + @("-o", $OutTest, "-static", "-static-libgcc", "-static-libstdc++", "-luser32", "-lkernel32", "-lole32")
             Write-Host "[$TargetArch] Building test suite: $OutTest ..."
             & $GxxPath @TestArgs
             if ($LASTEXITCODE -ne 0) { throw "Failed to build $TargetArch test_cuesheet.exe" }

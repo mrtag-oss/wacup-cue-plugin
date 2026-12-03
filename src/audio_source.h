@@ -9,6 +9,7 @@
 #include "tta_decoder.h"
 #include "wacup_decoder.h"
 #include "wav_decoder.h"
+#include "wma_decoder.h"
 
 #include <cstdint>
 #include <string>
@@ -16,7 +17,7 @@
 namespace cuesheet {
 
 // Probes audio format and duration for any supported audio file
-// (FLAC, MP3/MP2/MP1, OGG Vorbis, Opus, WAV, TTA, TAK, or WACUP input plugin).
+// (FLAC, MP3/MP2/MP1, OGG Vorbis, Opus, WAV, TTA, TAK, WMA/ASF, or WACUP input plugin).
 bool ProbeAudioFile(const std::wstring& path, AudioFormatInfo& out_info);
 
 // Computes exact track duration in milliseconds.
@@ -24,8 +25,8 @@ int64_t ComputeTrackDurationMs(const CueSheet& sheet, const CueTrack& track, boo
 
 // Unified audio track reader over FLAC (libflac.dll), MP3/MP2/MP1 (mpg123.dll),
 // OGG Vorbis (libvorbis.dll), Ogg Opus (libopus.dll), PCM/float WAV (native),
-// TTA1 True Audio (native), TAK (tak_deco_lib.dll), or any WACUP-supported format
-// (via in_*.dll winampGetExtendedRead_*).
+// TTA1 True Audio (native), TAK (tak_deco_lib.dll), WMA/ASF (Media Foundation),
+// or any WACUP-supported format (via in_*.dll winampGetExtendedRead_*).
 class AudioTrackSource {
 public:
     AudioTrackSource();
@@ -53,7 +54,7 @@ public:
     const std::wstring& CodecName() const { return codec_name_; }
 
 private:
-    enum class Mode { None, Flac, Mp3, Ogg, Opus, Wav, Tta, Tak, WacupExtended };
+    enum class Mode { None, Flac, Mp3, Ogg, Opus, Wav, Tta, Tak, Wma, WacupExtended };
 
     Mode mode_ = Mode::None;
     FlacTrackDecoder flac_;
@@ -63,6 +64,7 @@ private:
     WavTrackDecoder wav_;
     TtaTrackDecoder tta_;
     TakTrackDecoder tak_;
+    WmaTrackDecoder wma_;
     WacupExtendedDecoder wacup_;
 
     uint32_t sample_rate_ = 0;

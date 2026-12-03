@@ -312,13 +312,20 @@ std::wstring GetFileExtensionLower(const std::wstring& path) {
 }
 
 std::wstring NormalizePathForCompare(const std::wstring& path) {
+    if (path.empty()) return L"";
     wchar_t buf[4096];
     DWORD n = GetFullPathNameW(path.c_str(), 4096, buf, nullptr);
     std::wstring res = (n > 0 && n < 4096) ? std::wstring(buf, n) : path;
+    if (res.find(L'~') != std::wstring::npos) {
+        DWORD ln = GetLongPathNameW(res.c_str(), buf, 4096);
+        if (ln > 0 && ln < 4096) {
+            res.assign(buf, ln);
+        }
+    }
     for (wchar_t& ch : res) {
         if (ch == L'/') ch = L'\\';
-        ch = static_cast<wchar_t>(towlower(ch));
     }
+    CharLowerBuffW(&res[0], static_cast<DWORD>(res.size()));
     return res;
 }
 
@@ -798,6 +805,166 @@ std::wstring FormatTrackDisplayTitle(const CueSheet& sheet, const CueTrack& trac
         return artist + L" - " + title;
     }
     return title;
+}
+
+std::wstring ToLowerUnicodeW(const std::wstring& s) {
+    if (s.empty()) return s;
+    std::wstring out = s;
+    CharLowerBuffW(&out[0], static_cast<DWORD>(out.size()));
+    return out;
+}
+
+std::wstring StripFormatDisambiguationSuffix(const std::wstring& label) {
+    if (label.size() < 5 || label.back() != L']') {
+        return label;
+    }
+    size_t open = label.rfind(L" [");
+    if (open == std::wstring::npos || open == 0) {
+        return label;
+    }
+    std::wstring inner = label.substr(open + 2, label.size() - open - 3);
+    if (inner.empty()) {
+        return label;
+    }
+    // Optional " #<digits>" suffix inside brackets, e.g. "[M4A #2]"
+    size_t sp = inner.find(L' ');
+    std::wstring fmt = inner;
+    if (sp != std::wstring::npos) {
+        fmt = inner.substr(0, sp);
+        std::wstring rest = inner.substr(sp + 1);
+        if (rest.size() < 2 || rest[0] != L'#') {
+            return label;
+        }
+        for (size_t i = 1; i < rest.size(); ++i) {
+            if (rest[i] < L'0' || rest[i] > L'9') {
+                return label;
+            }
+        }
+    }
+    std::wstring fmt_low = ToLowerUnicodeW(fmt);
+    static const wchar_t* kKnownTags[] = {
+        L"flac", L"mp3", L"ogg", L"opus", L"m4a", L"mp4", L"aac", L"alac",
+        L"wav", L"tta", L"tak", L"wv", L"ape", L"wma", L"cue", L"aif",
+        L"aiff", L"mpc", L"dsf", L"dff"
+    };
+    for (const wchar_t* tag : kKnownTags) {
+        if (fmt_low == tag) {
+            std::wstring stripped = label.substr(0, open);
+            while (!stripped.empty() && stripped.back() == L' ') {
+                stripped.pop_back();
+            }
+            return stripped;
+        }
+    }
+    return label;
+}
+
+bool AreCueSheetsSameAlbumSlot(const CueSheet& a, const CueSheet& b) {
+    if (!a.cue_path.empty() && !b.cue_path.empty() &&
+        NormalizePathForCompare(a.cue_path) == NormalizePathForCompare(b.cue_path)) {
+        return true;
+    }
+    if (a.title.empty() || b.title.empty()) {
+        return false;
+    }
+    if (ToLowerUnicodeW(a.title) != ToLowerUnicodeW(b.title)) {
+        return false;
+    }
+
+    // Preserve multi-disc editions (e.g. Disc 1 + Disc 2 of the same album).
+    int disc_a = a.discnumber.empty() ? -1 : _wtoi(a.discnumber.c_str());
+    int disc_b = b.discnumber.empty() ? -1 : _wtoi(b.discnumber.c_str());
+    if (disc_a > 0 && disc_b > 0 && disc_a != disc_b) {
+        return false;
+    }
+
+    // Require at least one overlapping track number (so split discs without DISCNUMBER stay united).
+    bool track_overlap = false;
+    for (const auto& ta : a.tracks) {
+        for (const auto& tb : b.tracks) {
+            if (ta.number > 0 && ta.number == tb.number) {
+                track_overlap = true;
+                break;
+            }
+        }
+        if (track_overlap) break;
+    }
+    if (!track_overlap) {
+        return false;
+    }
+
+    // Do not merge unrelated artists sharing a generic title like "Greatest Hits".
+    std::wstring aa_a = ToLowerUnicodeW(a.album_artist.empty() ? a.performer : a.album_artist);
+    std::wstring aa_b = ToLowerUnicodeW(b.album_artist.empty() ? b.performer : b.album_artist);
+    if (!aa_a.empty() && !aa_b.empty() && aa_a != aa_b) {
+        bool shared_artist = false;
+        for (const auto& ta : a.tracks) {
+            if (ta.performer.empty()) continue;
+            std::wstring pa = ToLowerUnicodeW(ta.performer);
+            for (const auto& tb : b.tracks) {
+                if (!tb.performer.empty() && ToLowerUnicodeW(tb.performer) == pa) {
+                    shared_artist = true;
+                    break;
+                }
+            }
+            if (shared_artist) break;
+        }
+        if (!shared_artist) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+std::shared_ptr<const CueSheet> FindCompanionCueForAudioFile(const std::wstring& audio_path) {
+    if (audio_path.empty() || IsAnyCueInput(audio_path.c_str())) {
+        return nullptr;
+    }
+    if (audio_path.find(L"://") != std::wstring::npos) {
+        return nullptr;
+    }
+    std::wstring dir = GetDirectoryOfPath(audio_path);
+    if (dir.empty()) {
+        return nullptr;
+    }
+
+    std::wstring target_norm = NormalizePathForCompare(audio_path);
+    std::wstring pattern = dir;
+    if (pattern.back() != L'\\' && pattern.back() != L'/') {
+        pattern += L'\\';
+    }
+    pattern += L"*.cue";
+
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return nullptr;
+    }
+
+    std::shared_ptr<const CueSheet> matched;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            continue;
+        }
+        std::wstring cue_full = JoinPath(dir, fd.cFileName);
+        auto sheet = GetCachedCueSheet(cue_full);
+        if (!sheet || sheet->tracks.empty()) {
+            continue;
+        }
+        for (const auto& f : sheet->files) {
+            if (NormalizePathForCompare(f) == target_norm) {
+                matched = sheet;
+                break;
+            }
+        }
+        if (matched) {
+            break;
+        }
+    } while (FindNextFileW(hFind, &fd));
+
+    FindClose(hFind);
+    return matched;
 }
 
 } // namespace cuesheet
