@@ -275,8 +275,8 @@ void ShowAboutDialog(HWND hwnd_parent) {
         L"Features:\r\n"
         L" - Native .cue sheet parsing (UTF-8 / UTF-16 / ANSI)\r\n"
         L" - Automatic playlist expansion & Media Library integration\r\n"
-        L" - Sample-accurate native decoders: FLAC, MP3/MP2/MP1, OGG Vorbis, Opus, WAV, TTA, TAK\r\n"
-        L" - Universal audio format support (WV, APE, M4A AAC/ALAC, WMA, MPC, SHN, DSD)\r\n"
+        L" - Sample-accurate native decoders: FLAC, WavPack, WAV, TTA, TAK, WMA, MP3/MP2/MP1, OGG Vorbis, Opus\r\n"
+        L" - Universal audio format support (APE, M4A AAC/ALAC, MPC, SHN, DSD, etc.)\r\n"
         L"   via WACUP input plug-ins (winampGetExtendedRead_*)\r\n"
         L" - Full ExtendedFileInfoW metadata & ExtendedRead support\r\n",
         L"About CUE Sheet Input Plug-in",

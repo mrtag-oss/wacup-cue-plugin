@@ -44,6 +44,10 @@ bool ProbeAudioFile(const std::wstring& path, AudioFormatInfo& out_info) {
         if (ProbeWmaFile(path, out_info)) {
             return true;
         }
+    } else if (IsWvExtension(ext)) {
+        if (ProbeWvFile(path, out_info)) {
+            return true;
+        }
     }
     return ProbeViaWacupPlugin(path, out_info);
 }
@@ -259,7 +263,29 @@ bool AudioTrackSource::Open(const CueSheet& sheet, const CueTrack& track, bool s
         }
     }
 
-    // Universal fallback: delegate to WACUP's input plugin (APE, WV, M4A, WMA, MPC, compressed WAV, etc.)
+    // Primary path for WavPack (.wv / .wvc): native bit-exact libwavpack 5.8.1 decoder
+    // (bypasses WACUP in_wv.dll's hardcoded soft-clipper and provides exact 64-bit seeking & gapless).
+    if (IsWvExtension(ext)) {
+        AudioFormatInfo info;
+        if (ProbeWvFile(track.audio_file, info)) {
+            int64_t start_sample = CueFramesToSamples(track.index01_frames, info.sample_rate);
+            int64_t end_sample = (end_frames >= 0) ? CueFramesToSamples(end_frames, info.sample_rate) : -1;
+            if (wv_.Open(track.audio_file, start_sample, end_sample, preferred_bps)) {
+                mode_ = Mode::Wv;
+                sample_rate_ = wv_.SampleRate();
+                channels_ = wv_.Channels();
+                bps_ = wv_.OutputBps();
+                bitrate_kbps_ = wv_.BitrateKbps();
+                track_samples_ = wv_.TrackSamples();
+                duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+                codec_name_ = L"WavPack";
+                audio_path_norm_ = path_norm;
+                return true;
+            }
+        }
+    }
+
+    // Universal fallback: delegate to WACUP's input plugin (APE, M4A, MPC, compressed WAV, etc.)
     if (wacup_.Open(track.audio_file, track.index01_frames, end_frames, preferred_bps)) {
         mode_ = Mode::WacupExtended;
         sample_rate_ = wacup_.SampleRate();
@@ -336,6 +362,11 @@ bool AudioTrackSource::ContinueTrack(const CueSheet& sheet, const CueTrack& trac
         track_samples_ = wma_.TrackSamples();
         duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
         return true;
+    case Mode::Wv:
+        if (!wv_.ContinueToRange(start_sample, end_sample)) return false;
+        track_samples_ = wv_.TrackSamples();
+        duration_ms_ = SamplesToMs(track_samples_, sample_rate_);
+        return true;
     case Mode::WacupExtended:
         if (!wacup_.ContinueToRange(track.index01_frames, end_frames)) return false;
         track_samples_ = wacup_.TrackSamples();
@@ -360,6 +391,7 @@ void AudioTrackSource::Close() {
     tta_.Close();
     tak_.Close();
     wma_.Close();
+    wv_.Close();
     wacup_.Close();
     mode_ = Mode::None;
     sample_rate_ = 0;
@@ -400,6 +432,9 @@ bool AudioTrackSource::SeekMs(int64_t track_ms, int* killswitch) {
     if (mode_ == Mode::Wma) {
         return wma_.SeekToTrackSample(MsToSamples(track_ms, sample_rate_));
     }
+    if (mode_ == Mode::Wv) {
+        return wv_.SeekToTrackSample(MsToSamples(track_ms, sample_rate_));
+    }
     if (mode_ == Mode::WacupExtended) {
         return wacup_.SeekToTrackMs(track_ms, killswitch);
     }
@@ -430,6 +465,9 @@ int AudioTrackSource::ReadPcm(uint8_t* dst, size_t max_bytes, int* killswitch) {
     }
     if (mode_ == Mode::Wma) {
         return wma_.ReadPcm(dst, max_bytes);
+    }
+    if (mode_ == Mode::Wv) {
+        return wv_.ReadPcm(dst, max_bytes);
     }
     if (mode_ == Mode::WacupExtended) {
         return wacup_.ReadPcm(dst, max_bytes, killswitch);
