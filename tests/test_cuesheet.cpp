@@ -9,6 +9,7 @@
 #include "../src/ogg_decoder.h"
 #include "../src/opus_decoder.h"
 #include "../src/wma_decoder.h"
+#include "../src/wv_decoder.h"
 
 #include <windows.h>
 #include <atomic>
@@ -280,6 +281,7 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
     bool is_tta = IsTtaExtension(audio_ext);
     bool is_tak = IsTakExtension(audio_ext);
     bool is_wma = IsWmaExtension(audio_ext);
+    bool is_wv = IsWvExtension(audio_ext);
     bool is_lossy = is_mp3 || is_ogg || is_opus || is_wma;
     if (is_mp3) {
         CHECK(EnsureMpg123Loaded(wacup_dir), "Load WACUP mpg123.dll");
@@ -291,7 +293,7 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
         CHECK(EnsureTakDecoLibLoaded(GetDirectoryOfPath(dll_path)), "Load tak_deco_lib.dll");
     } else if (is_wma) {
         CHECK(EnsureMfLoaded(), "Load Windows Media Foundation");
-    } else if (!is_wav && !is_tta) {
+    } else if (!is_wav && !is_tta && !is_wv) {
         CHECK(EnsureLibFlacLoaded(wacup_dir), "Load WACUP libflac.dll");
     }
 
