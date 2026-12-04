@@ -69,3 +69,5 @@ Run `.\install.bat` (or `.\install.ps1 -Arch auto|x86|x64|both`), which requests
 Outputs:
 - `build\x86\in_cuesheet.dll`, `build\x86\test_cuesheet.exe`, `build\x86\test_live_wacup.exe`
 - `build\x64\in_cuesheet.dll`, `build\x64\test_cuesheet.exe`, `build\x64\test_live_wacup.exe`
+
+Writing with Gemini 4 Neon Extra High
