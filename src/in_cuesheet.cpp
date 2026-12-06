@@ -34,10 +34,11 @@ using namespace cuesheet;
 // Plugin metadata strings
 #ifdef _WIN64
 static wchar_t g_plugin_desc[] = L"CUE Sheet Input Plug-in v1.0 (x64)";
+static wchar_t g_file_exts[] = L"CUE\0CUE Sheet (*.CUE)\0";
 #else
 static wchar_t g_plugin_desc[] = L"CUE Sheet Input Plug-in v1.0 (x86)";
-#endif
 static char g_file_exts[] = "CUE\0CUE Sheet (*.CUE)\0";
+#endif
 
 constexpr UINT_PTR kTimerDeferredStop = 0x43554750;
 
@@ -82,6 +83,9 @@ int __cdecl IsOurFile(const wchar_t* fn);
 int __cdecl Play(const wchar_t* fn);
 void __cdecl Pause();
 void __cdecl UnPause();
+#ifdef _WIN64
+void __cdecl PauseX64(int paused);
+#endif
 int __cdecl IsPaused();
 void __cdecl Stop();
 int __cdecl GetLength();
@@ -89,14 +93,57 @@ int __cdecl GetOutputTime();
 void __cdecl SetOutputTime(int time_in_ms);
 void __cdecl SetVolume(int volume);
 void __cdecl SetPan(int pan);
+#ifndef _WIN64
 void __cdecl EQSet(int on, char data[10], int preamp);
+#endif
 
+#ifdef _WIN64
+In_Module g_mod = {
+    static_cast<int>(IN_VER_RET),
+    0u, // wacup_flags
+    reinterpret_cast<char*>(g_plugin_desc),
+    nullptr, // hMainWindow (filled by WACUP)
+    nullptr, // hDllInstance (filled by WACUP)
+    reinterpret_cast<char*>(g_file_exts),
+    1, // is_seekable
+    IN_MODULE_FLAG_USES_OUTPUT_PLUGIN,
+    Config,
+    About,
+    Init,
+    Quit,
+    GetFileInfo,
+    InfoBox,
+    IsOurFile,
+    Play,
+    PauseX64,
+    IsPaused,
+    Stop,
+    GetLength,
+    GetOutputTime,
+    SetOutputTime,
+    SetVolume,
+    SetPan,
+    nullptr, // SAVSAInit
+    nullptr, // SAVSADeInit
+    nullptr, // SAAddPCMData
+    nullptr, // dsp_isactive
+    nullptr, // dsp_dosamples
+    nullptr, // SetInfo
+    nullptr, // outMod
+    nullptr, // service
+    nullptr, // PreUpdateExts
+    nullptr, // wacup_reserved1
+    nullptr, // wacup_reserved2
+    nullptr, // wacup_reserved3
+    {nullptr, nullptr, nullptr, nullptr}
+};
+#else
 In_Module g_mod = {
     static_cast<int>(IN_VER_RET),
     reinterpret_cast<char*>(g_plugin_desc),
     nullptr, // hMainWindow (filled by WACUP)
     nullptr, // hDllInstance (filled by WACUP)
-    g_file_exts,
+    reinterpret_cast<char*>(g_file_exts),
     1, // is_seekable
     IN_MODULE_FLAG_USES_OUTPUT_PLUGIN,
     Config,
@@ -132,6 +179,7 @@ In_Module g_mod = {
     nullptr, // outMod
     nullptr  // service
 };
+#endif
 
 void CopyWideSafe(wchar_t* dest, size_t destlen, const std::wstring& src) {
     if (!dest || destlen == 0) return;
@@ -286,9 +334,11 @@ DWORD WINAPI DecodeThreadProc(LPVOID) {
         if (g_mod.SAAddPCMData) {
             g_mod.SAAddPCMData(pcm_buf.data(), nch, bps, vis_ts);
         }
+#ifndef _WIN64
         if (g_mod.VSAAddPCMData) {
             g_mod.VSAAddPCMData(pcm_buf.data(), nch, bps, vis_ts);
         }
+#endif
 
         int out_samples = num_samples;
         if (dsp_active && g_mod.dsp_dosamples) {
@@ -615,9 +665,11 @@ int __cdecl Play(const wchar_t* fn) {
     if (g_mod.SAVSAInit) {
         g_mod.SAVSAInit(maxlatency, g_play.sample_rate);
     }
+#ifndef _WIN64
     if (g_mod.VSASetInfo) {
         g_mod.VSASetInfo(g_play.sample_rate, g_play.channels);
     }
+#endif
     if (!gapless_hit && g_mod.outMod) {
         g_mod.outMod->SetVolume(-666);
     }
@@ -650,6 +702,16 @@ void __cdecl UnPause() {
         g_mod.outMod->Pause(0);
     }
 }
+
+#ifdef _WIN64
+void __cdecl PauseX64(int paused) {
+    if (paused) {
+        Pause();
+    } else {
+        UnPause();
+    }
+}
+#endif
 
 int __cdecl IsPaused() {
     return g_play.paused.load(std::memory_order_acquire);
@@ -743,9 +805,11 @@ void __cdecl SetPan(int pan) {
     }
 }
 
+#ifndef _WIN64
 void __cdecl EQSet(int, char[10], int) {
     // Winamp/WACUP applies its native EQ because IN_MODULE_FLAG_EQ is not set.
 }
+#endif
 
 struct ExtendedReadContext {
     AudioTrackSource source;

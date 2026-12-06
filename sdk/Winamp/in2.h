@@ -53,6 +53,95 @@ class api_service;
 
 // Use this if you queried for the replay gain preamp parameter and used it. This is new to 5.54 clients.
 #define IN_MODULE_FLAG_REPLAYGAIN_PREAMP 16
+#ifdef _WIN64
+// WACUP x64 uses a streamlined 64-bit In_Module ABI (verified against Winamp.dll & in_flac.dll x64):
+// - Pause and UnPause are merged into a single callback: void (*Pause)(int paused) at +0x70
+// - Legacy vis callbacks (SAGetMode, SAAdd, VSAAddPCMData, VSAGetMode, VSAAdd, VSASetInfo)
+//   and EQSet are removed; outMod is at +0xE0 and service is at +0xE8.
+typedef struct
+{
+  int version;              // +0x00: module type (IN_VER / IN_VER_RET)
+  unsigned int wacup_flags; // +0x04: WACUP x64 internal flags (0 for standard plugins)
+  char *description;        // +0x08: description of module (wchar_t* when (version & 0xFFFFFF) > 0x100)
+
+  HWND hMainWindow;         // +0x10: Winamp/WACUP main window (filled in by host)
+  HINSTANCE hDllInstance;   // +0x18: DLL instance handle (filled in by host)
+
+  char *FileExtensions;     // +0x20: UTF-16LE wchar_t* (cast to char*) on WACUP x64: L"ext\0Description (*.EXT)\0"
+
+  int is_seekable;          // +0x28: is this stream seekable?
+  int UsesOutputPlug;       // +0x2C: IN_MODULE_FLAG_* flags
+
+  void (__cdecl *Config)(HWND hwndParent); // +0x30
+  void (__cdecl *About)(HWND hwndParent);  // +0x38
+
+  int (__cdecl *Init)();                   // +0x40
+  void (__cdecl *Quit)();                  // +0x48
+
+  #define GETFILEINFO_TITLE_LENGTH 2048
+  void (__cdecl *GetFileInfo)(const in_char *file, in_char *title, int *length_in_ms); // +0x50
+
+  #define INFOBOX_EDITED 0
+  #define INFOBOX_UNCHANGED 1
+  int (__cdecl *InfoBox)(const in_char *file, HWND hwndParent); // +0x58
+
+  int (__cdecl *IsOurFile)(const in_char *fn); // +0x60
+
+  int (__cdecl *Play)(const in_char *fn);      // +0x68
+  void (__cdecl *Pause)(int paused);           // +0x70: 1 = pause, 0 = unpause
+  int (__cdecl *IsPaused)();                   // +0x78
+  void (__cdecl *Stop)();                      // +0x80
+
+  int (__cdecl *GetLength)();                  // +0x88
+  int (__cdecl *GetOutputTime)();              // +0x90
+  void (__cdecl *SetOutputTime)(int time_in_ms); // +0x98
+
+  void (__cdecl *SetVolume)(int volume);       // +0xA0
+  void (__cdecl *SetPan)(int pan);             // +0xA8
+
+  void (__cdecl *SAVSAInit)(int maxlatency_in_ms, int srate); // +0xB0
+  void (__cdecl *SAVSADeInit)();                              // +0xB8
+  void (__cdecl *SAAddPCMData)(void *PCMData, int nch, int bps, int timestamp); // +0xC0
+
+  int (__cdecl *dsp_isactive)(); // +0xC8
+  int (__cdecl *dsp_dosamples)(short int *samples, int numsamples, int bps, int nch, int srate); // +0xD0
+
+  void (__cdecl *SetInfo)(int bitrate, int srate, int stereo, int synched); // +0xD8
+
+  Out_Module *outMod; // +0xE0: filled in by host
+
+  #ifdef __cplusplus
+  api_service *service; // +0xE8: filled in by host
+  #else
+  void *service;
+  #endif
+
+  void (__cdecl *PreUpdateExts)(); // +0xF0: optional 0-arg callback called by WACUP if non-NULL
+  void *wacup_reserved1;           // +0xF8: filled in by WACUP
+  void *wacup_reserved2;           // +0x100: filled in by WACUP
+  void *wacup_reserved3;           // +0x108: optional extended callback when wacup_flags & 1
+  void *wacup_reserved_pad[4];     // +0x110..+0x12F: safety padding (total 0x130 bytes)
+} In_Module;
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+#include <stddef.h>
+static_assert(offsetof(In_Module, description) == 0x08, "x64 In_Module::description offset");
+static_assert(offsetof(In_Module, FileExtensions) == 0x20, "x64 In_Module::FileExtensions offset");
+static_assert(offsetof(In_Module, Play) == 0x68, "x64 In_Module::Play offset");
+static_assert(offsetof(In_Module, Pause) == 0x70, "x64 In_Module::Pause offset");
+static_assert(offsetof(In_Module, IsPaused) == 0x78, "x64 In_Module::IsPaused offset");
+static_assert(offsetof(In_Module, Stop) == 0x80, "x64 In_Module::Stop offset");
+static_assert(offsetof(In_Module, SetVolume) == 0xA0, "x64 In_Module::SetVolume offset");
+static_assert(offsetof(In_Module, SAVSAInit) == 0xB0, "x64 In_Module::SAVSAInit offset");
+static_assert(offsetof(In_Module, dsp_isactive) == 0xC8, "x64 In_Module::dsp_isactive offset");
+static_assert(offsetof(In_Module, SetInfo) == 0xD8, "x64 In_Module::SetInfo offset");
+static_assert(offsetof(In_Module, outMod) == 0xE0, "x64 In_Module::outMod offset");
+static_assert(offsetof(In_Module, service) == 0xE8, "x64 In_Module::service offset");
+static_assert(offsetof(In_Module, PreUpdateExts) == 0xF0, "x64 In_Module::PreUpdateExts offset");
+static_assert(sizeof(In_Module) == 0x130, "x64 In_Module size");
+#endif
+
+#else
 typedef struct 
 {
   int version;              // module type (IN_VER)
@@ -152,6 +241,7 @@ typedef struct
   void * service;
   #endif
 } In_Module;
+#endif
 
 // added 5.66+
 // return values from the init(..) which determines if Winamp will continue loading

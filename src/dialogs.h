@@ -11,6 +11,8 @@ struct PluginSettings {
     bool stop_at_pregap = false;
     bool ml_auto_add_playlist = true;
     bool ml_add_to_local_lib = true;
+    bool dedup_album_tracks = true;
+    bool sync_album_playlist = true;
 };
 
 PluginSettings& GetSettings();

@@ -1,0 +1,77 @@
+LIBRARY nde.dll
+EXPORTS
+    NDE_String_WcsnDup                    @1   NONAME
+    NDE_String_LenChecked                 @2   NONAME
+    NDE_String_Malloc                     @3   NONAME
+    NDE_String_Release                    @4   NONAME
+    NDE_String_Retain                     @5   NONAME
+    NDE_String_WcsDup                     @6   NONAME
+    NDE_String_SetLen                     @7   NONAME
+    NDE_String_Len                        @9   NONAME
+    NDE_ColumnField_GetDataType           @83  NONAME
+    NDE_ColumnField_GetFieldName          @85  NONAME
+    NDE_CreateDatabase                    @86
+    NDE_Database_CloseTable               @87
+    NDE_Database_OpenTable                @88
+    NDE_DestroyDatabase                   @89
+    NDE_Field_GetID                       @90  NONAME
+    NDE_Field_GetType                     @91  NONAME
+    NDE_Int64Field_GetValue               @98  NONAME
+    NDE_Int64Field_SetValue               @99  NONAME
+    NDE_IntegerField_GetValue             @101
+    NDE_IntegerField_SetValue             @102
+    NDE_Scanner_Delete                    @106 NONAME
+    NDE_Scanner_DeleteField               @107 NONAME
+    NDE_Scanner_EOF                       @108 NONAME
+    NDE_Scanner_Edit                      @109 NONAME
+    NDE_Scanner_First                     @110 NONAME
+    NDE_Scanner_GetFieldByID              @111
+    NDE_Scanner_GetRecordsCount           @114 NONAME
+    NDE_Scanner_LocateFilename            @116
+    NDE_Scanner_LocateInteger             @117 NONAME
+    NDE_Scanner_New                       @121
+    NDE_Scanner_NewFieldByID              @122
+    NDE_Scanner_Next                      @125 NONAME
+    NDE_Scanner_Post                      @126
+    NDE_Scanner_Query                     @127 NONAME
+    NDE_Scanner_WalkFields                @130 NONAME
+    NDE_StringField_GetString             @131
+    NDE_StringField_SetNDEString          @132 NONAME
+    NDE_StringField_SetString             @133
+    NDE_Table_AddIndexByIDW               @135
+    NDE_Table_Compact                     @136 NONAME
+    NDE_Table_CreateScanner               @137
+    NDE_Table_DestroyScanner              @138
+    NDE_Table_GetRecordsCount             @141 NONAME
+    NDE_Table_NewColumnW                  @143
+    NDE_Table_PostColumns                 @144
+    NDE_Table_Sync                        @146
+    NDE_DateTime_Parse                    @147 NONAME
+    NDE_Table_GetColumnByNameW            @157 NONAME
+    NDE_Scanner_Fragmentation             @158 NONAME
+    NDE_Scanner_WalkFilters               @161 NONAME
+    NDE_Table_CreateScannerEx             @162 NONAME
+    NDE_Scanner_NewStringFieldByID        @163 NONAME
+    NDE_Scanner_NewIntFieldByID           @164 NONAME
+    NDE_Scanner_NewInt64FieldByID         @165 NONAME
+    NDE_Scanner_SetStringValueByID        @166 NONAME
+    NDE_Scanner_SetIntValueByID           @167 NONAME
+    NDE_Scanner_SetInt64ValueByID         @168 NONAME
+    NDE_Scanner_DeleteFieldByID           @169 NONAME
+    NDE_Scanner_Previous                  @170 NONAME
+    NDE_Scanner_DeleteAndPost             @171 NONAME
+    NDE_Database_CompactEx                @172 NONAME
+    NDE_Scanner_FirstAndLocateString      @173 NONAME
+    NDE_Scanner_FirstAndLocateFilename    @174 NONAME
+    NDE_Scanner_QueryAndFirst             @175 NONAME
+    NDE_Scanner_GetStringValueByID        @176 NONAME
+    NDE_Scanner_GetIntValueByID           @177 NONAME
+    NDE_Scanner_GetInt64ValueByID         @178 NONAME
+    NDE_Table_GetErrorCount               @179 NONAME
+    NDE_Database_CloseTableAndDestroy     @180 NONAME
+    NDE_SetRecordExtendedItem             @181 NONAME
+    NDE_AllocItemRecords                  @182 NONAME
+    NDE_FreeItemRecord                    @183 NONAME
+    NDE_Scanner_SetNDEStringValueByID     @184 NONAME
+    NDE_CompatStub185                     @185 NONAME
+    NDE_CompatStub186                     @186 NONAME

@@ -1,0 +1,11 @@
+# Intermediate object caches & build artifacts
+*.o
+*.obj
+build/*/wv_obj/
+build/*/sqlite_obj/
+
+# Logs & temporary DB files
+*.log
+*.nde_bak
+*-wal
+*-shm

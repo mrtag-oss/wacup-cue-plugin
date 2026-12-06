@@ -63,6 +63,10 @@ typedef struct {
 	#else
 	void * service;
 	#endif
+	#ifdef _WIN64
+	// WACUP x64 populates additional internal helper pointers at offsets +0x48..+0x70
+	void *wacup_reserved[10];
+	#endif
 } winampMediaLibraryPlugin;
 
 // return values from the init(..) which determines if Winamp will continue loading
@@ -638,7 +642,18 @@ typedef struct
 	// by ML_IPC_DB*.
 	// 
 	wchar_t *category; // 5.61+: we were able to sneak this in because of padding.  it'll be zero on older versions because the structs get memset
+#ifdef _WIN64
+	// WACUP x64 ml_ll.dll appends 16 bytes (+0xB0..+0xBF), giving sizeof(itemRecordW) == 0xC0 (192 bytes)
+	int wacup_item_id;
+	unsigned char wacup_item_flags[4];
+	int64_t wacup_item_extra;
+#endif
 } itemRecordW;
+
+#if defined(_WIN64) && defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(offsetof(itemRecordW, category) == 0xA8, "x64 itemRecordW::category offset");
+static_assert(sizeof(itemRecordW) == 0xC0, "x64 itemRecordW size must be 0xC0 (192 bytes)");
+#endif
 
 typedef struct
 {

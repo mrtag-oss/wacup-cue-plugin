@@ -88,6 +88,9 @@ if ($doX86) { Install-Target "x86" $WacupX86Dir }
 if ($doX64) {
     Install-Target "x64" $WacupX64Dir
     if (-not $Uninstall) {
-        Write-Warning "Note: WACUP x64 Preview builds currently block third-party plug-ins by design (see C:\Program Files\WACUP\version.rtf). Use 32-bit WACUP until x64 third-party plug-in loading is enabled."
+        $LoaderDst = Join-Path (Join-Path $WacupX64Dir "Plugins") "gen_bigclock2.dll"
+        if (-not (Test-Path $LoaderDst)) {
+            Write-Warning "Note: WACUP x64 needs the 3rd-party plug-in loader (gen_bigclock2.dll) to load third-party x64 plug-ins. Run .\install_x64_loader.bat to install it."
+        }
     }
 }

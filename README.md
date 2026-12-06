@@ -1,20 +1,28 @@
-# CUE Sheet Input Plug-in for WACUP (`in_cuesheet.dll`)
+# WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`) & x64 3rd-Party Plug-in Loader (`gen_bigclock2.dll`)
 
-Native **x86 (32-bit)** and **x64 (64-bit)** input plug-in for **WACUP (WinAmp Community Update Project)** adding full `.cue` sheet playback, automatic playlist expansion, metadata, seeking, and ExtendedRead support.
+Native **x86 (32-bit)** and **x64 (64-bit)** components for **WACUP (WinAmp Community Update Project)**:
+1. **`in_cuesheet.dll`** — full `.cue` sheet input plug-in with native sample-accurate decoders (FLAC, WavPack, MP3, Ogg Vorbis, Opus, WAV, TTA1, TAK, WMA + universal WACUP plug-in fallback), gapless playback, automatic playlist expansion, standalone cross-format album deduplication & Playlist Editor auto-sync, and Media Library integration.
+2. **`nde.dll`** — drop-in **SQLite 3.54.1**-backed replacement for WACUP's Nullsoft Database Engine (`nde.dll`), with full 75-ordinal ABI compatibility, NDE query compiler, and automatic one-time migration from existing `.dat`/`.idx` (`NDETABLE` v1 / `NDETBLv2`) databases.
+3. **`gen_bigclock2.dll` (x64)** — zero-patch **third-party x64 plug-in loader** for 64-bit WACUP builds, enabling native 64-bit third-party `in_*.dll`, `gen_*.dll`, `out_*.dll`, and `ml_*.dll` plug-ins along with automatic file-type registration in Open file(s) and Media Library.
 
 > Named `in_cuesheet.dll` (not `in_cue.dll`) because WACUP disables legacy `in_cue.dll` / `gen_cue.dll` in `profile.ini` by default.
 
-## x86 vs x64 Compatibility Note
+## x86 vs x64 Support
 
-- **WACUP 32-bit (`C:\Program Files (x86)\WACUP\wacup.exe`)**: Fully supported and verified end-to-end live inside WACUP (`build\x86\in_cuesheet.dll`).
-- **WACUP 64-bit (`C:\Program Files\WACUP\wacup.exe`)**: Native 64-bit DLL (`build\x64\in_cuesheet.dll`) compiles cleanly, matches x64 WACUP's `In_Module` ABI (304 bytes), and passes all unit, metadata, sample-accurate FLAC decoding (`C:\Program Files\WACUP\libflac.dll`), seeking, and playback lifecycle tests. However, **WACUP x64 Preview build `1.99.58.25694` currently refuses to load third-party plug-ins** (marks `in_cuesheet.dll` as `NOT LOADED` without invoking `LoadLibrary`/`DllMain`, even with `portable=0` and `no_plugins=0`), as documented in `C:\Program Files\WACUP\version.rtf`. Once WACUP x64 enables third-party x64 plug-in loading, `build\x64\in_cuesheet.dll` is ready to run.
+- **WACUP 32-bit (`C:\Program Files (x86)\WACUP\wacup.exe`)**: Fully supported and verified end-to-end live inside WACUP (`build\x86\in_cuesheet.dll`, `build\x86\nde.dll`).
+- **WACUP 64-bit (`C:\Program Files\WACUP\wacup.exe`)**: Fully supported and verified end-to-end live inside 64-bit WACUP via the x64 3rd-Party Plug-in Loader (`build\x64\gen_bigclock2.dll`, `build\x64\in_cuesheet.dll`, `build\x64\nde.dll`), matching WACUP x64's exact binary ABI (`In_Module` 304 bytes with merged `Pause(int)` and UTF-16LE `FileExtensions`, `itemRecordW` 192 bytes, and `IPC_GETWND(4)` Media Library integration).
 
-## Features
+---
 
+## 1. CUE Sheet Input Plug-in (`in_cuesheet.dll`)
+
+### Features
 - **Full `.cue` sheet parser (`src/cue_parser.cpp`)**
   - Encodings: UTF-8 (with/without BOM), UTF-16 LE/BE, and automatic ANSI (`CP_ACP`, e.g., Windows-1251 / Windows-1252) fallback.
   - Supports single-file and multi-file CUE sheets, `TITLE`, `PERFORMER`, `SONGWRITER`, `CATALOG`, `ISRC`, `PREGAP`, `POSTGAP`, `INDEX 00`/`01`, `REM GENRE`/`DATE`/`DISCID`/`COMMENT`/`DISCNUMBER`/`TOTALDISCS`/`ALBUMARTIST`/`REPLAYGAIN_*`, and skips non-AUDIO data tracks.
   - Smart source audio file resolution (handles double spaces in filenames and `.wav`-to-`.flac`/`.wv`/`.ape`/`.mp3`/etc. remapping).
+- **Native sample-accurate WavPack decoding (`src/wv_decoder.cpp` + `third_party/wavpack/`)**
+  - Statically linked **libwavpack 5.8.1** with Unicode `CreateFileW` reader callbacks, sample-exact `WavpackSeekSample64`, clean PCM output (bypassing `in_wv.dll`'s soft-clipper and seeking jitter), and support for lossless, hybrid (`.wvc`), 32-bit float, and DSD/PCM modes (both x86 and x64).
 - **Sample-accurate FLAC decoding (`src/flac_decoder.cpp`)**
   - Uses WACUP's bundled `libflac.dll` directly for exact sample-accurate track boundaries and seeking (16-bit and 24-bit PCM).
 - **Sample-accurate MP3/MP2/MP1 decoding (`src/mp3_decoder.cpp`)**
@@ -26,48 +34,92 @@ Native **x86 (32-bit)** and **x64 (64-bit)** input plug-in for **WACUP (WinAmp C
 - **Sample-accurate PCM/IEEE-float WAV decoding (`src/wav_decoder.cpp`)**
   - Direct zero-dependency decoding and instant `< 1 ms` sample-exact seeking for 8/16/24/32-bit PCM, 32/64-bit IEEE float, `WAVE_FORMAT_EXTENSIBLE`, and RF64 WAV images (both x86 and x64), falling back to `in_wave.dll` for compressed WAV codecs.
 - **Sample-accurate TTA1 (True Audio) decoding (`src/tta_decoder.cpp`)**
-  - Native zero-dependency TTA1 decoder (8/16/24-bit, mono/stereo/multi-channel, optional ID3v2 skip, CRC-32 verified) using TTA1's frame seek table for instant sample-exact track boundaries and seeking (both x86 and x64), avoiding frame-granularity seek drift and crash bugs in `in_tta.dll`.
+  - Native zero-dependency TTA1 decoder (8/16/24-bit, mono/stereo/multi-channel, optional ID3v2 skip, CRC-32 verified) using TTA1's frame seek table for instant sample-exact track boundaries and seeking (both x86 and x64).
 - **Sample-accurate TAK decoding (`src/tak_decoder.cpp`)**
-  - Dynamically loads Thomas Becker's official `tak_deco_lib.dll` (both x86 and x64, staged in `build\{x86,x64}\tak_deco_lib.dll` and installed automatically alongside `in_cuesheet.dll` by `install.bat` / `install.ps1`) using Unicode `CreateFileW` stream callbacks (`tak_SSD_Create_FromStream`) and exact sample-accurate `tak_SSD_Seek` / `tak_SSD_ReadAudio`.
-  - Works even though Winamp's `in_tak.dll` does not export `winampGetExtendedRead_*`.
-- **Universal format support (`src/wacup_decoder.cpp`)**
-  - Automatically delegates other CUE images (`.wv`, `.ape`, `.m4a`/`.mp4` AAC & ALAC, `.wma` Lossy & Lossless, `.mpc`, `.shn`, `.dsf`/`.dsd`, etc.) to WACUP's loaded `in_*.dll` plug-ins via `winampGetExtendedRead_*`.
-  - Handles WACUP `0xFF000102` UTF-16 `FileExtensions` (including early-startup pre-init plug-in lookup), DirectShow/WMF `setTime` retry (`in_what.dll`), and non-blocking cancellable background decode-and-skip fallback for plug-ins whose `setTime` is unimplemented (`in_ape.dll`, `in_mpc.dll`, `in_shnobi.dll`).
-- **Automatic playlist expansion (`src/playlist_hook.cpp`)**
-  - Opening or dropping a `.cue` file automatically expands it into individual `<path>.cue#NN.cue` virtual track entries (with full backward compatibility for legacy `cue://NN|<path>` playlists) with artist, title, and exact track durations.
-  - Deduplicates the standalone source audio image file (e.g. `album.flac`) when a folder containing both `.cue` and `.flac` is dropped into WACUP.
-  - Persists cleanly in `winamp.m3u8` across WACUP restarts.
-- **Media Library integration (`src/ml_integration.cpp`)**
-  - **Media Library -> Playlists (`ml_playlists`)**: Imports `.cue` sheets as managed UTF-8 `.m3u8` playlists (`Playlists` tree node, `playlists.xml` + `Plugins\ml\playlists\*.m3u8`) with track titles, artists, durations, and total playlist time.
-  - **Media Library -> Local Library -> Audio (`ml_ll`)**: Optionally inserts all CUE tracks with full metadata (title, artist, album, album artist, year, genre, track/tracks, duration, bitrate, estimated size) into `library.dat` so CUE tracks appear and play directly from Local Library views.
-  - **UI Entry Points**:
-    - Media Library bottom-left **`Library`** button menu -> `Import CUE Playlist to Media Library...` / `Add CUE Tracks to Local Library...`
-    - Media Library **`Playlists`** menu, Main **`File`** menu, and Playlist Editor **`File`** menu
-    - Media Library **`Send to:`** menu (`Add CUE Playlist to Media Library` / `Add CUE Tracks to Local Library`)
-    - Plug-in Settings dialog (`Configure`): direct `"Import CUE Playlist to Media Library..."` button plus checkboxes for `"Automatically add opened .cue to Media Library Playlists"` (enabled by default) and `"Also add CUE tracks to Local Library (Audio)"` (enabled by default).
-- **Extended WACUP integration (`src/in_cuesheet.cpp`, `src/dialogs.cpp`)**
-  - Exports `winampGetExtendedFileInfoW` (title, artist, album, albumartist, year, genre, track, totaltracks, length, bitrate, srate, nch, bps, replaygain).
-  - Exports `winampGetExtendedRead_openW` / `openW_float` (32-bit IEEE float PCM) / `getData` / `setTime` / `close` (compatible with Waveform Seeker, ReplayGain scanner, and Transcoder).
-  - Sample-accurate gapless continuation across contiguous tracks of the same audio image (keeps both the open decoder and `outMod` active with zero reopen, zero seek, and zero decoder state reset across all supported formats).
-  - Configuration dialog (Preferences -> Plug-ins -> Input -> `CUE Sheet Input Plug-in v1.0` -> Configure) and `Alt+3` Track Info dialog.
+  - Dynamically loads Thomas Becker's official `tak_deco_lib.dll` (both x86 and x64, staged in `build\{x86,x64}\tak_deco_lib.dll` and installed automatically alongside `in_cuesheet.dll` by `install.bat` / `install.ps1`).
+- **Native Windows Media Audio decoding (`src/wma_decoder.cpp`) & universal fallback (`src/wacup_decoder.cpp`)**
+  - Delegates remaining formats (`.ape`, `.m4a`/`.mp4` AAC & ALAC, `.mpc`, `.shn`, `.dsf`/`.dsd`, etc.) to WACUP's loaded `in_*.dll` plug-ins via `winampGetExtendedRead_*`.
+- **Automatic playlist expansion & cross-format deduplication (`src/playlist_hook.cpp`)**
+  - Opening or dropping a `.cue` file expands it into `<path>.cue#NN.cue` virtual track entries (preserving backward compatibility with legacy `cue://NN|<path>` playlists).
+  - Deduplicates standalone source audio image files when a folder containing both `.cue` and audio image is dropped, and automatically replaces previous format tracks of the same album inside the same playlist without creating duplicates.
+- **Media Library integration & album synchronization (`src/ml_integration.cpp`, `src/album_sync.h`)**
+  - **Media Library -> Playlists (`ml_playlists`)**: Imports `.cue` sheets as managed UTF-8 `.m3u8` playlists.
+  - **Media Library -> Local Library -> Audio (`ml_ll`)**: Inserts CUE tracks with full metadata into `library.dat` and removes duplicate source-image entries so albums are not doubled in Local Library.
+  - **Standalone cross-format deduplication & Playlist Editor auto-sync**: Automatically deduplicates standalone tracks of the same album across different formats (e.g., FLAC/MP3/WAV) keeping the most recently played version, recovers dropped `ml_ll` play-adds when `autoaddplays` is enabled, and keeps the Playlist Editor synchronized with all unique album tracks without interrupting playback (both configurable in the plug-in's Configure dialog).
+- **Gapless playback & ExtendedRead (`src/in_cuesheet.cpp`, `src/dialogs.cpp`)**
+  - True sample-accurate gapless continuation across contiguous tracks of the same image (no decoder reopen, no seek, no `outMod` reset).
+  - Exports `winampGetExtendedFileInfoW`, `winampGetExtendedRead_openW` / `openW_float`, Configure dialog, and `Alt+3` Track Info dialog.
 
-## Installation
+### Installing `in_cuesheet.dll`
 
-Run `.\install.bat` (or `.\install.ps1 -Arch auto|x86|x64|both`), which requests UAC elevation and copies the matching architecture DLL(s) with SHA-256 verification:
+Run `.\install.bat` (or `.\install.ps1 -Arch auto|x86|x64|both`):
+- 32-bit WACUP: `build\x86\in_cuesheet.dll` (+ `tak_deco_lib.dll`) -> `C:\Program Files (x86)\WACUP\Plugins\`
+- 64-bit WACUP: `build\x64\in_cuesheet.dll` (+ `tak_deco_lib.dll`) -> `C:\Program Files\WACUP\Plugins\`
 
-- 32-bit WACUP: `build\x86\in_cuesheet.dll` -> `C:\Program Files (x86)\WACUP\Plugins\in_cuesheet.dll`
-- 64-bit WACUP: `build\x64\in_cuesheet.dll` -> `C:\Program Files\WACUP\Plugins\in_cuesheet.dll`
+> Note: In **Portable Mode** (`portable=1`), enable **Preferences -> Advanced -> Portable Mode -> Allow 3rd party plug-ins**.
 
-> Note: If you run 32-bit WACUP in **Portable Mode** (`portable=1`), enable **Preferences -> Advanced -> Portable Mode -> Allow 3rd party plug-ins**. For standard installs (`portable=0`), third-party plug-ins load automatically.
+---
+
+## 2. Drop-in SQLite NDE Bridge (`nde.dll`)
+
+Replaces WACUP's legacy flat-file NDE engine (`nde.dll`) with an embedded **SQLite 3.54.1** backend (`nde_sqlite/` + `third_party/sqlite/`):
+
+- **Full ABI parity**: All 75 WACUP ordinals and 19 named exports, shared `winamp.dll` heap for `ndestring` / `itemRecordW` (`@181..@183`), zero external runtime DLLs.
+- **Full NDE Query Engine**: Compiles NDE filter expressions (`AND`/`OR`/`&`/`|`, `NOT`/`!`, `=`/`!=`/`<`/`<=`/`>`/`>=`, `HAS`/`NOTHAS`/`BEGINS`/`ENDS`/`LIKE`/`BEGINSLIKE`, `ISEMPTY`/`ISNOTEMPTY`, `extension`, `$year`, `MM:SS`, relative/absolute `[...]` dates) to parameterized SQLite SQL with covering B-tree indexes (`COLLATE NOCASE`) and full Unicode case folding (`NDE_NOCASE`).
+- **Standard SQLite 3 storage**: Each `.dat` table (`library.dat`, `history.dat`, etc.) is a genuine SQLite 3 database in WAL mode containing `nde_columns`, `nde_indexes`, `nde_records`, and a human-readable SQL view `nde_view` that opens cleanly in DB Browser for SQLite, `sqlite3`, or Python (`PRAGMA integrity_check = ok`).
+- **Automatic migration & safety backup**: On first open of an existing NDE v1 (`NDETABLE`) or WACUP gzip-compressed v2 (`NDETBLv2`) table, automatically backs up the originals as `*.nde_bak` and migrates all columns, indexes, and records into SQLite.
+- **Optional diagnostics**: Set environment variable `WACUP_NDE_LOG=<path>` to log database opens, migrations, and SQL errors.
+
+### Installing / Rolling back `nde.dll`
+
+Close WACUP completely, then run:
+```powershell
+.\install_nde.bat            # Backs up original nde.dll -> nde.orig.dll and installs SQLite nde.dll
+.\install_nde.bat -Restore   # Restores original nde.dll from nde.orig.dll
+```
+
+---
+
+## 3. WACUP x64 3rd-Party Plug-in Loader (`gen_bigclock2.dll`)
+
+Enables loading **native 64-bit third-party plug-ins** (`in_*.dll`, `gen_*.dll`, `out_*.dll`, `ml_*.dll`) in 64-bit WACUP without modifying or patching `wacup.exe` or `Winamp.dll` (`dsp_*.dll` and `vis_*.dll` already scan natively):
+
+- **Zero-patch startup slot**: Ships as `Plugins\gen_bigclock2.dll`, an unused built-in General Purpose slot in `Winamp.dll` x64 that WACUP loads automatically at startup (and skips automatically in Safe Mode).
+- **Update-proof dynamic resolution (`x64_loader/pe_inspector.h`)**: Locates `Winamp.dll`'s 4 native single-plugin loaders (`LoadSingleInputPlugin`, `LoadSingleGenPlugin`, `LoadSingleOutPlugin`, `LoadSingleMlPlugin`) and `GetInModulesVector` dynamically in memory via PE `.rdata`/`.text`/`.pdata` scanning — zero hardcoded RVAs.
+- **Safe pre-load PE32+ inspection**: Inspects candidate DLLs read-only before calling `LoadLibrary` — cleanly skips stock WACUP DLLs, 32-bit x86 DLLs (no error dialogs), helper DLLs without Winamp exports, and corrupt binaries.
+- **Full file-type registration (`x64_loader/x64_plugin_loader.cpp`)**:
+  - Automatically converts classic narrow ANSI `In_Module::FileExtensions` to UTF-16LE (which WACUP x64 unconditionally requires in Open file(s), `IPC_GET_EXTLISTW`, folder scans, drag-and-drop, and Preferences -> File Types).
+  - Promotes loaded third-party input plug-ins to the front of `in_modules` so their formats appear both in **All supported types** and in the **Open file(s)** format dropdown.
+- **Built-in Configuration UI**: Open **Preferences -> Plug-ins -> General Purpose -> x64 3rd-Party Plug-in Loader -> Configure** to toggle categories, view detected DLLs and registered file types, disable specific plug-ins, or click **Scan & Load Now** to load newly dropped x64 plug-ins without restarting WACUP.
+
+### Installing / Uninstalling `gen_bigclock2.dll`
+
+Close WACUP completely, then run:
+```powershell
+.\install_x64_loader.bat            # Installs build\x64\gen_bigclock2.dll -> C:\Program Files\WACUP\Plugins\
+.\install_x64_loader.bat -Uninstall # Removes gen_bigclock2.dll
+```
+
+> **Note:** 32-bit (x86) plug-ins cannot run inside a 64-bit process and are safely skipped. In **Portable Mode** (`portable=1` in `paths.ini`), set `no_plugins=0` under `[Winamp]` in `winamp.ini` (standard installs under `C:\Program Files\WACUP` work out of the box).
+
+---
 
 ## Building & Testing
 
+Set `WACUP_TOOLCHAIN_DIR` (or pass `-GxxX86Path` / `-GxxX64Path` for MinGW/w64devkit `g++.exe`):
+
 ```powershell
-.\build.ps1 -Arch all   # or -Arch x86 / -Arch x64
+# Build CUE Sheet plug-in (x86 & x64) + unit/live tests
+.\build.ps1 -Arch all
+
+# Build SQLite NDE bridge (x86 & x64) + standalone NDE test suite
+.\build_nde.ps1 -Arch all
+
+# Build WACUP x64 3rd-Party Plug-in Loader + unit tests
+.\build_x64_loader.ps1
 ```
 
 Outputs:
-- `build\x86\in_cuesheet.dll`, `build\x86\test_cuesheet.exe`, `build\x86\test_live_wacup.exe`
-- `build\x64\in_cuesheet.dll`, `build\x64\test_cuesheet.exe`, `build\x64\test_live_wacup.exe`
-
-Writing with Gemini 4 Neon Extra High
+- `build\{x86,x64}\in_cuesheet.dll`, `tak_deco_lib.dll`, `test_cuesheet.exe`, `test_live_wacup.exe`
+- `build\{x86,x64}\nde.dll`, `test_nde_sqlite.exe`
+- `build\x64\gen_bigclock2.dll`, `test_x64_loader.exe`

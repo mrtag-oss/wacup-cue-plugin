@@ -1,0 +1,29 @@
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 3,7,9,0
+ PRODUCTVERSION 3,7,9,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080904b0"
+        BEGIN
+            VALUE "CompanyName", "WACUP"
+            VALUE "FileDescription", "WACUP SQLite-backed NDE Compatibility Bridge"
+            VALUE "FileVersion", "3.7.9.0"
+            VALUE "InternalName", "nde.dll"
+            VALUE "OriginalFilename", "nde.dll"
+            VALUE "ProductName", "Nullsoft Database Engine (NDE) SQLite Bridge"
+            VALUE "ProductVersion", "3.7.9.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0809, 1200
+    END
+END

@@ -1,8 +1,10 @@
 #include "ml_integration.h"
+#include "album_sync.h"
 #include "audio_source.h"
 #include "cue_parser.h"
 #include "debug_log.h"
 #include "dialogs.h"
+#include "playlist_hook.h"
 
 #include "../sdk/Winamp/wa_ipc.h"
 #include "../sdk/gen_ml/ml.h"
@@ -42,6 +44,13 @@ bool g_ml_plugin_registered = false;
 bool g_in_ml_update = false;
 bool g_startup_reconcile_done = false;
 int g_reconcile_ticks_remaining = 0;
+bool g_need_cue_reconcile_followups = false;
+std::wstring g_last_played_standalone_norm;
+std::wstring g_pending_sync_for_norm;
+std::wstring g_pending_sync_raw_path;
+std::wstring g_pending_companion_check_path;
+int g_pending_sync_missing_ticks = 0;
+bool g_pending_sync_fallback_added = false;
 
 LRESULT g_ipc_lib_get_wnd = 0;
 LRESULT g_ipc_lib_get_hmenu = 0;
@@ -544,6 +553,9 @@ winampMediaLibraryPlugin g_ml_plugin = {
     nullptr, // hwndLibraryParent
     nullptr, // hDllInstance
     nullptr  // service
+#ifdef _WIN64
+    , {}     // wacup_reserved
+#endif
 };
 
 LRESULT CALLBACK MlSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -655,17 +667,18 @@ void TryAttachMediaLibrary() {
 
     if (!g_startup_reconcile_done) {
         g_startup_reconcile_done = true;
-        ScheduleMediaLibraryReconcile(true);
+        // Startup reconcile: single pass at 500ms (no lingering periodic polling during later playback).
+        ScheduleMediaLibraryReconcile(false);
     }
 }
 
 void ArmMlReconcileTimer(bool with_followups) {
     if (!g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) return;
-    int want_ticks = with_followups ? 4 : 1;
+    int want_ticks = with_followups ? 6 : 1;
     if (g_reconcile_ticks_remaining < want_ticks) {
         g_reconcile_ticks_remaining = want_ticks;
     }
-    // First pass quickly (500ms); follow-up ticks at +2s/+4s/+6s catch delayed ml_ll commits
+    // First pass quickly (500ms); follow-up ticks spaced 1s apart catch delayed ml_ll commits
     SetTimer(g_hwnd_winamp, kTimerMlReconcile, 500, nullptr);
 }
 
@@ -701,6 +714,38 @@ void RefreshMediaLibraryViews(HWND hwnd_ml) {
     }
 }
 
+bool IsMlAutoAddPlaysEnabled() {
+    if (!g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) return false;
+    const wchar_t* ml_ini = reinterpret_cast<const wchar_t*>(
+        SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETMLINIFILEW));
+    std::wstring path;
+    if (ml_ini && ml_ini[0]) {
+        path = ml_ini;
+    } else {
+        const wchar_t* ini_dir = reinterpret_cast<const wchar_t*>(
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETINIDIRECTORYW));
+        if (ini_dir && ini_dir[0]) {
+            path = ini_dir;
+            if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
+            path += L"Plugins\\gen_ml.ini";
+        }
+    }
+    if (path.empty()) return true;
+    return GetPrivateProfileIntW(L"gen_ml_config", L"autoaddplays", 1, path.c_str()) != 0;
+}
+
+bool IsCurrentlyPlayingFileNorm(const std::wstring& target_norm) {
+    if (target_norm.empty() || !g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) return false;
+    int st = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_ISPLAYING));
+    if (st != 1 && st != 3) return false;
+    int pos = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETLISTPOS));
+    if (pos < 0) return false;
+    const wchar_t* fn = reinterpret_cast<const wchar_t*>(
+        SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(pos), IPC_GETPLAYLISTFILEW));
+    if (!fn || !fn[0]) return false;
+    return NormalizePathForCompare(fn) == target_norm;
+}
+
 } // namespace
 
 HWND GetMediaLibraryHwnd() {
@@ -721,6 +766,12 @@ HWND GetMediaLibraryHwnd() {
             g_hwnd_ml = h;
             return g_hwnd_ml;
         }
+    }
+    // WACUP x64 integrates Media Library directly into Winamp.dll and exposes it via IPC_GETWND (wParam=4).
+    HWND h_wacup = reinterpret_cast<HWND>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 4, IPC_GETWND));
+    if (h_wacup && IsWindow(h_wacup)) {
+        g_hwnd_ml = h_wacup;
+        return g_hwnd_ml;
     }
     return nullptr;
 }
@@ -796,6 +847,13 @@ void ShutdownMediaLibraryIntegration() {
     g_reconcile_posted.store(false);
     g_startup_reconcile_done = false;
     g_in_ml_update = false;
+    g_need_cue_reconcile_followups = false;
+    g_last_played_standalone_norm.clear();
+    g_pending_sync_for_norm.clear();
+    g_pending_sync_raw_path.clear();
+    g_pending_companion_check_path.clear();
+    g_pending_sync_missing_ticks = 0;
+    g_pending_sync_fallback_added = false;
     if (g_callwnd_hook) {
         UnhookWindowsHookEx(g_callwnd_hook);
         g_callwnd_hook = nullptr;
@@ -845,11 +903,32 @@ bool HandleMediaLibraryWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         if (g_reconcile_ticks_remaining > 0) {
             --g_reconcile_ticks_remaining;
         }
+        if (!g_pending_companion_check_path.empty()) {
+            std::wstring check_path;
+            check_path.swap(g_pending_companion_check_path);
+            if (GetSettings().remove_dup_audio) {
+                auto comp = FindCompanionCueForAudioFile(check_path);
+                if (comp != nullptr && comp->files.size() == 1) {
+                    DebugLog(L"Deferred companion single-file CUE check matched '%ls' -> enabling ML follow-ups",
+                             check_path.c_str());
+                    g_need_cue_reconcile_followups = true;
+                }
+            }
+        }
         ReconcileMediaLibraryCueDuplicates();
-        if (g_reconcile_ticks_remaining > 0) {
-            // Subsequent follow-up ticks spaced 2s apart (covers ml_ll delayed 5s playback/folder commits)
-            SetTimer(hwnd, kTimerMlReconcile, 2000, nullptr);
+        if (g_reconcile_ticks_remaining > 0 &&
+            (!g_pending_sync_for_norm.empty() || g_need_cue_reconcile_followups)) {
+            // If we just issued the fallback ML_IPC_DB_ADDORUPDATEFILEW, re-run quickly (250ms) to sync playlist.
+            UINT delay_ms = (g_pending_sync_fallback_added && !g_pending_sync_for_norm.empty()) ? 250 : 1000;
+            SetTimer(hwnd, kTimerMlReconcile, delay_ms, nullptr);
         } else {
+            g_reconcile_ticks_remaining = 0;
+            g_need_cue_reconcile_followups = false;
+            g_pending_sync_for_norm.clear();
+            g_pending_sync_raw_path.clear();
+            g_pending_companion_check_path.clear();
+            g_pending_sync_missing_ticks = 0;
+            g_pending_sync_fallback_added = false;
             KillTimer(hwnd, kTimerMlReconcile);
         }
         out_result = 0;
@@ -994,10 +1073,11 @@ bool AddCueTracksToLocalLibrary(const CueSheet& sheet) {
 
                     if (it.type == 1) continue; // skip genuine unrelated video items
 
-                    // Also catch older-format raw linked audio images whose tags may be missing/different (e.g. WAV/TTA)
+                    // Also catch older-format raw linked single-file album images whose tags may be missing/different (e.g. WAV/TTA),
+                    // without removing genuine split individual track files referenced by a multi-file CUE.
                     if (remove_dup_audio && !IsAnyCueInput(it.filename) && it.track <= 0) {
                         auto comp_sheet = FindCompanionCueForAudioFile(it.filename);
-                        if (comp_sheet && AreCueSheetsSameAlbumSlot(*comp_sheet, sheet)) {
+                        if (comp_sheet && comp_sheet->files.size() == 1 && AreCueSheetsSameAlbumSlot(*comp_sheet, sheet)) {
                             if (remove_keys.insert(fn_norm).second) {
                                 items_to_remove.push_back(it.filename);
                             }
@@ -1122,6 +1202,7 @@ bool AddCueTracksToLocalLibrary(const CueSheet& sheet) {
 
     if (added > 0 && remove_dup_audio) {
         // Schedule a short follow-up sweep in case ml_ll inserts the linked raw image asynchronously right after
+        g_need_cue_reconcile_followups = true;
         ScheduleMediaLibraryReconcile(true);
     }
     return added > 0;
@@ -1136,125 +1217,246 @@ void ReconcileMediaLibraryCueDuplicates() {
         return;
     }
 
-    struct ScopedMlGuard {
-        bool prev;
-        ScopedMlGuard() : prev(g_in_ml_update) { g_in_ml_update = true; }
-        ~ScopedMlGuard() { g_in_ml_update = prev; }
-    } ml_guard;
-
     const bool remove_dup_audio = GetSettings().remove_dup_audio;
     const bool expand_bare_cues = GetSettings().auto_expand;
+    const bool dedup_album_tracks = GetSettings().dedup_album_tracks;
+    const bool sync_album_playlist = GetSettings().sync_album_playlist;
 
-    mlQueryStructW q = {};
-    if (!QueryAllLocalLibraryItems(hwnd_ml, q)) {
-        return;
-    }
+    std::vector<std::wstring> removed_standalone_norms;
+    std::wstring sync_playing_norm;
+    std::vector<AlbumSyncTrack> sync_album_tracks;
+    bool removed_any_dup_in_ml = false;
 
-    std::vector<std::wstring> bare_cue_records;
-    std::vector<std::wstring> bare_cues_to_expand;
-    std::unordered_set<std::wstring> seen_bare_cues;
-    std::vector<std::shared_ptr<const CueSheet>> active_cue_sheets;
-    std::unordered_set<std::wstring> seen_virtual_cues;
-    std::unordered_set<std::wstring> referenced_audio_norm;
-    std::vector<std::wstring> non_cue_filenames;
+    {
+        struct ScopedMlGuard {
+            bool prev;
+            ScopedMlGuard() : prev(g_in_ml_update) { g_in_ml_update = true; }
+            ~ScopedMlGuard() { g_in_ml_update = prev; }
+        } ml_guard;
 
-    if (q.results.Items && q.results.Size > 0) {
-        for (int i = 0; i < q.results.Size; ++i) {
-            const itemRecordW& it = q.results.Items[i];
-            if (!it.filename || !it.filename[0]) continue;
+        mlQueryStructW q = {};
+        if (!QueryAllLocalLibraryItems(hwnd_ml, q)) {
+            return;
+        }
 
-            if (IsBareCueFile(it.filename)) {
-                bare_cue_records.push_back(it.filename);
-                std::wstring cnorm = NormalizePathForCompare(it.filename);
-                if (seen_bare_cues.insert(cnorm).second) {
-                    auto sheet = GetCachedCueSheet(it.filename);
-                    if (sheet && !sheet->tracks.empty()) {
-                        bare_cues_to_expand.push_back(sheet->cue_path);
-                        active_cue_sheets.push_back(sheet);
-                        for (const auto& f : sheet->files) {
-                            referenced_audio_norm.insert(NormalizePathForCompare(f));
-                        }
-                    }
+        std::vector<std::wstring> bare_cue_records;
+        std::vector<std::wstring> bare_cues_to_expand;
+        std::unordered_set<std::wstring> seen_bare_cues;
+        std::vector<std::shared_ptr<const CueSheet>> active_cue_sheets;
+        std::unordered_set<std::wstring> seen_virtual_cues;
+        std::unordered_set<std::wstring> referenced_audio_norm;
+        std::vector<std::wstring> non_cue_filenames;
+        std::vector<LibraryTrackMeta> all_records;
+
+        if (q.results.Items && q.results.Size > 0) {
+            all_records.reserve(static_cast<size_t>(q.results.Size));
+            for (int i = 0; i < q.results.Size; ++i) {
+                const itemRecordW& it = q.results.Items[i];
+                if (!it.filename || !it.filename[0]) continue;
+
+                if (it.type == 0) {
+                    LibraryTrackMeta meta;
+                    meta.filename = it.filename;
+                    meta.filename_norm = NormalizePathForCompare(it.filename);
+                    if (it.title && it.title[0]) meta.title = it.title;
+                    if (it.album && it.album[0]) meta.album = it.album;
+                    if (it.artist && it.artist[0]) meta.artist = it.artist;
+                    if (it.albumartist && it.albumartist[0]) meta.albumartist = it.albumartist;
+                    meta.track = it.track;
+                    meta.disc = it.disc;
+                    meta.length = it.length;
+                    meta.type = it.type;
+                    meta.lastplay = static_cast<int64_t>(it.lastplay);
+                    meta.lastupd = static_cast<int64_t>(it.lastupd);
+                    meta.filetime = static_cast<int64_t>(it.filetime);
+                    meta.original_index = static_cast<size_t>(i);
+                    all_records.push_back(std::move(meta));
                 }
-            } else if (IsVirtualCueUri(it.filename)) {
-                std::wstring cue_path;
-                int trk = 0;
-                bool is_virt = false;
-                if (ParseCueUri(it.filename, cue_path, trk, is_virt) && !cue_path.empty()) {
-                    std::wstring cnorm = NormalizePathForCompare(cue_path);
-                    if (seen_virtual_cues.insert(cnorm).second) {
-                        auto sheet = GetCachedCueSheet(cue_path);
+
+                if (IsBareCueFile(it.filename)) {
+                    bare_cue_records.push_back(it.filename);
+                    std::wstring cnorm = NormalizePathForCompare(it.filename);
+                    if (seen_bare_cues.insert(cnorm).second) {
+                        auto sheet = GetCachedCueSheet(it.filename);
                         if (sheet && !sheet->tracks.empty()) {
+                            bare_cues_to_expand.push_back(sheet->cue_path);
                             active_cue_sheets.push_back(sheet);
                             for (const auto& f : sheet->files) {
                                 referenced_audio_norm.insert(NormalizePathForCompare(f));
                             }
                         }
                     }
+                } else if (IsVirtualCueUri(it.filename)) {
+                    std::wstring cue_path;
+                    int trk = 0;
+                    bool is_virt = false;
+                    if (ParseCueUri(it.filename, cue_path, trk, is_virt) && !cue_path.empty()) {
+                        std::wstring cnorm = NormalizePathForCompare(cue_path);
+                        if (seen_virtual_cues.insert(cnorm).second) {
+                            auto sheet = GetCachedCueSheet(cue_path);
+                            if (sheet && !sheet->tracks.empty()) {
+                                active_cue_sheets.push_back(sheet);
+                                for (const auto& f : sheet->files) {
+                                    referenced_audio_norm.insert(NormalizePathForCompare(f));
+                                }
+                            }
+                        }
+                    }
+                } else if (remove_dup_audio) {
+                    non_cue_filenames.push_back(it.filename);
                 }
-            } else if (remove_dup_audio) {
-                non_cue_filenames.push_back(it.filename);
             }
         }
-    }
-    SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_FREEQUERYRESULTSW);
+        SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_FREEQUERYRESULTSW);
 
-    std::vector<std::wstring> raw_dups_to_remove;
-    std::unordered_set<std::wstring> rm_seen;
-    if (remove_dup_audio && !non_cue_filenames.empty() && !active_cue_sheets.empty()) {
-        for (const auto& fn : non_cue_filenames) {
-            std::wstring fn_norm = NormalizePathForCompare(fn);
-            bool is_dup = (referenced_audio_norm.count(fn_norm) > 0);
-            if (!is_dup) {
-                // Also remove a raw linked audio image of an older format if another format of the SAME album
-                // is already present as CUE tracks in Local Library.
-                auto comp = FindCompanionCueForAudioFile(fn);
-                if (comp) {
-                    for (const auto& active_sheet : active_cue_sheets) {
-                        if (AreCueSheetsSameAlbumSlot(*comp, *active_sheet)) {
-                            is_dup = true;
-                            break;
+        std::vector<std::wstring> raw_dups_to_remove;
+        std::unordered_set<std::wstring> rm_seen;
+        if (remove_dup_audio && !non_cue_filenames.empty() && !active_cue_sheets.empty()) {
+            for (const auto& fn : non_cue_filenames) {
+                std::wstring fn_norm = NormalizePathForCompare(fn);
+                bool is_dup = (referenced_audio_norm.count(fn_norm) > 0);
+                if (!is_dup) {
+                    // Also remove a raw linked single-file album image of an older format if another format of the SAME album
+                    // is already present as CUE tracks in Local Library (never remove split individual track files).
+                    auto comp = FindCompanionCueForAudioFile(fn);
+                    if (comp && comp->files.size() == 1) {
+                        for (const auto& active_sheet : active_cue_sheets) {
+                            if (AreCueSheetsSameAlbumSlot(*comp, *active_sheet)) {
+                                is_dup = true;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            if (is_dup && rm_seen.insert(fn_norm).second) {
-                raw_dups_to_remove.push_back(fn);
+                if (is_dup && rm_seen.insert(fn_norm).second) {
+                    raw_dups_to_remove.push_back(fn);
+                }
             }
         }
-    }
 
-    int removed_count = 0;
-    if (expand_bare_cues) {
-        for (const auto& bare_fn : bare_cue_records) {
-            if (SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(bare_fn.c_str()), ML_IPC_DB_REMOVEITEMW) == 1) {
+        // Cross-format deduplication of standalone tracks in the same album.
+        StandaloneDedupResult standalone_dedup;
+        if (dedup_album_tracks && all_records.size() >= 2) {
+            std::vector<LibraryTrackMeta> dedup_input;
+            dedup_input.reserve(all_records.size());
+            for (const auto& r : all_records) {
+                if (rm_seen.count(r.filename_norm) == 0) {
+                    dedup_input.push_back(r);
+                }
+            }
+            standalone_dedup = FindDuplicateStandaloneTracksToRemove(dedup_input, g_last_played_standalone_norm);
+        }
+
+        int removed_count = 0;
+        if (expand_bare_cues) {
+            for (const auto& bare_fn : bare_cue_records) {
+                if (SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(bare_fn.c_str()), ML_IPC_DB_REMOVEITEMW) == 1) {
+                    ++removed_count;
+                }
+            }
+        }
+        for (const auto& raw_fn : raw_dups_to_remove) {
+            if (SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(raw_fn.c_str()), ML_IPC_DB_REMOVEITEMW) == 1) {
                 ++removed_count;
             }
         }
-    }
-    for (const auto& raw_fn : raw_dups_to_remove) {
-        if (SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(raw_fn.c_str()), ML_IPC_DB_REMOVEITEMW) == 1) {
-            ++removed_count;
+        for (size_t i = 0; i < standalone_dedup.filenames_to_remove.size(); ++i) {
+            const auto& dup_fn = standalone_dedup.filenames_to_remove[i];
+            if (SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(dup_fn.c_str()), ML_IPC_DB_REMOVEITEMW) == 1) {
+                ++removed_count;
+                removed_any_dup_in_ml = true;
+                removed_standalone_norms.push_back(standalone_dedup.norms_to_remove[i]);
+                rm_seen.insert(standalone_dedup.norms_to_remove[i]);
+            }
         }
-    }
 
-    int expanded_bare = 0;
-    if (expand_bare_cues && !bare_cues_to_expand.empty()) {
-        for (const auto& cpath : bare_cues_to_expand) {
-            auto sheet = GetCachedCueSheet(cpath);
-            if (sheet && AddCueTracksToLocalLibrary(*sheet)) {
-                ++expanded_bare;
+        int expanded_bare = 0;
+        if (expand_bare_cues && !bare_cues_to_expand.empty()) {
+            for (const auto& cpath : bare_cues_to_expand) {
+                auto sheet = GetCachedCueSheet(cpath);
+                if (sheet && AddCueTracksToLocalLibrary(*sheet)) {
+                    ++expanded_bare;
+                }
+            }
+        }
+
+        if (removed_count > 0 && expanded_bare == 0) {
+            SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_DB_SYNCDB);
+            RefreshMediaLibraryViews(hwnd_ml);
+        }
+        if (removed_count > 0 || expanded_bare > 0) {
+            DebugLog(L"ReconcileMediaLibraryCueDuplicates: removed=%d (bare=%zu, raw_dups=%zu, standalone_dups=%zu), expanded_bare=%d",
+                     removed_count, bare_cue_records.size(), raw_dups_to_remove.size(),
+                     removed_standalone_norms.size(), expanded_bare);
+        }
+
+        // If a standalone track playback is awaiting album sync, check whether ml_ll has committed it to Local Library.
+        if (!g_pending_sync_for_norm.empty()) {
+            const LibraryTrackMeta* found_anchor = nullptr;
+            for (const auto& r : all_records) {
+                if (r.filename_norm == g_pending_sync_for_norm && rm_seen.count(r.filename_norm) == 0) {
+                    found_anchor = &r;
+                    break;
+                }
+            }
+            if (found_anchor) {
+                sync_playing_norm = g_pending_sync_for_norm;
+                g_pending_sync_for_norm.clear();
+                g_pending_sync_raw_path.clear();
+                g_pending_sync_missing_ticks = 0;
+                g_pending_sync_fallback_added = false;
+                if (sync_album_playlist) {
+                    auto sorted = CollectSortedAlbumTracks(all_records, *found_anchor, rm_seen);
+                    sync_album_tracks.reserve(sorted.size());
+                    for (const auto& tr : sorted) {
+                        AlbumSyncTrack item;
+                        item.filename = tr.filename;
+                        item.filename_norm = tr.filename_norm;
+                        item.display_title = FormatLibraryTrackDisplayTitle(tr);
+                        item.length_sec = tr.length;
+                        sync_album_tracks.push_back(std::move(item));
+                    }
+                }
+            } else {
+                // Recover from Winamp.dll's native track-switch race (where ML_MSG_PLAYING_FILE is dropped
+                // when switching tracks without stop): if ml_ll still hasn't added the actively playing file
+                // by tick 2 (~1.5s) and autoaddplays is enabled (and it's not a CUE-paired raw image),
+                // invoke ML_IPC_DB_ADDORUPDATEFILEW once so Local Library and Playlist Editor stay in sync.
+                ++g_pending_sync_missing_ticks;
+                if (g_pending_sync_missing_ticks >= 2 && !g_pending_sync_fallback_added &&
+                    !g_need_cue_reconcile_followups && !g_pending_sync_raw_path.empty() &&
+                    FileExistsW(g_pending_sync_raw_path) &&
+                    IsCurrentlyPlayingFileNorm(g_pending_sync_for_norm) &&
+                    IsMlAutoAddPlaysEnabled()) {
+                    g_pending_sync_fallback_added = true;
+                    std::wstring add_path = g_pending_sync_raw_path;
+                    LMDB_FILE_ADD_INFOW add_info = {};
+                    add_info.fileName = &add_path[0];
+                    add_info.meta_mode = -1;
+                    add_info.gues_mode = -1;
+                    LRESULT added_res = SendMessageW(hwnd_ml, WM_ML_IPC,
+                                                     reinterpret_cast<WPARAM>(&add_info),
+                                                     ML_IPC_DB_ADDORUPDATEFILEW);
+                    if (added_res == 1) {
+                        SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_DB_SYNCDB);
+                        RefreshMediaLibraryViews(hwnd_ml);
+                        if (g_reconcile_ticks_remaining < 2) {
+                            g_reconcile_ticks_remaining = 2;
+                        }
+                        DebugLog(L"ReconcileMediaLibraryCueDuplicates: recovered dropped ml_ll play-add via ML_IPC_DB_ADDORUPDATEFILEW for '%ls'",
+                                 add_path.c_str());
+                    }
+                }
             }
         }
     }
 
-    if (removed_count > 0 && expanded_bare == 0) {
-        SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_DB_SYNCDB);
-        RefreshMediaLibraryViews(hwnd_ml);
-    }
-    if (removed_count > 0 || expanded_bare > 0) {
-        DebugLog(L"ReconcileMediaLibraryCueDuplicates: removed=%d (bare=%zu, raw_dups=%zu), expanded_bare=%d",
-                 removed_count, bare_cue_records.size(), raw_dups_to_remove.size(), expanded_bare);
+    if (!removed_standalone_norms.empty() || (!sync_playing_norm.empty() && sync_album_playlist)) {
+        SyncPlaylistEditorWithAlbum(removed_standalone_norms,
+                                    sync_playing_norm,
+                                    sync_album_tracks,
+                                    sync_album_playlist && !sync_playing_norm.empty(),
+                                    removed_any_dup_in_ml);
     }
 }
 
@@ -1268,16 +1470,43 @@ void ScheduleMediaLibraryReconcile(bool delayed_followups) {
     }
 }
 
+void ClearPendingStandaloneAlbumSync() {
+    g_pending_sync_for_norm.clear();
+    g_pending_sync_raw_path.clear();
+    g_last_played_standalone_norm.clear();
+    g_pending_companion_check_path.clear();
+    g_pending_sync_missing_ticks = 0;
+    g_pending_sync_fallback_added = false;
+}
+
 void NotifyMediaLibraryFilePlayed(const wchar_t* fn) {
-    if (!fn || !fn[0] || !GetSettings().remove_dup_audio) {
+    if (!fn || !fn[0] || IsAnyCueInput(fn)) {
         return;
     }
-    if (IsAnyCueInput(fn)) {
+    if (wcsstr(fn, L"://") != nullptr) {
+        ClearPendingStandaloneAlbumSync();
         return;
     }
-    // Fast check: only arm cleanup if a companion .cue exists in the same folder referencing this file.
-    if (FindCompanionCueForAudioFile(fn) != nullptr) {
-        DebugLog(L"NotifyMediaLibraryFilePlayed: companion CUE detected for raw audio '%ls' -> scheduling ML cleanup", fn);
+
+    // Keep IPC_PLAYING_FILEW completely free of filesystem I/O so we never contend with WACUP's
+    // background title-reader / ml_history / ml_local track-switch window; defer checks to timer.
+    g_need_cue_reconcile_followups = false;
+    g_pending_sync_missing_ticks = 0;
+    g_pending_sync_fallback_added = false;
+    bool should_schedule = false;
+    if (GetSettings().remove_dup_audio) {
+        g_pending_companion_check_path = fn;
+        should_schedule = true;
+    }
+    if (GetSettings().dedup_album_tracks || GetSettings().sync_album_playlist) {
+        std::wstring norm = NormalizePathForCompare(fn);
+        g_last_played_standalone_norm = norm;
+        g_pending_sync_for_norm = norm;
+        g_pending_sync_raw_path = fn;
+        should_schedule = true;
+    }
+
+    if (should_schedule) {
         ScheduleMediaLibraryReconcile(true);
     }
 }
@@ -1287,6 +1516,7 @@ void NotifyMediaLibraryBareCueQueried(const wchar_t* cue_path) {
         return;
     }
     if (GetSettings().auto_expand || GetSettings().remove_dup_audio) {
+        g_need_cue_reconcile_followups = true;
         ScheduleMediaLibraryReconcile(true);
     }
 }

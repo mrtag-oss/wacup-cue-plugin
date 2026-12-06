@@ -2,6 +2,7 @@
 #include "../sdk/Winamp/in2.h"
 #include "../sdk/Winamp/wa_ipc.h"
 
+#include "../src/album_sync.h"
 #include "../src/audio_source.h"
 #include "../src/cue_parser.h"
 #include "../src/flac_decoder.h"
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -158,8 +160,10 @@ Out_Module g_out_mod = {
 void __cdecl StubSAVSAInit(int, int) {}
 void __cdecl StubSAVSADeInit() {}
 void __cdecl StubSAAddPCMData(void*, int, int, int) {}
+#ifndef _WIN64
 void __cdecl StubVSAAddPCMData(void*, int, int, int) {}
 void __cdecl StubVSASetInfo(int, int) {}
+#endif
 int __cdecl StubDspIsActive() { return 0; }
 int __cdecl StubDspDoSamples(short int*, int n, int, int, int) { return n; }
 void __cdecl StubSetInfo(int, int, int, int) {}
@@ -379,7 +383,12 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
     CHECK(mod->version == static_cast<int>(IN_VER_RET), "In_Module version == IN_VER_RET");
     CHECK(mod->is_seekable == 1, "is_seekable == 1");
     CHECK(mod->UsesOutputPlug == IN_MODULE_FLAG_USES_OUTPUT_PLUGIN, "UsesOutputPlug flag set");
+#ifdef _WIN64
+    CHECK(std::wcscmp(reinterpret_cast<const wchar_t*>(mod->FileExtensions), L"CUE") == 0,
+          "FileExtensions starts with UTF-16LE 'CUE' on WACUP x64");
+#else
     CHECK(std::strcmp(mod->FileExtensions, "CUE") == 0, "FileExtensions starts with narrow 'CUE'");
+#endif
 
     // Create a hidden mock main window for Init/Play/EOF tests
     WNDCLASSW wc = {};
@@ -395,8 +404,10 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
     mod->SAVSAInit = StubSAVSAInit;
     mod->SAVSADeInit = StubSAVSADeInit;
     mod->SAAddPCMData = StubSAAddPCMData;
+#ifndef _WIN64
     mod->VSAAddPCMData = StubVSAAddPCMData;
     mod->VSASetInfo = StubVSASetInfo;
+#endif
     mod->dsp_isactive = StubDspIsActive;
     mod->dsp_dosamples = StubDspDoSamples;
     mod->SetInfo = StubSetInfo;
@@ -637,10 +648,17 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
 
     // Wait briefly for initial PCM writes, test Pause/UnPause, then seek near end (last 1.5s) and verify EOF!
     Sleep(50);
+#ifdef _WIN64
+    mod->Pause(1);
+    CHECK(mod->IsPaused() == 1, "IsPaused() == 1");
+    mod->Pause(0);
+    CHECK(mod->IsPaused() == 0, "IsPaused() == 0");
+#else
     mod->Pause();
     CHECK(mod->IsPaused() == 1, "IsPaused() == 1");
     mod->UnPause();
     CHECK(mod->IsPaused() == 0, "IsPaused() == 0");
+#endif
 
     int seek_near_end = mod->GetLength() - 1500;
     mod->SetOutputTime(seek_near_end);
@@ -770,13 +788,107 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
     FreeLibrary(hDll);
 }
 
+void TestAlbumDedupAndSync() {
+    std::printf("[Test 1b] Standalone album track cross-format dedup & sorting...\n");
+
+    auto make_rec = [](const wchar_t* fn, const wchar_t* title, const wchar_t* artist,
+                       const wchar_t* album, const wchar_t* aa, int disc, int track, int len,
+                       int64_t lastplay, size_t idx) {
+        LibraryTrackMeta m;
+        m.filename = fn;
+        m.filename_norm = NormalizePathForCompare(fn);
+        m.title = title;
+        m.artist = artist;
+        m.album = album;
+        m.albumartist = aa;
+        m.disc = disc;
+        m.track = track;
+        m.length = len;
+        m.type = 0;
+        m.lastplay = lastplay;
+        m.lastupd = lastplay;
+        m.filetime = lastplay;
+        m.original_index = idx;
+        return m;
+    };
+
+    const wchar_t* kAlb = L"Deep River of Song: Big Brazos: Texas Prison Recordings, 1933 and 1934";
+    std::vector<LibraryTrackMeta> recs = {
+        make_rec(L"C:\\Music\\Flac\\01. Cane.flac", L"Ain't No More Cane on the Brazos",
+                 L"Ernest Williams and Group", kAlb, L"Various Artists", 1, 1, 170, 1000, 0),
+        make_rec(L"C:\\Music\\Mp3\\01. Cane.mp3", L"Ain't No More Cane on the Brazos",
+                 L"Ernest Williams and Group", kAlb, L"Various Artists", 1, 1, 170, 2000, 1),
+        make_rec(L"C:\\Music\\Mp3\\02. Black Betty.mp3", L"Black Betty",
+                 L"James \u201CIron Head\u201D Baker", kAlb, L"Various Artists", 1, 2, 87, 1500, 2),
+        make_rec(L"C:\\Music\\Flac\\02. Black Betty.flac", L"Black Betty",
+                 L"James \"Iron Head\" Baker", kAlb, L"Various Artists", 1, 2, 87, 1200, 3),
+        // Multi-disc same title/track must NEVER collide
+        make_rec(L"C:\\Music\\Disc1\\01. Intro.flac", L"Intro", L"Artist A", L"Double Album", L"Artist A", 1, 1, 60, 100, 4),
+        make_rec(L"C:\\Music\\Disc2\\01. Intro.mp3", L"Intro", L"Artist A", L"Double Album", L"Artist A", 2, 1, 60, 200, 5),
+        // Different track numbers with same title must NEVER collide
+        make_rec(L"C:\\Music\\Single\\01. Interlude.flac", L"Interlude", L"Artist B", L"One Album", L"Artist B", 1, 1, 30, 100, 6),
+        make_rec(L"C:\\Music\\Single\\09. Interlude.mp3", L"Interlude", L"Artist B", L"One Album", L"Artist B", 1, 9, 30, 200, 7),
+        // Unrelated artists sharing generic album title must NEVER collide
+        make_rec(L"C:\\Music\\Queen\\01. Track.flac", L"Same Name", L"Queen", L"Greatest Hits", L"", 1, 1, 200, 100, 8),
+        make_rec(L"C:\\Music\\ABBA\\01. Track.mp3", L"Same Name", L"ABBA", L"Greatest Hits", L"", 1, 1, 200, 200, 9),
+        // WAV with missing track/disc tag matches FLAC by title+album+duration across formats
+        make_rec(L"C:\\Music\\Wav\\03. Rattler.wav", L"Old Rattler", L"Moses Platt", kAlb, L"", -1, -1, 203, 3000, 10),
+        make_rec(L"C:\\Music\\Flac\\03. Rattler.flac", L"Old Rattler", L"Moses Platt", kAlb, L"Various Artists", 1, 3, 204, 2500, 11),
+    };
+
+    // Case 1: Startup reconcile (no preferred path) -> higher lastplay wins in every duplicate cluster
+    auto d1 = FindDuplicateStandaloneTracksToRemove(recs, L"");
+    CHECK(d1.filenames_to_remove.size() == 3, "Startup dedup finds exactly 3 cross-format duplicates");
+    CHECK(d1.removed_norm_set.count(NormalizePathForCompare(L"C:\\Music\\Flac\\01. Cane.flac")) == 1,
+          "Older lastplay 01.flac removed");
+    CHECK(d1.removed_norm_set.count(NormalizePathForCompare(L"C:\\Music\\Flac\\02. Black Betty.flac")) == 1,
+          "Smart-quote artist 02.flac removed in favor of newer 02.mp3");
+    CHECK(d1.removed_norm_set.count(NormalizePathForCompare(L"C:\\Music\\Flac\\03. Rattler.flac")) == 1,
+          "Untagged-trackno WAV with newer lastplay supersedes older FLAC");
+    CHECK(d1.removed_norm_set.count(NormalizePathForCompare(L"C:\\Music\\Disc1\\01. Intro.flac")) == 0,
+          "Disc 1 vs Disc 2 preserved");
+    CHECK(d1.removed_norm_set.count(NormalizePathForCompare(L"C:\\Music\\Single\\01. Interlude.flac")) == 0,
+          "Track 1 vs Track 9 preserved");
+    CHECK(d1.removed_norm_set.count(NormalizePathForCompare(L"C:\\Music\\Queen\\01. Track.flac")) == 0,
+          "Different artists with same album name preserved");
+
+    // Case 2: Preferred just-played path overrides older lastplay
+    std::wstring pref = NormalizePathForCompare(L"C:\\Music\\Flac\\01. Cane.flac");
+    auto d2 = FindDuplicateStandaloneTracksToRemove(recs, pref);
+    CHECK(d2.removed_norm_set.count(NormalizePathForCompare(L"C:\\Music\\Mp3\\01. Cane.mp3")) == 1,
+          "Preferred just-played 01.flac supersedes newer-lastplay 01.mp3");
+    CHECK(d2.removed_norm_set.count(pref) == 0, "Preferred 01.flac is preserved");
+
+    // Case 3: CollectSortedAlbumTracks excludes removed duplicates & sorts cleanly
+    auto sorted = CollectSortedAlbumTracks(recs, recs[1], d1.removed_norm_set);
+    CHECK(sorted.size() == 3, "Album Big Brazos has 3 unique tracks after dedup");
+    if (sorted.size() == 3) {
+        CHECK(sorted[0].track == 1 && sorted[1].track == 2 && sorted[2].filename == L"C:\\Music\\Wav\\03. Rattler.wav",
+              "Disc-1 tracks sort before untagged trackno and strictly in track order");
+    }
+    // Check explicit numbered multi-format album sorting
+    std::vector<LibraryTrackMeta> numbered = {
+        make_rec(L"C:\\Alb\\03. C.mp3", L"C", L"Art", kAlb, L"Various Artists", 1, 3, 120, 10, 0),
+        make_rec(L"C:\\Alb\\01. A.flac", L"A", L"Art", kAlb, L"Various Artists", 1, 1, 170, 20, 1),
+        make_rec(L"C:\\Alb\\02. B.mp3", L"B", L"Art", kAlb, L"Various Artists", 1, 2, 87, 30, 2),
+        make_rec(L"C:\\Other\\01. X.mp3", L"X", L"Other", L"Other Album", L"Other", 1, 1, 90, 40, 3),
+    };
+    auto s2 = CollectSortedAlbumTracks(numbered, numbered[2], {});
+    CHECK(s2.size() == 3, "CollectSortedAlbumTracks collects only matching album tracks");
+    if (s2.size() == 3) {
+        CHECK(s2[0].track == 1 && s2[1].track == 2 && s2[2].track == 3,
+              "Album tracks sorted strictly by track number across mixed formats");
+    }
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    std::wstring cue_path =
-        L"C:\\Users\\selen\\Downloads\\Deep River of Song - Big Brazos-20260926T110045Z-1-001\\"
-        L"Deep River of Song - Big Brazos\\"
-        L"Various - Deep River Of Song  Big Brazos - Texas Prison Recordings, 1933 & 1934.cue";
+    std::wstring cue_path;
+    wchar_t env_cue[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"WACUP_TEST_CUE", env_cue, MAX_PATH) > 0) {
+        cue_path = env_cue;
+    }
 #ifdef _WIN64
     std::wstring dll_path = L"build\\x64\\in_cuesheet.dll";
     std::wstring wacup_dir = L"C:\\Program Files\\WACUP";
@@ -790,6 +902,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 4) wacup_dir = argv[3];
 
     TestUnitParserAndUri();
+    TestAlbumDedupAndSync();
     if (FileExistsW(cue_path)) {
         TestRealAlbumAndPlugin(cue_path, dll_path, wacup_dir);
     } else {

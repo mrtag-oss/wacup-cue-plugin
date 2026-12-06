@@ -53,6 +53,7 @@ void ScheduleMediaLibraryReconcile(bool delayed_followups = true);
 // Notifications from playback/metadata hooks so Media Library stays free of linked-audio duplicates.
 void NotifyMediaLibraryFilePlayed(const wchar_t* fn);
 void NotifyMediaLibraryBareCueQueried(const wchar_t* cue_path);
+void ClearPendingStandaloneAlbumSync();
 
 // Opens a multi-select file dialog for .cue file(s) and imports them to Media Library.
 void PromptImportCuePlaylistToMediaLibrary(HWND hwnd_parent, bool playlist_and_maybe_db, bool db_only);

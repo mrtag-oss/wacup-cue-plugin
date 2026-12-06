@@ -12,24 +12,36 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 function Find-Compiler([string]$TargetArch, [string]$OverridePath) {
     if ($OverridePath -and (Test-Path $OverridePath)) { return $OverridePath }
 
-    $ScratchBase = "C:\Users\selen\.gemini\antigravity\brain\b29d0f63-40a4-4292-b123-99a0560a4c97\scratch\toolchain"
+    $ToolchainBase = $env:WACUP_TOOLCHAIN_DIR
     if ($TargetArch -eq "x86") {
-        $candidates = @(
-            "$ScratchBase\w64devkit\bin\g++.exe"
+        $candidates = @()
+        if ($ToolchainBase) {
+            $candidates += "$ToolchainBase\w64devkit\bin\g++.exe"
+            $candidates += "$ToolchainBase\x86\w64devkit\bin\g++.exe"
+        }
+        $candidates += @(
+            "C:\w64devkit-x86\bin\g++.exe",
+            "C:\w64devkit\bin\g++.exe",
+            "C:\msys64\mingw32\bin\g++.exe"
         )
         foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
         $cmd = Get-Command i686-w64-mingw32-g++ -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($cmd) { return $cmd.Source }
     }
     else {
-        $candidates = @(
-            "$ScratchBase\x64\w64devkit\bin\g++.exe"
+        $candidates = @()
+        if ($ToolchainBase) {
+            $candidates += "$ToolchainBase\x64\w64devkit\bin\g++.exe"
+        }
+        $candidates += @(
+            "C:\w64devkit-x64\bin\g++.exe",
+            "C:\msys64\mingw64\bin\g++.exe"
         )
         foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
         $cmd = Get-Command x86_64-w64-mingw32-g++ -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($cmd) { return $cmd.Source }
     }
-    throw "$TargetArch g++.exe not found. Pass -GxxX86Path / -GxxX64Path."
+    throw "$TargetArch g++.exe not found. Set WACUP_TOOLCHAIN_DIR or pass -GxxX86Path / -GxxX64Path."
 }
 
 function Invoke-ArchBuild([string]$TargetArch, [string]$GxxPath) {

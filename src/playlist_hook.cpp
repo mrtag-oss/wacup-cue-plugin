@@ -58,7 +58,7 @@ bool InsertPlaylistEntryW(HWND hwnd_pe, int index, bool at_end, const std::wstri
     std::wstring insert_uri = uri;
 
     // fileinfoW::file has fixed length MAX_PATH (260).
-    // If URI exceeds MAX_PATH-1, try Win32 8.3 short path for the .cue path portion.
+    // If URI exceeds MAX_PATH-1, try Win32 8.3 short path.
     if (insert_uri.size() >= MAX_PATH) {
         std::wstring cue_path;
         int trk = 0;
@@ -71,6 +71,12 @@ bool InsertPlaylistEntryW(HWND hwnd_pe, int index, bool at_end, const std::wstri
                 if (shorter.size() < MAX_PATH) {
                     insert_uri = shorter;
                 }
+            }
+        } else {
+            wchar_t short_buf[MAX_PATH] = {};
+            DWORD n = GetShortPathNameW(insert_uri.c_str(), short_buf, MAX_PATH);
+            if (n > 0 && n < MAX_PATH) {
+                insert_uri = short_buf;
             }
         }
     }
@@ -484,10 +490,14 @@ LRESULT CALLBACK WinampSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
     } else if (msg == WM_WA_IPC && lParam == IPC_PLAYING_FILEW && wParam) {
         const wchar_t* playing_fn = reinterpret_cast<const wchar_t*>(wParam);
-        if (playing_fn && playing_fn[0] && !IsAnyCueInput(playing_fn)) {
-            NotifyMediaLibraryFilePlayed(playing_fn);
-            if (!g_expanding && GetSettings().auto_expand) {
-                ScheduleCuePlaylistExpansion(false);
+        if (playing_fn && playing_fn[0]) {
+            if (!IsAnyCueInput(playing_fn)) {
+                NotifyMediaLibraryFilePlayed(playing_fn);
+                if (!g_expanding && GetSettings().auto_expand) {
+                    ScheduleCuePlaylistExpansion(false);
+                }
+            } else {
+                ClearPendingStandaloneAlbumSync();
             }
         }
     } else if (msg == WM_WA_IPC && lParam == IPC_PLAYING_FILE && wParam) {
@@ -502,6 +512,8 @@ LRESULT CALLBACK WinampSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     if (!g_expanding && GetSettings().auto_expand) {
                         ScheduleCuePlaylistExpansion(false);
                     }
+                } else {
+                    ClearPendingStandaloneAlbumSync();
                 }
             }
         }
@@ -562,6 +574,190 @@ bool IsFileInWinampPlaylist(const wchar_t* path) {
         }
     }
     return false;
+}
+
+void SyncPlaylistEditorWithAlbum(const std::vector<std::wstring>& removed_dup_norms,
+                                 const std::wstring& playing_norm,
+                                 const std::vector<AlbumSyncTrack>& album_tracks,
+                                 bool allow_album_populate,
+                                 bool removed_any_dup_in_ml) {
+    if (g_expanding || !g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) {
+        return;
+    }
+    HWND hwnd_pe = GetPlaylistEditorWnd();
+    if (!hwnd_pe || !IsWindow(hwnd_pe)) {
+        return;
+    }
+    int total = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETLISTLENGTH));
+    if (total <= 0) {
+        return;
+    }
+
+    struct ScopedExpandGuard {
+        bool prev;
+        ScopedExpandGuard() : prev(g_expanding) { g_expanding = true; }
+        ~ScopedExpandGuard() { g_expanding = prev; }
+    } guard;
+
+    const int play_state = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_ISPLAYING));
+    const bool is_active_playback = (play_state == 1 || play_state == 3);
+    int cur_pos = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETLISTPOS));
+
+    // Step 1: Remove superseded duplicate tracks from Playlist Editor (never deleting an actively playing/paused slot).
+    std::unordered_set<std::wstring> removed_set(removed_dup_norms.begin(), removed_dup_norms.end());
+    bool removed_any_in_pe = false;
+    if (!removed_set.empty()) {
+        for (int i = total - 1; i >= 0; --i) {
+            const wchar_t* fn = reinterpret_cast<const wchar_t*>(
+                SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(i), IPC_GETPLAYLISTFILEW));
+            if (!fn || !fn[0]) continue;
+            if (removed_set.count(NormalizePathForCompare(fn)) == 0) continue;
+            if (is_active_playback && i == cur_pos) continue;
+
+            SendMessageW(hwnd_pe, WM_WA_IPC, IPC_PE_DELETEINDEX, static_cast<LPARAM>(i));
+            if (i < cur_pos) {
+                --cur_pos;
+            } else if (i == cur_pos && cur_pos >= total - 1 && cur_pos > 0) {
+                --cur_pos;
+            }
+            --total;
+            removed_any_in_pe = true;
+        }
+        if (removed_any_in_pe) {
+            if (!is_active_playback && total > 0) {
+                if (cur_pos < 0) cur_pos = 0;
+                if (cur_pos >= total) cur_pos = total - 1;
+                SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(cur_pos), IPC_SETPLAYLISTPOS);
+            }
+            DebugLog(L"SyncPlaylistEditorWithAlbum: removed stale duplicate entries from Playlist Editor (remaining=%d)",
+                     total);
+        }
+    }
+
+    // Step 2: Sync Playlist Editor with all tracks of the currently playing album from Media Library
+    // without interrupting playback, and only when the playlist exclusively belongs to this album.
+    if (!allow_album_populate || playing_norm.empty() || album_tracks.size() < 2 || total <= 0) {
+        if (removed_any_in_pe) {
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_UPDTITLE);
+        }
+        return;
+    }
+
+    total = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETLISTLENGTH));
+    cur_pos = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETLISTPOS));
+    if (total <= 0 || cur_pos < 0 || cur_pos >= total) {
+        if (removed_any_in_pe) {
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_UPDTITLE);
+        }
+        return;
+    }
+
+    std::vector<std::wstring> cur_norms;
+    cur_norms.reserve(static_cast<size_t>(total));
+    std::unordered_set<std::wstring> seen_in_pe;
+    bool has_exact_dup_in_pe = false;
+    for (int i = 0; i < total; ++i) {
+        const wchar_t* fn = reinterpret_cast<const wchar_t*>(
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(i), IPC_GETPLAYLISTFILEW));
+        std::wstring norm = (fn && fn[0]) ? NormalizePathForCompare(fn) : L"";
+        if (!norm.empty() && !seen_in_pe.insert(norm).second) {
+            has_exact_dup_in_pe = true;
+        }
+        cur_norms.push_back(std::move(norm));
+    }
+
+    if (cur_norms[static_cast<size_t>(cur_pos)] != playing_norm) {
+        if (removed_any_in_pe) {
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_UPDTITLE);
+        }
+        return;
+    }
+
+    int anchor_idx = -1;
+    std::unordered_set<std::wstring> album_norm_set;
+    album_norm_set.reserve(album_tracks.size() + removed_set.size());
+    for (size_t i = 0; i < album_tracks.size(); ++i) {
+        album_norm_set.insert(album_tracks[i].filename_norm);
+        if (album_tracks[i].filename_norm == playing_norm) {
+            anchor_idx = static_cast<int>(i);
+        }
+    }
+    for (const auto& r : removed_set) {
+        album_norm_set.insert(r);
+    }
+    if (anchor_idx < 0) {
+        if (removed_any_in_pe) {
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_UPDTITLE);
+        }
+        return;
+    }
+
+    // Preserve multi-album / custom user playlists untouched.
+    for (const auto& norm : cur_norms) {
+        if (norm.empty() || album_norm_set.count(norm) == 0) {
+            if (removed_any_in_pe) {
+                SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_UPDTITLE);
+            }
+            return;
+        }
+    }
+
+    bool already_exact_match = (cur_norms.size() == album_tracks.size());
+    if (already_exact_match) {
+        for (size_t i = 0; i < album_tracks.size(); ++i) {
+            if (cur_norms[i] != album_tracks[i].filename_norm) {
+                already_exact_match = false;
+                break;
+            }
+        }
+    }
+    if (already_exact_match) {
+        if (removed_any_in_pe) {
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_UPDTITLE);
+        }
+        return;
+    }
+
+    const bool should_sync = (total == 1) || removed_any_dup_in_ml || removed_any_in_pe || has_exact_dup_in_pe;
+    if (!should_sync) {
+        if (removed_any_in_pe) {
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_UPDTITLE);
+        }
+        return;
+    }
+
+    // Delete all entries except the currently playing index (cur_pos), keeping playback uninterrupted.
+    for (int i = total - 1; i >= 0; --i) {
+        if (i == cur_pos) continue;
+        SendMessageW(hwnd_pe, WM_WA_IPC, IPC_PE_DELETEINDEX, static_cast<LPARAM>(i));
+    }
+
+    // Insert album tracks preceding the currently playing track at indices 0..anchor_idx-1.
+    bool inserted_before = false;
+    for (int k = 0; k < anchor_idx; ++k) {
+        const auto& tr = album_tracks[static_cast<size_t>(k)];
+        bool appended_at_end = false;
+        InsertPlaylistEntryW(hwnd_pe, k, false, tr.filename, tr.display_title, tr.length_sec, &appended_at_end);
+        if (appended_at_end) {
+            // Long-path fallback without 8.3 short names: swap from (k + 1) into k.
+            SendMessageW(hwnd_pe, WM_WA_IPC, IPC_PE_SWAPINDEX, MAKELPARAM(k + 1, k));
+        } else {
+            inserted_before = true;
+        }
+    }
+
+    // Append album tracks following the currently playing track via IPC_ENQUEUEFILEW.
+    for (size_t k = static_cast<size_t>(anchor_idx) + 1; k < album_tracks.size(); ++k) {
+        const auto& tr = album_tracks[k];
+        InsertPlaylistEntryW(hwnd_pe, static_cast<int>(k), true, tr.filename, tr.display_title, tr.length_sec, nullptr);
+    }
+
+    if (inserted_before) {
+        SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_REFRESHPLCACHE);
+    }
+    SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_UPDTITLE);
+    DebugLog(L"SyncPlaylistEditorWithAlbum: synced %zu album tracks around playing index %d",
+             album_tracks.size(), anchor_idx);
 }
 
 } // namespace cuesheet
