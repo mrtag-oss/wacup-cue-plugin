@@ -327,6 +327,22 @@ void RefreshMediaLibraryViews(HWND hwnd_ml) {
     }
 }
 
+std::wstring EscapeNdeQueryValue(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 8);
+    for (wchar_t ch : s) {
+        switch (ch) {
+        case L'%': out += L"%25"; break;
+        case L'"': out += L"%22"; break;
+        case L'\'': out += L"%27"; break;
+        case L'[': out += L"%5B"; break;
+        case L']': out += L"%5D"; break;
+        default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
 // Checks whether a file exists in Local Library (and optionally whether its track number is missing).
 // Uses ML_IPC_DB_RUNQUERYW rather than ML_IPC_DB_RUNQUERY_FILENAMEW to avoid WACUP x64 ml_ll.dll's
 // playing-item cache bug where allocRecordList resets results.Size to 0 for the currently playing file.
@@ -334,8 +350,8 @@ bool IsFileInLocalLibrary(HWND hwnd_ml, const std::wstring& path, bool* out_miss
     if (out_missing_track) *out_missing_track = false;
     if (!hwnd_ml || path.empty()) return false;
 
-    if (path.find(L'"') == std::wstring::npos) {
-        std::wstring qstr = L"filename=\"" + path + L"\"";
+    {
+        std::wstring qstr = L"filename=\"" + EscapeNdeQueryValue(path) + L"\"";
         mlQueryStructW q = {};
         q.query = &qstr[0];
         q.max_results = 1;
@@ -349,20 +365,6 @@ bool IsFileInLocalLibrary(HWND hwnd_ml, const std::wstring& path, bool* out_miss
         }
         return found;
     }
-
-    std::wstring query_buf = path;
-    mlQueryStructW q = {};
-    q.query = &query_buf[0];
-    q.max_results = 1;
-    SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_RUNQUERY_FILENAMEW);
-    bool found = (q.results.Items != nullptr && (q.results.Size > 0 || q.results.Alloc > 0));
-    if (found && out_missing_track && q.results.Size > 0) {
-        *out_missing_track = (q.results.Items[0].track <= 0);
-    }
-    if (q.results.Items) {
-        SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_FREEQUERYRESULTSW);
-    }
-    return found;
 }
 
 // Backfills missing trackno values for Local Library MIDI entries so ml_ll.dll's unstable

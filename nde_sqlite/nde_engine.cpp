@@ -811,16 +811,17 @@ struct NdeScanner {
         }
         sqlite3_finalize(st);
 
+        if (IsNdeLogEnabled()) {
+            NdeDebugLog(L"RunFirst('%ls'): q='%ls' -> rows=%zu%ls",
+                        table->dat_path.c_str(), query_str.c_str(), rowids.size(),
+                        aborted ? L" (aborted)" : L"");
+        }
+
         if (aborted || rowids.empty()) {
             rowids.clear();
             cursor_idx = 0;
             eof = true;
             return;
-        }
-
-        if (IsNdeLogEnabled()) {
-            NdeDebugLog(L"RunFirst('%ls'): q='%ls' -> rows=%zu",
-                        table->dat_path.c_str(), query_str.c_str(), rowids.size());
         }
         cursor_idx = 0;
         LoadCurrentCursorRow();

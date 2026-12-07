@@ -441,6 +441,60 @@ TokKind ClassifyKeyword(const std::wstring& w) {
     return TokKind::Word;
 }
 
+int HexValW(wchar_t ch) {
+    if (ch >= L'0' && ch <= L'9') return ch - L'0';
+    if (ch >= L'a' && ch <= L'f') return 10 + (ch - L'a');
+    if (ch >= L'A' && ch <= L'F') return 10 + (ch - L'A');
+    return -1;
+}
+
+// Mirrors Winamp/WACUP NDE Query_Unescape:
+// Decodes consecutive %XX UTF-8 hex escapes (e.g. %27 -> ', %22 -> ", %25 -> %, %5B -> [, %5D -> ],
+// plus multi-byte UTF-8 sequences) and %% -> % inside NDE query tokens, while preserving lone
+// literal % characters (e.g. "100% Pure") verbatim.
+std::wstring UnescapeNdeQueryToken(const std::wstring& raw) {
+    if (raw.find(L'%') == std::wstring::npos) {
+        return raw;
+    }
+    std::wstring out;
+    out.reserve(raw.size());
+    size_t i = 0;
+    const size_t n = raw.size();
+    while (i < n) {
+        if (raw[i] != L'%') {
+            out.push_back(raw[i++]);
+            continue;
+        }
+        std::string bytes;
+        bool trailing_literal_percent = false;
+        while (i < n && raw[i] == L'%') {
+            if (i + 2 < n) {
+                int hi = HexValW(raw[i + 1]);
+                int lo = HexValW(raw[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    bytes.push_back(static_cast<char>((hi << 4) | lo));
+                    i += 3;
+                    continue;
+                }
+            }
+            if (i + 1 < n && raw[i + 1] == L'%') {
+                bytes.push_back('%');
+                i += 2;
+                continue;
+            }
+            trailing_literal_percent = true;
+            break;
+        }
+        if (!bytes.empty()) {
+            out += Utf8ToWide(bytes.data(), static_cast<int>(bytes.size()));
+        }
+        if (trailing_literal_percent && i < n) {
+            out.push_back(raw[i++]);
+        }
+    }
+    return out;
+}
+
 bool TokenizeNdeQuery(const wchar_t* q, std::vector<Token>& out) {
     out.clear();
     if (!q) return true;
@@ -518,12 +572,13 @@ bool TokenizeNdeQuery(const wchar_t* q, std::vector<Token>& out) {
             std::wstring val;
             // Winamp/WACUP NDE strings do NOT use backslash escaping so Windows folder paths
             // like (filename BEGINSLIKE "C:\Music\") terminate cleanly at the closing quote.
+            // Special characters are percent-encoded by ml_ll (e.g. %27, %22, %25, %5B, %5D).
             while (*p && *p != quote) {
                 val.push_back(*p++);
             }
             if (*p != quote) return false; // unclosed string literal
             ++p;
-            out.push_back({TokKind::String, val, true});
+            out.push_back({TokKind::String, UnescapeNdeQueryToken(val), true});
             continue;
         }
         if (ch == L'[') {
@@ -548,6 +603,9 @@ bool TokenizeNdeQuery(const wchar_t* q, std::vector<Token>& out) {
         }
         if (word.empty()) return false;
         TokKind k = ClassifyKeyword(word);
+        if (k == TokKind::Word) {
+            word = UnescapeNdeQueryToken(word);
+        }
         out.push_back({k, word, false});
     }
 

@@ -885,6 +885,77 @@ void TestMemIndexAndMultiHandle(const NdeApi& a, const std::wstring& tmp_dir) {
     CleanupDbFiles(dat, idx);
 }
 
+void TestQueryPercentUnescaping(const NdeApi& a, const std::wstring& tmp_dir) {
+    std::wprintf(L"[Test 8c] NDE query percent-unescaping (%%27, %%22, %%25, %%, UTF-8 %%XX, lone %%)...\n");
+    std::wstring dat = tmp_dir + L"\\pct_test.dat";
+    std::wstring idx = tmp_dir + L"\\pct_test.idx";
+    CleanupDbFiles(dat, idx);
+
+    nde_database_t db = a.CreateDatabase();
+    nde_table_t tbl = a.OpenTable(db, dat.c_str(), idx.c_str(), NDE_OPEN_ALWAYS, NDE_CACHE);
+    CHECK(tbl != nullptr, "Pct OpenTable");
+    a.TableNewCol(tbl, 0, L"filename", FIELD_FILENAME);
+    a.TableNewCol(tbl, 1, L"title", FIELD_STRING);
+    a.TableNewCol(tbl, 2, L"artist", FIELD_STRING);
+    a.TableNewCol(tbl, 3, L"album", FIELD_STRING);
+    a.TableNewCol(tbl, 4, L"year", FIELD_INTEGER);
+    a.TableNewCol(tbl, 5, L"albumartist", FIELD_STRING);
+    a.TableNewCol(tbl, 6, L"ispodcast", FIELD_INTEGER);
+    a.TableNewCol(tbl, 7, L"dateremoved", FIELD_DATETIME);
+    a.TablePostCols(tbl);
+
+    nde_scanner_t s = a.TableCreateScanner(tbl);
+    auto addRow = [&](const wchar_t* fn, const wchar_t* title, const wchar_t* artist,
+                      const wchar_t* album, int year, const wchar_t* albumartist) {
+        a.ScanNew(s);
+        a.ScanSetStr(s, 0, fn);
+        a.ScanSetStr(s, 1, title);
+        a.ScanSetStr(s, 2, artist);
+        a.ScanSetStr(s, 3, album);
+        a.ScanSetInt(s, 4, year);
+        if (albumartist && albumartist[0]) a.ScanSetStr(s, 5, albumartist);
+        a.ScanPost(s);
+    };
+
+    // Exact regression case from WACUP ml_ll album art view for single-file FLAC
+    addRow(L"C:\\Downloads\\Deep River\\Various - Deep River Of Song  Big Brazos - Texas Prison Recordings, 1933 & 1934.flac",
+           L"Black Betty",
+           L"James 'Iron Head' Baker & Group",
+           L"Deep River Of Song: Big Brazos - Texas Prison Recordings, 1933 & 1934",
+           2000, nullptr);
+    addRow(L"C:\\Music\\100% Pure [Bonus]\\01 Rock \"N\" Roll.flac",
+           L"100% Pure [Bonus]",
+           L"Rock \"N\" Roll",
+           L"Caf\x00E9 50% [Disc 1]",
+           2020, L"Various");
+    addRow(L"C:\\Music\\Kino\\01.flac",
+           L"\x0413\x0440\x0443\x043F\x043F\x0430 \x043A\x0440\x043E\x0432\x0438",
+           L"\x041A\x0438\x043D\x043E",
+           L"\x0413\x0440\x0443\x043F\x043F\x0430 \x043A\x0440\x043E\x0432\x0438",
+           1988, nullptr);
+
+    // Exact ml_ll.dll Album Art click/double-click query for James 'Iron Head' Baker & Group
+    CHECK(CountQueryMatches(a, s,
+        L"(dateremoved ISEMPTY)&(((year=2000)&(album=\"Deep River Of Song: Big Brazos - Texas Prison Recordings, 1933 & 1934\")"
+        L"&((albumartist=\"James %27Iron Head%27 Baker & Group\")|((albumartist ISEMPTY)&(artist=\"James %27Iron Head%27 Baker & Group\"))))"
+        L"|((album ISEMPTY)&(ispodcast=1)&((albumartist=\"Deep River Of Song: Big Brazos - Texas Prison Recordings, 1933 & 1934\")"
+        L"|(artist=\"Deep River Of Song: Big Brazos - Texas Prison Recordings, 1933 & 1934\"))))") == 1,
+        "ml_ll Album Art query with %27 single quotes matches single FLAC row");
+
+    // Escaped quotes (%22), percent (%25 and %%), brackets (%5B/%5D), and lone literal %
+    CHECK(CountQueryMatches(a, s, L"artist=\"Rock %22N%22 Roll\"") == 1, "Query with %22 double quotes");
+    CHECK(CountQueryMatches(a, s, L"title=\"100%25 Pure %5BBonus%5D\"") == 1, "Query with %25 and %5B/%5D");
+    CHECK(CountQueryMatches(a, s, L"title=\"100%% Pure [Bonus]\"") == 1, "Query with %% double percent");
+    CHECK(CountQueryMatches(a, s, L"title=\"100% Pure [Bonus]\"") == 1, "Query with lone literal %");
+    CHECK(CountQueryMatches(a, s, L"album=\"Caf%C3%A9 50%25 %5BDisc 1%5D\"") == 1, "Query with UTF-8 %C3%A9");
+    CHECK(CountQueryMatches(a, s, L"artist=\"%D0%9A%D0%B8%D0%BD%D0%BE\"") == 1, "Query with UTF-8 Cyrillic %XX");
+    CHECK(CountQueryMatches(a, s, L"artist=Rock%20%22N%22%20Roll") == 1, "Bare token with %20 and %22");
+
+    a.TableDestroyScanner(tbl, s);
+    a.CloseTableAndDestroy(db, tbl);
+    CleanupDbFiles(dat, idx);
+}
+
 void TestLegacyV1Migration(const NdeApi& a, const std::wstring& tmp_dir) {
     std::wprintf(L"[Test 9a] Legacy NDE v1 (NDETABLE/NDEINDEX) auto-migration...\n");
     std::wstring dat = tmp_dir + L"\\legacy_v1.dat";
@@ -999,6 +1070,7 @@ int wmain(int argc, wchar_t** argv) {
     TestItemRecordW(api);
     TestCoreDatabaseAndQueries(api, tmp_dir);
     TestMemIndexAndMultiHandle(api, tmp_dir);
+    TestQueryPercentUnescaping(api, tmp_dir);
     TestLegacyV1Migration(api, tmp_dir);
     if (argc >= 3 && argv[2][0]) {
         TestLegacyV2FixtureMigration(api, tmp_dir, argv[2]);
