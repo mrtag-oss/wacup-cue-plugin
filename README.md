@@ -1,5 +1,7 @@
 # WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`) & x64 3rd-Party Plug-in Loader (`gen_bigclock2.dll`)
 
+**English** | [Русский](README.ru.md)
+
 Native **x86 (32-bit)** and **x64 (64-bit)** components for **WACUP (WinAmp Community Update Project)**:
 1. **`in_cuesheet.dll`** — full `.cue` sheet input plug-in with native sample-accurate decoders (FLAC, WavPack, MP3, Ogg Vorbis, Opus, WAV, TTA1, TAK, WMA + universal WACUP plug-in fallback), gapless playback, automatic playlist expansion, standalone cross-format album deduplication & Playlist Editor auto-sync, and Media Library integration.
 2. **`nde.dll`** — drop-in **SQLite 3.54.1**-backed replacement for WACUP's Nullsoft Database Engine (`nde.dll`), with full 75-ordinal ABI compatibility, NDE query compiler, and automatic one-time migration from existing `.dat`/`.idx` (`NDETABLE` v1 / `NDETBLv2`) databases.
@@ -78,6 +80,8 @@ Close WACUP completely, then run:
 .\install_nde.bat -Restore   # Restores original nde.dll from nde.orig.dll
 ```
 
+> **After updating WACUP:** The WACUP updater overwrites `nde.dll` with the stock version. If your `library.dat` / `history.dat` databases have already been migrated to SQLite, re-run `.\install_nde.bat` before launching the updated WACUP.
+
 ---
 
 ## 3. WACUP x64 3rd-Party Plug-in Loader (`gen_bigclock2.dll`)
@@ -100,7 +104,7 @@ Close WACUP completely, then run:
 .\install_x64_loader.bat -Uninstall # Removes gen_bigclock2.dll
 ```
 
-> **Note:** 32-bit (x86) plug-ins cannot run inside a 64-bit process and are safely skipped. In **Portable Mode** (`portable=1` in `paths.ini`), set `no_plugins=0` under `[Winamp]` in `winamp.ini` (standard installs under `C:\Program Files\WACUP` work out of the box).
+> **Note:** 32-bit (x86) plug-ins cannot run inside a 64-bit process and are safely skipped. In **Portable Mode** (`portable=1` in `paths.ini`), set `no_plugins=0` under `[Winamp]` in `winamp.ini` (standard installs under `C:\Program Files\WACUP` work out of the box). After updating 64-bit WACUP, the installer may overwrite an existing `Plugins\gen_bigclock2.dll` with a stock copy of `gen_bigclock.dll` — simply re-run `.\install_x64_loader.bat` (dynamic symbol resolution handles shifted `Winamp.dll` offsets automatically).
 
 ---
 

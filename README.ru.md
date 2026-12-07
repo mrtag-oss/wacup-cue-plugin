@@ -1,0 +1,129 @@
+# WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`) и загрузчик сторонних x64-плагинов (`gen_bigclock2.dll`)
+
+[English](README.md) | **Русский**
+
+Нативные **x86 (32-bit)** и **x64 (64-bit)** компоненты для **WACUP (WinAmp Community Update Project)**:
+1. **`in_cuesheet.dll`** — полноценный входной плагин для `.cue`-образов со встроенными посэмпловыми декодерами (FLAC, WavPack, MP3, Ogg Vorbis, Opus, WAV, TTA1, TAK, WMA + универсальный fallback через штатные плагины WACUP), бесшовным (gapless) воспроизведением, автоматическим разворачиванием плейлиста, кросс-форматной дедупликацией одиночных треков, автосинхронизацией *Playlist Editor* и интеграцией с Медиатекой.
+2. **`nde.dll`** — drop-in замена штатного движка Nullsoft Database Engine (`nde.dll`) на базе **SQLite 3.54.1** с полной бинарной совместимостью по всем 75 ординалам, компилятором NDE-запросов и автоматической разовой миграцией существующих баз `.dat`/`.idx` (`NDETABLE` v1 / `NDETBLv2`).
+3. **`gen_bigclock2.dll` (x64)** — загрузчик **сторонних 64-битных плагинов** для x64-сборки WACUP без патчинга `wacup.exe` и `Winamp.dll`: загружает сторонние `in_*.dll`, `gen_*.dll`, `out_*.dll` и `ml_*.dll` и автоматически регистрирует типы файлов входных плагинов в диалоге *Open file(s)* и Медиатеке.
+
+> Плагин назван `in_cuesheet.dll` (а не `in_cue.dll`), потому что WACUP по умолчанию отключает устаревшие `in_cue.dll` / `gen_cue.dll` в `profile.ini`.
+
+## Поддержка x86 и x64
+
+- **WACUP 32-bit (`C:\Program Files (x86)\WACUP\wacup.exe`)**: полная поддержка и сквозная проверка внутри живого WACUP (`build\x86\in_cuesheet.dll`, `build\x86\nde.dll`).
+- **WACUP 64-bit (`C:\Program Files\WACUP\wacup.exe`)**: полная поддержка и сквозная проверка внутри 64-битного WACUP через загрузчик сторонних плагинов (`build\x64\gen_bigclock2.dll`, `build\x64\in_cuesheet.dll`, `build\x64\nde.dll`) с точным соблюдением бинарного ABI WACUP x64 (`In_Module` 304 байта с объединённым `Pause(int)` и UTF-16LE `FileExtensions`, `itemRecordW` 192 байта и интеграция с Медиатекой через `IPC_GETWND(4)`).
+
+---
+
+## 1. Входной плагин CUE Sheet (`in_cuesheet.dll`)
+
+### Возможности
+- **Полноценный парсер `.cue` (`src/cue_parser.cpp`)**
+  - Кодировки: UTF-8 (с BOM и без), UTF-16 LE/BE и автоматический fallback на ANSI (`CP_ACP`, например Windows-1251 / Windows-1252).
+  - Поддержка однофайловых и многофайловых `.cue`, полей `TITLE`, `PERFORMER`, `SONGWRITER`, `CATALOG`, `ISRC`, `PREGAP`, `POSTGAP`, `INDEX 00`/`01`, `REM GENRE`/`DATE`/`DISCID`/`COMMENT`/`DISCNUMBER`/`TOTALDISCS`/`ALBUMARTIST`/`REPLAYGAIN_*`, пропуск не-AUDIO дорожек.
+  - Умный поиск исходного аудиофайла (корректная обработка двойных пробелов в именах и автоматическая подстановка `.flac`/`.wv`/`.ape`/`.mp3` и др., если в `.cue` указан `.wav`).
+- **Нативное посэмпловое декодирование WavPack (`src/wv_decoder.cpp` + `third_party/wavpack/`)**
+  - Статически слинкованная **libwavpack 5.8.1** с Unicode-чтением (`CreateFileW`), точной перемоткой `WavpackSeekSample64`, чистым PCM-выводом (в обход soft-clipper и джиттера перемотки `in_wv.dll`), поддержкой lossless, hybrid (`.wvc`), 32-bit float и DSD/PCM (x86 и x64).
+- **Посэмпловое декодирование FLAC (`src/flac_decoder.cpp`)**
+  - Прямое использование штатной `libflac.dll` из WACUP для точных границ треков и перемотки (16-bit и 24-bit PCM).
+- **Посэмпловое декодирование MP3/MP2/MP1 (`src/mp3_decoder.cpp`)**
+  - Прямое использование штатной `mpg123.dll` из WACUP (x86 и x64) с Unicode `CreateFileW`, поддержкой LAME gapless и полным сканированием таблицы фреймов (`mpg123_scan`) для точных границ треков на CBR/ABR/VBR-образах.
+- **Посэмпловое декодирование Ogg Vorbis (`src/ogg_decoder.cpp`)**
+  - Прямое использование штатной `libvorbis.dll` из WACUP (x86 и x64) с Unicode-колбэками (`ov_open_callbacks`) и точной перемоткой `ov_pcm_seek`.
+- **Посэмпловое декодирование Ogg Opus (`src/opus_decoder.cpp`)**
+  - Прямое использование штатной `libopus.dll` из WACUP (x86 и x64) с полным разбором RFC 7845 (`OggS` / `OpusHead` / `OpusTags`), `pre_skip` и EOS-обрезкой, `output_gain`, бинарным поиском страниц `OggS` с pre-roll 80 мс и поддержкой multistream (>2 каналов).
+- **Посэмпловое декодирование PCM/IEEE-float WAV (`src/wav_decoder.cpp`)**
+  - Прямое декодирование без внешних зависимостей и мгновенная (`< 1 мс`) посэмпловая перемотка для 8/16/24/32-bit PCM, 32/64-bit IEEE float, `WAVE_FORMAT_EXTENSIBLE` и RF64 (x86 и x64) с fallback на `in_wave.dll` для сжатых WAV-кодеков.
+- **Посэмпловое декодирование TTA1 / True Audio (`src/tta_decoder.cpp`)**
+  - Встроенный декодер TTA1 без внешних зависимостей (8/16/24-bit, моно/стерео/многоканал, пропуск ID3v2, проверка CRC-32) с использованием seek-таблицы кадров TTA1 (x86 и x64).
+- **Посэмпловое декодирование TAK (`src/tak_decoder.cpp`)**
+  - Динамическая загрузка официальной `tak_deco_lib.dll` Томаса Бекера (x86 и x64, лежит в `build\{x86,x64}\tak_deco_lib.dll` и автоматически копируется рядом с `in_cuesheet.dll` скриптами `install.bat` / `install.ps1`).
+- **Нативное декодирование WMA (`src/wma_decoder.cpp`) и универсальный fallback (`src/wacup_decoder.cpp`)**
+  - Остальные форматы (`.ape`, `.m4a`/`.mp4` AAC и ALAC, `.mpc`, `.shn`, `.dsf`/`.dsd` и др.) делегируются загруженным `in_*.dll` WACUP через `winampGetExtendedRead_*`.
+- **Авторазворачивание плейлиста и кросс-форматная дедупликация (`src/playlist_hook.cpp`)**
+  - Открытие или перетаскивание `.cue` автоматически разворачивает его в виртуальные треки `<path>.cue#NN.cue` (с сохранением обратной совместимости со старыми плейлистами формата `cue://NN|<path>`).
+  - При перетаскивании папки с `.cue` и исходным образом убирает дублирующий целый аудиофайл, а при повторном добавлении того же альбома в другом формате заменяет старые треки в плейлисте без дублей.
+- **Интеграция с Медиатекой и синхронизация альбомов (`src/ml_integration.cpp`, `src/album_sync.h`)**
+  - **Медиатека -> Плейлисты (`ml_playlists`)**: импорт `.cue` как управляемых UTF-8 плейлистов `.m3u8`.
+  - **Медиатека -> Локальная медиатека -> Аудио (`ml_ll`)**: добавление треков `.cue` с полными метаданными в `library.dat` и удаление дублей целых образов.
+  - **Кросс-форматная дедупликация одиночных файлов и автосинхронизация Playlist Editor**: автоматически убирает дубли одного и того же трека/альбома в разных форматах (например, FLAC/MP3/WAV), оставляя последнюю воспроизведённую версию, подстраховывает пропуски автодобавления `ml_ll` при включённом `autoaddplays` и синхронизирует окно *Playlist Editor* со всеми уникальными треками альбома без прерывания воспроизведения (обе функции настраиваются в окне *Configure*).
+- **Бесшовное (gapless) воспроизведение и ExtendedRead (`src/in_cuesheet.cpp`, `src/dialogs.cpp`)**
+  - Истинный посэмпловый gapless-переход между смежными треками одного образа (без переоткрытия декодера, seek и сброса `outMod`).
+  - Экспорт `winampGetExtendedFileInfoW`, `winampGetExtendedRead_openW` / `openW_float`, окно настроек (*Configure*) и диалог информации о треке (`Alt+3`).
+
+### Установка `in_cuesheet.dll`
+
+Запустите `.\install.bat` (или `.\install.ps1 -Arch auto|x86|x64|both`):
+- WACUP 32-bit: `build\x86\in_cuesheet.dll` (+ `tak_deco_lib.dll`) -> `C:\Program Files (x86)\WACUP\Plugins\`
+- WACUP 64-bit: `build\x64\in_cuesheet.dll` (+ `tak_deco_lib.dll`) -> `C:\Program Files\WACUP\Plugins\`
+
+> Примечание: в **портативном режиме** (`portable=1`) включите **Preferences -> Advanced -> Portable Mode -> Allow 3rd party plug-ins**.
+
+---
+
+## 2. SQLite-прослойка для NDE (`nde.dll`)
+
+Заменяет штатный файловый движок NDE (`nde.dll`) на встроенный **SQLite 3.54.1** (`nde_sqlite/` + `third_party/sqlite/`):
+
+- **Полная совместимость по ABI**: все 75 ординалов WACUP и 19 именованных экспортов, общая куча `winamp.dll` для `ndestring` / `itemRecordW` (`@181..@183`), без внешних runtime-DLL.
+- **Полный движок NDE-запросов**: компиляция выражений NDE (`AND`/`OR`/`&`/`|`, `NOT`/`!`, `=`/`!=`/`<`/`<=`/`>`/`>=`, `HAS`/`NOTHAS`/`BEGINS`/`ENDS`/`LIKE`/`BEGINSLIKE`, `ISEMPTY`/`ISNOTEMPTY`, `extension`, `$year`, `MM:SS`, относительные и абсолютные даты `[...]`) в параметризованный SQL с покрывающими B-tree индексами (`COLLATE NOCASE`) и полным Unicode-сворачиванием регистра (`NDE_NOCASE`).
+- **Стандартный формат SQLite 3**: каждый `.dat`-файл (`library.dat`, `history.dat` и др.) — это обычная база SQLite 3 в режиме WAL с таблицами `nde_columns`, `nde_indexes`, `nde_records` и читаемым SQL-представлением `nde_view`, которую можно открыть в DB Browser for SQLite, `sqlite3` или Python (`PRAGMA integrity_check = ok`).
+- **Автоматическая миграция и резервные копии**: при первом открытии существующей базы NDE v1 (`NDETABLE`) или сжатой WACUP v2 (`NDETBLv2`) исходники автоматически сохраняются рядом как `*.nde_bak`, а все колонки, индексы и записи переносятся в SQLite.
+- **Опциональное логирование**: переменная окружения `WACUP_NDE_LOG=<путь>` включает лог открытия баз, миграций и SQL-ошибок.
+
+### Установка и откат `nde.dll`
+
+Полностью закройте WACUP, затем выполните:
+```powershell
+.\install_nde.bat            # Сохраняет штатную nde.dll -> nde.orig.dll и ставит SQLite nde.dll
+.\install_nde.bat -Restore   # Возвращает штатную nde.dll из nde.orig.dll
+```
+
+> **После обновления WACUP:** установщик WACUP перезаписывает `nde.dll` штатной версией. Если ваши базы `library.dat` / `history.dat` уже переведены в формат SQLite, обязательно повторно запустите `.\install_nde.bat` **до** запуска обновлённого WACUP.
+
+---
+
+## 3. Загрузчик сторонних x64-плагинов для WACUP (`gen_bigclock2.dll`)
+
+Позволяет загружать **нативные 64-битные сторонние плагины** (`in_*.dll`, `gen_*.dll`, `out_*.dll`, `ml_*.dll`) в 64-битных сборках WACUP без модификации и патчинга `wacup.exe` или `Winamp.dll` (`dsp_*.dll` и `vis_*.dll` WACUP уже сканирует самостоятельно):
+
+- **Слот запуска без патчинга**: устанавливается как `Plugins\gen_bigclock2.dll` — встроенный необязательный слот General Purpose в `Winamp.dll` x64, который WACUP загружает автоматически при старте (и автоматически пропускает в Безопасном режиме / Safe Mode).
+- **Устойчивый к обновлениям динамический поиск (`x64_loader/pe_inspector.h`)**: находит 4 внутренних загрузчика `Winamp.dll` (`LoadSingleInputPlugin`, `LoadSingleGenPlugin`, `LoadSingleOutPlugin`, `LoadSingleMlPlugin`) и `GetInModulesVector` динамически в памяти через анализ PE-секций `.rdata`/`.text`/`.pdata` — без захардкоженных RVA-смещений.
+- **Безопасная проверка PE32+ до загрузки**: проверяет каждый DLL-файл в режиме только чтения до вызова `LoadLibrary` — корректно пропускает штатные DLL WACUP, 32-битные x86-плагины (без всплывающих окон с ошибками), вспомогательные библиотеки без экспортов Winamp и повреждённые файлы.
+- **Полная регистрация типов файлов (`x64_loader/x64_plugin_loader.cpp`)**:
+  - Автоматически конвертирует классическую узкую ANSI-строку `In_Module::FileExtensions` в UTF-16LE (который WACUP x64 требует в *Open file(s)*, `IPC_GET_EXTLISTW`, сканировании папок, drag-and-drop и *Preferences -> File Types*).
+  - Перемещает загруженные сторонние входные плагины в начало `in_modules`, чтобы их форматы отображались и в **All supported types**, и в выпадающем списке форматов диалога **Open file(s)**.
+- **Встроенный интерфейс настройки**: откройте **Preferences -> Plug-ins -> General Purpose -> x64 3rd-Party Plug-in Loader -> Configure**, чтобы включать/отключать категории, просматривать найденные DLL и зарегистрированные типы файлов, отключать отдельные плагины или нажать **Scan & Load Now** для подгрузки новых x64-плагинов без перезапуска WACUP.
+
+### Установка и удаление `gen_bigclock2.dll`
+
+Полностью закройте WACUP, затем выполните:
+```powershell
+.\install_x64_loader.bat            # Устанавливает build\x64\gen_bigclock2.dll -> C:\Program Files\WACUP\Plugins\
+.\install_x64_loader.bat -Uninstall # Удаляет gen_bigclock2.dll
+```
+
+> **Примечание:** 32-битные (x86) плагины физически не могут работать в 64-битном процессе и безопасно пропускаются. В **портативном режиме** (`portable=1` в `paths.ini`) задайте `no_plugins=0` в секции `[Winamp]` файла `winamp.ini` (обычная установка в `C:\Program Files\WACUP` работает «из коробки»). После обновления 64-битного WACUP установщик может перезаписать существующий `Plugins\gen_bigclock2.dll` штатной копией `gen_bigclock.dll` — просто запустите `.\install_x64_loader.bat` ещё раз (динамический поиск адресов автоматически подстроится под новый `Winamp.dll`).
+
+---
+
+## Сборка и тестирование
+
+Укажите `WACUP_TOOLCHAIN_DIR` (либо передайте `-GxxX86Path` / `-GxxX64Path` на `g++.exe` из MinGW/w64devkit):
+
+```powershell
+# Сборка CUE Sheet плагина (x86 и x64) + модульные/живые тесты
+.\build.ps1 -Arch all
+
+# Сборка SQLite NDE-прослойки (x86 и x64) + автономный набор тестов NDE
+.\build_nde.ps1 -Arch all
+
+# Сборка загрузчика сторонних x64-плагинов + модульные тесты
+.\build_x64_loader.ps1
+```
+
+Результаты сборки:
+- `build\{x86,x64}\in_cuesheet.dll`, `tak_deco_lib.dll`, `test_cuesheet.exe`, `test_live_wacup.exe`
+- `build\{x86,x64}\nde.dll`, `test_nde_sqlite.exe`
+- `build\x64\gen_bigclock2.dll`, `test_x64_loader.exe`
