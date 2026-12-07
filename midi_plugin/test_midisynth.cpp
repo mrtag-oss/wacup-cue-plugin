@@ -317,17 +317,30 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(seek_peak > 0.02, "Audible audio after SeekMs(1000)");
     synth.Close();
 
-    printf("[Test 4] WinMM MIDI Out Device Enumeration...\n");
+    printf("[Test 4] WinMM MIDI Out Device Enumeration & Filename Track Inference...\n");
     auto devs = EnumerateMidiOutDevices();
     printf("  Found %zu WinMM MIDI Out entries (first='%ls')\n",
            devs.size(), devs.empty() ? L"" : devs[0].name.c_str());
     CHECK(!devs.empty() && devs[0].id == MIDI_MAPPER, "MIDI_MAPPER present");
 
+    CHECK(InferTrackNumberFromFilename(L"C:\\Doom\\level1.mid") == 1, "Infer level1.mid -> 1");
+    CHECK(InferTrackNumberFromFilename(L"C:\\Doom\\level2.mid") == 2, "Infer level2.mid -> 2");
+    CHECK(InferTrackNumberFromFilename(L"C:\\Doom\\level10.mid") == 10, "Infer level10.mid -> 10");
+    CHECK(InferTrackNumberFromFilename(L"01 - Opening.mid") == 1, "Infer 01 - Opening.mid -> 1");
+    CHECK(InferTrackNumberFromFilename(L"03.Boss.mid") == 3, "Infer 03.Boss.mid -> 3");
+    CHECK(InferTrackNumberFromFilename(L"d_e1m2.mid") == 12, "Infer d_e1m2.mid -> 12");
+    CHECK(InferTrackNumberFromFilename(L"e2m1.mid") == 21, "Infer e2m1.mid -> 21");
+    CHECK(InferTrackNumberFromFilename(L"Doom 1993.mid") == 0, "Reject 4-digit year suffix");
+    CHECK(InferTrackNumberFromFilename(L"2026 - Song.mid") == 0, "Reject 4-digit year prefix");
+    CHECK(InferTrackNumberFromFilename(L"alpha.mid") == 0, "Non-numbered alpha.mid -> 0");
+    CHECK(NaturalCompareNoCaseW(L"level2.mid", L"level10.mid") < 0, "Natural order level2 < level10");
+    CHECK(NaturalCompareNoCaseW(L"level1.mid", L"level2.mid") < 0, "Natural order level1 < level2");
+
     if (argc >= 2) {
         printf("[Test 5] Live DLL ABI & Export Verification (%ls)...\n", argv[1]);
         wchar_t tmp_dir[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, tmp_dir);
-        std::wstring test_mid = std::wstring(tmp_dir) + L"wacup_test_midisynth.mid";
+        std::wstring test_mid = std::wstring(tmp_dir) + L"wacup_test_level2.mid";
         CHECK(WriteBytes(test_mid, smf), "Write temp .mid file");
 
         HMODULE hm = LoadLibraryW(argv[1]);
@@ -401,6 +414,8 @@ int wmain(int argc, wchar_t** argv) {
                       "ExtendedFileInfoW length");
                 CHECK(pExtInfo(test_mid.c_str(), "type", val, 256) == 1 && wcscmp(val, L"0") == 0,
                       "ExtendedFileInfoW type=0");
+                CHECK(pExtInfo(test_mid.c_str(), "track", val, 256) == 1 && wcscmp(val, L"2") == 0,
+                      "ExtendedFileInfoW track=2 (inferred from level2)");
 
                 // ExtendedRead 16-bit PCM + seek
                 int sz = 0, bps = 0, nch = 0, sr = 0;

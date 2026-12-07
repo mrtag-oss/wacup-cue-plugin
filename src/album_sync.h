@@ -266,6 +266,39 @@ inline StandaloneDedupResult FindDuplicateStandaloneTracksToRemove(const std::ve
     return res;
 }
 
+inline int NaturalCompareW(const std::wstring& a, const std::wstring& b) {
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        bool da = (a[i] >= L'0' && a[i] <= L'9');
+        bool db = (b[j] >= L'0' && b[j] <= L'9');
+        if (da && db) {
+            size_t i0 = i, j0 = j;
+            while (i < a.size() && a[i] == L'0') ++i;
+            while (j < b.size() && b[j] == L'0') ++j;
+            size_t i1 = i, j1 = j;
+            while (i < a.size() && a[i] >= L'0' && a[i] <= L'9') ++i;
+            while (j < b.size() && b[j] >= L'0' && b[j] <= L'9') ++j;
+            size_t len_a = i - i1;
+            size_t len_b = j - j1;
+            if (len_a != len_b) return (len_a < len_b) ? -1 : 1;
+            for (size_t k = 0; k < len_a; ++k) {
+                if (a[i1 + k] != b[j1 + k]) return (a[i1 + k] < b[j1 + k]) ? -1 : 1;
+            }
+            // Equal numeric value: shorter leading-zero run first for strict weak ordering
+            size_t full_a = i - i0;
+            size_t full_b = j - j0;
+            if (full_a != full_b) return (full_a < full_b) ? -1 : 1;
+        } else {
+            if (a[i] != b[j]) return (a[i] < b[j]) ? -1 : 1;
+            ++i;
+            ++j;
+        }
+    }
+    if (i < a.size()) return 1;
+    if (j < b.size()) return -1;
+    return 0;
+}
+
 inline std::vector<LibraryTrackMeta> CollectSortedAlbumTracks(const std::vector<LibraryTrackMeta>& records,
                                                               const LibraryTrackMeta& anchor,
                                                               const std::unordered_set<std::wstring>& excluded_norms) {
@@ -301,9 +334,10 @@ inline std::vector<LibraryTrackMeta> CollectSortedAlbumTracks(const std::vector<
 
         std::wstring na = NormalizeMetaForCompare(a.title);
         std::wstring nb = NormalizeMetaForCompare(b.title);
-        if (na != nb) return na < nb;
+        int ncmp = NaturalCompareW(na, nb);
+        if (ncmp != 0) return ncmp < 0;
 
-        return a.filename_norm < b.filename_norm;
+        return NaturalCompareW(a.filename_norm, b.filename_norm) < 0;
     });
     return out;
 }

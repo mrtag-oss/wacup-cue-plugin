@@ -1182,6 +1182,14 @@ bool AddCueTracksToLocalLibrary(const CueSheet& sheet) {
         rec.disc = disc_num;
         rec.discs = total_discs;
         rec.bpm = -1;
+#ifdef _WIN64
+        rec.samplerate = -1;
+        rec.wacup_item_id = -1;
+        rec.ispodcast = 0;
+        rec.lossless = 0;
+        rec.hasartwork = 0;
+        rec.dateadded = -1;
+#endif
         rec.extended_info = nullptr;
         rec.category = nullptr;
 

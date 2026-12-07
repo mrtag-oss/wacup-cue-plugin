@@ -54,6 +54,14 @@ struct MidiSong {
 // Returns true if extension is a supported MIDI extension (.mid, .midi, .rmi, .rmid, .kar, .smf).
 bool IsMidiExtension(const std::wstring& path);
 
+// Best-effort positive track number (1..999) inferred from a MIDI filename
+// (e.g. "level1.mid" -> 1, "02 - Battle.mid" -> 2, "d_e1m2.mid" -> 12; rejects 4-digit years).
+// Returns 0 if no track number can be inferred.
+int InferTrackNumberFromFilename(const std::wstring& path);
+
+// Case-insensitive natural numeric string comparison ("level2" < "level10").
+int NaturalCompareNoCaseW(const std::wstring& a, const std::wstring& b);
+
 // Quick magic header check (MThd or RIFF....RMID).
 bool IsMidiBuffer(const uint8_t* data, size_t size);
 

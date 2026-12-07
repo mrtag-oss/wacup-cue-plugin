@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -253,22 +254,45 @@ struct PlaybackState {
 PlaybackState g_play;
 std::mutex g_meta_mtx;
 
-// ---- Deferred Media Library auto-add for queued MIDI playlist tracks ----
+// ---- Deferred Media Library auto-add & track-number backfill for MIDI tracks ----
 
 constexpr UINT WM_APP_SYNC_MIDI_ML = WM_APP + 0x51;
 constexpr UINT_PTR kTimerMlSync = 0x4D494449;
+constexpr UINT_PTR kTimerMlBackfill = 0x4D49444A;
 constexpr wchar_t kMlHelperClass[] = L"WacupMidiMlHelperWnd";
 
 HWND g_ml_helper_hwnd = nullptr;
 ATOM g_ml_helper_atom = 0;
 LRESULT g_ipc_lib_get_wnd = 0;
 int g_ml_sync_retries = 0;
+int g_ml_backfill_retries = 0;
 
 std::wstring NormalizeLocalPathKey(const std::wstring& p) {
     std::wstring out = p;
     for (wchar_t& ch : out) {
         if (ch == L'/') ch = L'\\';
     }
+    if (!out.empty()) {
+        CharLowerBuffW(&out[0], static_cast<DWORD>(out.size()));
+    }
+    return out;
+}
+
+std::wstring ParentDirKey(const std::wstring& p) {
+    std::wstring key = NormalizeLocalPathKey(p);
+    auto sl = key.find_last_of(L'\\');
+    if (sl != std::wstring::npos) key.resize(sl);
+    return key;
+}
+
+std::wstring TrimLowerW(const wchar_t* s) {
+    if (!s || !s[0]) return L"";
+    std::wstring out(s);
+    size_t a = 0;
+    while (a < out.size() && (out[a] == L' ' || out[a] == L'\t')) ++a;
+    size_t b = out.size();
+    while (b > a && (out[b - 1] == L' ' || out[b - 1] == L'\t')) --b;
+    out = out.substr(a, b - a);
     if (!out.empty()) {
         CharLowerBuffW(&out[0], static_cast<DWORD>(out.size()));
     }
@@ -303,18 +327,133 @@ void RefreshMediaLibraryViews(HWND hwnd_ml) {
     }
 }
 
-bool IsFileInLocalLibrary(HWND hwnd_ml, const std::wstring& path) {
+// Checks whether a file exists in Local Library (and optionally whether its track number is missing).
+// Uses ML_IPC_DB_RUNQUERYW rather than ML_IPC_DB_RUNQUERY_FILENAMEW to avoid WACUP x64 ml_ll.dll's
+// playing-item cache bug where allocRecordList resets results.Size to 0 for the currently playing file.
+bool IsFileInLocalLibrary(HWND hwnd_ml, const std::wstring& path, bool* out_missing_track = nullptr) {
+    if (out_missing_track) *out_missing_track = false;
     if (!hwnd_ml || path.empty()) return false;
+
+    if (path.find(L'"') == std::wstring::npos) {
+        std::wstring qstr = L"filename=\"" + path + L"\"";
+        mlQueryStructW q = {};
+        q.query = &qstr[0];
+        q.max_results = 1;
+        SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_RUNQUERYW);
+        bool found = (q.results.Items != nullptr && q.results.Size > 0);
+        if (found && out_missing_track) {
+            *out_missing_track = (q.results.Items[0].track <= 0);
+        }
+        if (q.results.Items) {
+            SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_FREEQUERYRESULTSW);
+        }
+        return found;
+    }
+
     std::wstring query_buf = path;
     mlQueryStructW q = {};
     q.query = &query_buf[0];
     q.max_results = 1;
     SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_RUNQUERY_FILENAMEW);
-    bool found = (q.results.Size > 0);
+    bool found = (q.results.Items != nullptr && (q.results.Size > 0 || q.results.Alloc > 0));
+    if (found && out_missing_track && q.results.Size > 0) {
+        *out_missing_track = (q.results.Items[0].track <= 0);
+    }
     if (q.results.Items) {
         SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_FREEQUERYRESULTSW);
     }
     return found;
+}
+
+// Backfills missing trackno values for Local Library MIDI entries so ml_ll.dll's unstable
+// shortsort/qsort_s never swaps or scrambles tracks on album switch or double-click.
+bool BackfillMissingMidiTrackNumbers(HWND hwnd_ml) {
+    if (!hwnd_ml || !IsWindow(hwnd_ml)) return false;
+
+    wchar_t qstr[] =
+        L"(trackno ISEMPTY)&((filename ENDS \".mid\")|(filename ENDS \".midi\")|"
+        L"(filename ENDS \".rmi\")|(filename ENDS \".rmid\")|"
+        L"(filename ENDS \".kar\")|(filename ENDS \".smf\"))";
+    mlQueryStructW q = {};
+    q.query = qstr;
+    q.max_results = 0;
+    SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_RUNQUERYW);
+    if (!q.results.Items || q.results.Size <= 0) {
+        if (q.results.Items) {
+            SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_FREEQUERYRESULTSW);
+        }
+        return true;
+    }
+
+    // Group trackless MIDI items by album (or parent folder if album is empty)
+    std::unordered_map<std::wstring, std::vector<int>> groups;
+    for (int i = 0; i < q.results.Size; ++i) {
+        const itemRecordW& rec = q.results.Items[i];
+        if (!rec.filename || !rec.filename[0] || !IsMidiExtension(rec.filename)) continue;
+        if (rec.track > 0) continue;
+        std::wstring gkey = TrimLowerW(rec.album);
+        if (gkey.empty()) gkey = ParentDirKey(rec.filename);
+        groups[gkey].push_back(i);
+    }
+
+    int updated = 0;
+    for (auto& kv : groups) {
+        auto& idxs = kv.second;
+        std::unordered_map<int, int> assigned;
+        std::unordered_set<int> used_nums;
+        std::vector<int> unnumbered;
+
+        // Pass 1: Infer track number directly from filename (e.g. level1.mid -> 1, 02 - Boss.mid -> 2)
+        for (int idx : idxs) {
+            const itemRecordW& rec = q.results.Items[idx];
+            int inferred = InferTrackNumberFromFilename(rec.filename);
+            if (inferred > 0) {
+                assigned[idx] = inferred;
+                used_nums.insert(inferred);
+            } else {
+                unnumbered.push_back(idx);
+            }
+        }
+
+        // Pass 2: For multi-track albums with non-numbered MIDI filenames (e.g. alpha.mid, beta.mid),
+        // assign deterministic sequential track numbers in natural filename order so ml_ll never swaps them.
+        if (!unnumbered.empty() && idxs.size() >= 2) {
+            std::sort(unnumbered.begin(), unnumbered.end(), [&](int a, int b) {
+                const wchar_t* fa = q.results.Items[a].filename;
+                const wchar_t* fb = q.results.Items[b].filename;
+                return NaturalCompareNoCaseW(fa ? fa : L"", fb ? fb : L"") < 0;
+            });
+            int next_num = 1;
+            for (int idx : unnumbered) {
+                while (used_nums.count(next_num) > 0) ++next_num;
+                assigned[idx] = next_num;
+                used_nums.insert(next_num);
+                ++next_num;
+            }
+        }
+
+        for (int idx : idxs) {
+            auto it = assigned.find(idx);
+            if (it == assigned.end() || it->second <= 0) continue;
+            itemRecordW& rec = q.results.Items[idx];
+            rec.track = it->second;
+            LRESULT res = SendMessageW(hwnd_ml, WM_ML_IPC,
+                                       reinterpret_cast<WPARAM>(&rec),
+                                       ML_IPC_DB_UPDATEITEMW);
+            if (res == 1) {
+                ++updated;
+            }
+        }
+    }
+
+    SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_FREEQUERYRESULTSW);
+
+    if (updated > 0) {
+        SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_DB_SYNCDB);
+        RefreshMediaLibraryViews(hwnd_ml);
+        MidiLog(L"BackfillMissingMidiTrackNumbers: set trackno for %d MIDI tracks in Local Library", updated);
+    }
+    return true;
 }
 
 bool RunAutoAddPlaylistMidisToMediaLibrary() {
@@ -355,8 +494,13 @@ bool RunAutoAddPlaylistMidisToMediaLibrary() {
     if (midi_files.empty()) return true;
 
     int added = 0;
+    bool need_backfill = false;
     for (const auto& f : midi_files) {
-        if (IsFileInLocalLibrary(hwnd_ml, f)) continue;
+        bool missing_trk = false;
+        if (IsFileInLocalLibrary(hwnd_ml, f, &missing_trk)) {
+            if (missing_trk) need_backfill = true;
+            continue;
+        }
         std::wstring mutable_path = f;
         LMDB_FILE_ADD_INFOW add_info = {};
         add_info.fileName = &mutable_path[0];
@@ -367,6 +511,9 @@ bool RunAutoAddPlaylistMidisToMediaLibrary() {
                                    ML_IPC_DB_ADDORUPDATEFILEW);
         if (res == 1) {
             ++added;
+            if (InferTrackNumberFromFilename(f) <= 0) {
+                need_backfill = true;
+            }
         }
     }
 
@@ -375,6 +522,9 @@ bool RunAutoAddPlaylistMidisToMediaLibrary() {
         RefreshMediaLibraryViews(hwnd_ml);
         MidiLog(L"AutoAddPlaylistMidisToMediaLibrary: added %d/%zu MIDI tracks to Local Library",
                 added, midi_files.size());
+    }
+    if (need_backfill) {
+        BackfillMissingMidiTrackNumbers(hwnd_ml);
     }
     return true;
 }
@@ -393,6 +543,17 @@ LRESULT CALLBACK MlHelperWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         return 0;
     }
+    if (msg == WM_TIMER && wParam == kTimerMlBackfill) {
+        KillTimer(hwnd, kTimerMlBackfill);
+        HWND hwnd_ml = GetMediaLibraryHwnd();
+        if (hwnd_ml) {
+            BackfillMissingMidiTrackNumbers(hwnd_ml);
+        } else if (g_ml_backfill_retries < 12) {
+            ++g_ml_backfill_retries;
+            SetTimer(hwnd, kTimerMlBackfill, 500, nullptr);
+        }
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
@@ -406,11 +567,16 @@ void InitMlHelperWindow() {
     g_ml_helper_atom = RegisterClassW(&wc);
     g_ml_helper_hwnd = CreateWindowExW(0, kMlHelperClass, L"", 0, 0, 0, 0, 0,
                                        HWND_MESSAGE, nullptr, hi, nullptr);
+    if (g_ml_helper_hwnd) {
+        g_ml_backfill_retries = 0;
+        SetTimer(g_ml_helper_hwnd, kTimerMlBackfill, 500, nullptr);
+    }
 }
 
 void ShutdownMlHelperWindow() {
     if (g_ml_helper_hwnd && IsWindow(g_ml_helper_hwnd)) {
         KillTimer(g_ml_helper_hwnd, kTimerMlSync);
+        KillTimer(g_ml_helper_hwnd, kTimerMlBackfill);
         DestroyWindow(g_ml_helper_hwnd);
     }
     g_ml_helper_hwnd = nullptr;
@@ -1059,6 +1225,17 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
     if (_stricmp(data, "comment") == 0) return set_nonempty(info.comment);
     if (_stricmp(data, "genre") == 0) return set_nonempty(info.genre);
     if (_stricmp(data, "year") == 0) return set_nonempty(info.year);
+
+    if (_stricmp(data, "track") == 0 || _stricmp(data, "tracknumber") == 0) {
+        int trk = midisynth::InferTrackNumberFromFilename(fn);
+        if (trk > 0) {
+            wchar_t tbuf[32];
+            wsprintfW(tbuf, L"%d", trk);
+            midisynth::CopyWideSafe(dest, destlen, tbuf);
+            return 1;
+        }
+        return 0;
+    }
 
     if (_stricmp(data, "length") == 0) {
         wchar_t buf[32];

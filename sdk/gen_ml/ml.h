@@ -629,6 +629,22 @@ typedef struct
 	__time64_t filetime; // last known file time of file, in standard time_t format
 	int filesize; // last known file size, in kilobytes.
 	int bitrate; // file bitrate, in kbps
+#ifdef _WIN64
+	// WACUP x64 ml_ll.dll reorders fields after bitrate (+0x8C) and packs 4 single-byte flags at +0xB4..+0xB7,
+	// giving sizeof(itemRecordW) == 0xC0 (192 bytes). Verified against WACUP x64 ml_ll.dll column mappers & UPDATEITEMW.
+	int disc; // disc number (+0x90)
+	int discs; // number of discs (+0x94)
+	int bpm; // (+0x98)
+	int samplerate; // (+0x9C)
+	extendedInfoW *extended_info; // (+0xA0)
+	wchar_t *category; // (+0xA8)
+	int wacup_item_id; // uid (+0xB0)
+	unsigned char type; // 0 for audio, 1 for video (+0xB4)
+	unsigned char ispodcast; // (+0xB5)
+	unsigned char lossless; // (+0xB6)
+	unsigned char hasartwork; // (+0xB7)
+	__time64_t dateadded; // (+0xB8)
+#else
 	int type; // 0 for audio, 1 for video
 	int disc; // disc number
 	int discs; // number of discs
@@ -642,17 +658,27 @@ typedef struct
 	// by ML_IPC_DB*.
 	// 
 	wchar_t *category; // 5.61+: we were able to sneak this in because of padding.  it'll be zero on older versions because the structs get memset
-#ifdef _WIN64
-	// WACUP x64 ml_ll.dll appends 16 bytes (+0xB0..+0xBF), giving sizeof(itemRecordW) == 0xC0 (192 bytes)
-	int wacup_item_id;
-	unsigned char wacup_item_flags[4];
-	int64_t wacup_item_extra;
 #endif
 } itemRecordW;
 
-#if defined(_WIN64) && defined(__cplusplus) && (__cplusplus >= 201103L)
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+#ifdef _WIN64
+static_assert(offsetof(itemRecordW, disc) == 0x90, "x64 itemRecordW::disc offset");
+static_assert(offsetof(itemRecordW, discs) == 0x94, "x64 itemRecordW::discs offset");
+static_assert(offsetof(itemRecordW, bpm) == 0x98, "x64 itemRecordW::bpm offset");
+static_assert(offsetof(itemRecordW, samplerate) == 0x9C, "x64 itemRecordW::samplerate offset");
+static_assert(offsetof(itemRecordW, extended_info) == 0xA0, "x64 itemRecordW::extended_info offset");
 static_assert(offsetof(itemRecordW, category) == 0xA8, "x64 itemRecordW::category offset");
+static_assert(offsetof(itemRecordW, wacup_item_id) == 0xB0, "x64 itemRecordW::wacup_item_id offset");
+static_assert(offsetof(itemRecordW, type) == 0xB4, "x64 itemRecordW::type offset");
+static_assert(offsetof(itemRecordW, dateadded) == 0xB8, "x64 itemRecordW::dateadded offset");
 static_assert(sizeof(itemRecordW) == 0xC0, "x64 itemRecordW size must be 0xC0 (192 bytes)");
+#else
+static_assert(offsetof(itemRecordW, type) == 0x68, "x86 itemRecordW::type offset");
+static_assert(offsetof(itemRecordW, disc) == 0x6C, "x86 itemRecordW::disc offset");
+static_assert(offsetof(itemRecordW, category) == 0x7C, "x86 itemRecordW::category offset");
+static_assert(sizeof(itemRecordW) == 0x80, "x86 itemRecordW size must be 0x80 (128 bytes)");
+#endif
 #endif
 
 typedef struct

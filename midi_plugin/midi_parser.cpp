@@ -523,6 +523,115 @@ bool IsMidiExtension(const std::wstring& path) {
            ext == L"rmid" || ext == L"kar" || ext == L"smf";
 }
 
+int InferTrackNumberFromFilename(const std::wstring& path) {
+    if (path.empty()) return 0;
+
+    auto sl = path.find_last_of(L"\\/");
+    std::wstring stem = (sl == std::wstring::npos) ? path : path.substr(sl + 1);
+    auto dot = stem.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) {
+        stem.resize(dot);
+    }
+
+    // Trim leading/trailing whitespace
+    size_t start = 0;
+    while (start < stem.size() && (stem[start] == L' ' || stem[start] == L'\t')) ++start;
+    size_t end = stem.size();
+    while (end > start && (stem[end - 1] == L' ' || stem[end - 1] == L'\t')) --end;
+    if (start >= end) return 0;
+    stem = stem.substr(start, end - start);
+
+    auto is_digit = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
+    auto is_sep = [](wchar_t c) {
+        return c == L' ' || c == L'-' || c == L'_' || c == L'.' || c == L')' || c == L']';
+    };
+    auto parse_1_to_999 = [&](size_t pos, size_t len) -> int {
+        if (len == 0 || len > 3) return 0;  // Rejects 4-digit years (1993, 2026, etc.)
+        int val = 0;
+        for (size_t i = 0; i < len; ++i) {
+            val = val * 10 + static_cast<int>(stem[pos + i] - L'0');
+        }
+        return (val >= 1 && val <= 999) ? val : 0;
+    };
+
+    // 1. Leading digits: whole stem ("01", "2") or followed by a separator ("01 - Intro", "02.Boss")
+    if (is_digit(stem[0])) {
+        size_t d = 0;
+        while (d < stem.size() && is_digit(stem[d])) ++d;
+        if (d == stem.size() || is_sep(stem[d])) {
+            int v = parse_1_to_999(0, d);
+            if (v > 0) return v;
+        }
+    }
+
+    // 2. Classic game episode+map token: e<1-9>m<1-9> (e.g. "e1m1", "d_e1m2", "E2M9 - Fortress")
+    for (size_t i = 0; i + 3 < stem.size(); ++i) {
+        wchar_t c0 = stem[i];
+        wchar_t c2 = stem[i + 2];
+        bool ok_before = (i == 0 || is_sep(stem[i - 1]));
+        bool ok_after = (i + 4 == stem.size() || is_sep(stem[i + 4]));
+        if (ok_before && ok_after &&
+            (c0 == L'e' || c0 == L'E') && (c2 == L'm' || c2 == L'M') &&
+            stem[i + 1] >= L'1' && stem[i + 1] <= L'9' &&
+            stem[i + 3] >= L'1' && stem[i + 3] <= L'9') {
+            int ep = static_cast<int>(stem[i + 1] - L'0');
+            int mp = static_cast<int>(stem[i + 3] - L'0');
+            return ep * 10 + mp;
+        }
+    }
+
+    // 3. Trailing 1..3 digits at end of stem ("level1", "level02", "Track 03", "Stage_12", "map05")
+    if (is_digit(stem.back())) {
+        size_t pos = stem.size();
+        while (pos > 0 && is_digit(stem[pos - 1])) --pos;
+        size_t dlen = stem.size() - pos;
+        if (pos > 0 && dlen >= 1 && dlen <= 3) {
+            int v = parse_1_to_999(pos, dlen);
+            if (v > 0) return v;
+        }
+    }
+
+    return 0;
+}
+
+int NaturalCompareNoCaseW(const std::wstring& a, const std::wstring& b) {
+    auto lower = [](wchar_t c) -> wchar_t {
+        if (c >= L'A' && c <= L'Z') return static_cast<wchar_t>(c - L'A' + L'a');
+        return c;
+    };
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        bool da = (a[i] >= L'0' && a[i] <= L'9');
+        bool db = (b[j] >= L'0' && b[j] <= L'9');
+        if (da && db) {
+            size_t i0 = i, j0 = j;
+            while (i < a.size() && a[i] == L'0') ++i;
+            while (j < b.size() && b[j] == L'0') ++j;
+            size_t i1 = i, j1 = j;
+            while (i < a.size() && a[i] >= L'0' && a[i] <= L'9') ++i;
+            while (j < b.size() && b[j] >= L'0' && b[j] <= L'9') ++j;
+            size_t len_a = i - i1;
+            size_t len_b = j - j1;
+            if (len_a != len_b) return (len_a < len_b) ? -1 : 1;
+            for (size_t k = 0; k < len_a; ++k) {
+                if (a[i1 + k] != b[j1 + k]) return (a[i1 + k] < b[j1 + k]) ? -1 : 1;
+            }
+            size_t full_a = i - i0;
+            size_t full_b = j - j0;
+            if (full_a != full_b) return (full_a < full_b) ? -1 : 1;
+        } else {
+            wchar_t ca = lower(a[i]);
+            wchar_t cb = lower(b[j]);
+            if (ca != cb) return (ca < cb) ? -1 : 1;
+            ++i;
+            ++j;
+        }
+    }
+    if (i < a.size()) return 1;
+    if (j < b.size()) return -1;
+    return 0;
+}
+
 bool IsMidiBuffer(const uint8_t* data, size_t size) {
     if (!data || size < 14) return false;
     if (std::memcmp(data, "MThd", 4) == 0) return true;
