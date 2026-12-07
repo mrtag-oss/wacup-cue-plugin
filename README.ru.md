@@ -1,4 +1,4 @@
-# WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`) и загрузчик сторонних x64-плагинов (`gen_bigclock2.dll`)
+# WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`), загрузчик x64-плагинов (`gen_bigclock2.dll`) и MIDI-синтезатор (`in_midisynth.dll`)
 
 [English](README.md) | **Русский**
 
@@ -6,6 +6,7 @@
 1. **`in_cuesheet.dll`** — полноценный входной плагин для `.cue`-образов со встроенными посэмпловыми декодерами (FLAC, WavPack, MP3, Ogg Vorbis, Opus, WAV, TTA1, TAK, WMA + универсальный fallback через штатные плагины WACUP), бесшовным (gapless) воспроизведением, автоматическим разворачиванием плейлиста, кросс-форматной дедупликацией одиночных треков, автосинхронизацией *Playlist Editor* и интеграцией с Медиатекой.
 2. **`nde.dll`** — drop-in замена штатного движка Nullsoft Database Engine (`nde.dll`) на базе **SQLite 3.54.1** с полной бинарной совместимостью по всем 75 ординалам, компилятором NDE-запросов и автоматической разовой миграцией существующих баз `.dat`/`.idx` (`NDETABLE` v1 / `NDETBLv2`).
 3. **`gen_bigclock2.dll` (x64)** — загрузчик **сторонних 64-битных плагинов** для x64-сборки WACUP без патчинга `wacup.exe` и `Winamp.dll`: загружает сторонние `in_*.dll`, `gen_*.dll`, `out_*.dll` и `ml_*.dll` и автоматически регистрирует типы файлов входных плагинов в диалоге *Open file(s)* и Медиатеке.
+4. **`in_midisynth.dll` (x86 и x64)** — отдельный гибридный MIDI-плагин для `.mid`, `.midi`, `.rmi`, `.rmid`, `.kar` и `.smf` со встроенным программным PCM-синтезатором **TinySoundFont** (любые банки `.sf2` или автоподхват штатного Windows `gm.dls` Roland GS + стерео-реверб), опциональным выводом через системный **Windows MIDI Out (`winmm.dll`)**, поддержкой `ExtendedRead` и нативными диалогами *Configure* / `Alt+3`.
 
 > Плагин назван `in_cuesheet.dll` (а не `in_cue.dll`), потому что WACUP по умолчанию отключает устаревшие `in_cue.dll` / `gen_cue.dll` в `profile.ini`.
 
@@ -108,6 +109,28 @@
 
 ---
 
+## 4. Отдельный MIDI-синтезатор (`in_midisynth.dll`)
+
+Нативный **x86** и **x64** входной MIDI-плагин (`midi_plugin/` + MIT-библиотека `third_party/tsf/tsf.h`), полностью независимый от `in_cuesheet.dll`:
+
+- **Поддерживаемые форматы (`midi_plugin/midi_parser.cpp`)**: Standard MIDI File (SMF 0/1/2: `.mid`, `.midi`, `.kar`, `.smf`) и RIFF MIDI (`.rmi`, `.rmid`) с многодорожечной картой темпов, SMPTE/PPQN-таймингом, SysEx (GM/GM2/GS/XG сброс и Master Volume), тегами RIFF `INFO` и метаданными Karaoke `@T` / Lyrics.
+- **Гибридный двухдвижковый синтез**:
+  - **Программный PCM-синтезатор (по умолчанию — `midi_plugin/synth_engine.cpp` + `midi_plugin/dls_loader.cpp`)**: рендерит стерео-PCM напрямую в выходной плагин WACUP (`outMod`), благодаря чему работают эквалайзер, громкость/баланс, DSP, *Waveform Seeker*, визуализации и *Format Converter*. Поддерживает любые `.sf2` SoundFont-банки, содержит встроенный конвертер **DLS → SF2** в памяти с автоматическим подхватом штатного Windows `gm.dls` (235 пресетов Roland GS + ударные) без дополнительной настройки, плюс отключаемый стерео-реверб и мягкий лимитер.
+  - **Системный Windows MIDI Out (`midi_plugin/winmm_midi.cpp`)**: опциональный вывод через `winmm.dll` напрямую в Microsoft MIDI Mapper, Microsoft GS Wavetable Synth, CoolSoft VirtualMIDISynth или любой внешний/виртуальный MIDI-порт с масштабированием громкости и точной паузой/перемоткой.
+- **Точная перемотка и `ExtendedRead` (`midi_plugin/in_midisynth.cpp`, `midi_plugin/midi_dialogs.cpp`)**: при перемотке проигрывает всю историю состояний (Program Change, Bank Select, CC, Pitch Bend, SysEx) до целевой точки; экспортирует `winampGetExtendedFileInfoW` и `winampGetExtendedRead_openW`/`openW_float` (всегда рендерит PCM, даже если для воспроизведения выбран WinMM); имеет нативные Win32-окна *Configure* и `Alt+3`.
+
+### Установка и удаление `in_midisynth.dll`
+
+Полностью закройте WACUP, затем выполните:
+```powershell
+.\install_midi.bat            # Ставит x86 и x64 in_midisynth.dll; отключает старый x86 in_midi.dll -> in_midi.dll.off
+.\install_midi.bat -Uninstall # Удаляет in_midisynth.dll и возвращает x86 in_midi.dll
+```
+
+> **Примечание:** в 64-битном WACUP должен быть установлен загрузчик `gen_bigclock2.dll` (`.\install_x64_loader.bat`), чтобы WACUP загружал сторонние x64-плагины и автоматически ставил `in_midisynth.dll` выше AdPlug (`in_addanotherplug.dll`).
+
+---
+
 ## Сборка и тестирование
 
 Укажите `WACUP_TOOLCHAIN_DIR` (либо передайте `-GxxX86Path` / `-GxxX64Path` на `g++.exe` из MinGW/w64devkit):
@@ -121,9 +144,13 @@
 
 # Сборка загрузчика сторонних x64-плагинов + модульные тесты
 .\build_x64_loader.ps1
+
+# Сборка отдельного MIDI-синтезатора (x86 и x64) + модульные/ABI-тесты
+.\build_midi.ps1 -Arch all
 ```
 
 Результаты сборки:
 - `build\{x86,x64}\in_cuesheet.dll`, `tak_deco_lib.dll`, `test_cuesheet.exe`, `test_live_wacup.exe`
 - `build\{x86,x64}\nde.dll`, `test_nde_sqlite.exe`
 - `build\x64\gen_bigclock2.dll`, `test_x64_loader.exe`
+- `build\{x86,x64}\in_midisynth.dll`, `test_midisynth.exe`

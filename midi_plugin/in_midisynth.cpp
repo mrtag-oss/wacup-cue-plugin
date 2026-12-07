@@ -1,0 +1,957 @@
+#define UNICODE_INPUT_PLUGIN
+
+#include "../sdk/Winamp/in2.h"
+#include "../sdk/Winamp/wa_ipc.h"
+
+#include "dls_loader.h"
+#include "midi_dialogs.h"
+#include "midi_parser.h"
+#include "midi_settings.h"
+#include "synth_engine.h"
+#include "winmm_midi.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace midisynth {
+
+namespace {
+
+HINSTANCE g_hinst = nullptr;
+
+// Optional file logging controlled strictly by WACUP_MIDI_LOG environment variable.
+void MidiLog(const wchar_t* fmt, ...) {
+    static std::once_flag s_once;
+    static std::wstring s_log_path;
+    static std::mutex s_log_mtx;
+    std::call_once(s_once, []() {
+        wchar_t buf[MAX_PATH * 2] = {};
+        DWORD n = GetEnvironmentVariableW(L"WACUP_MIDI_LOG", buf, _countof(buf));
+        if (n > 0 && n < _countof(buf)) s_log_path = buf;
+    });
+    if (s_log_path.empty()) return;
+
+    wchar_t msg[1024] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(msg, _countof(msg), _TRUNCATE, fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    wchar_t line[1200] = {};
+    _snwprintf_s(line, _countof(line), _TRUNCATE, L"[%02u:%02u:%02u.%03u] %ls\r\n",
+                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+
+    std::lock_guard<std::mutex> lock(s_log_mtx);
+    HANDLE h = CreateFileW(s_log_path.c_str(), FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        int u8len = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
+        if (u8len > 1) {
+            std::string u8(static_cast<size_t>(u8len - 1), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, line, -1, &u8[0], u8len, nullptr, nullptr);
+            DWORD wr = 0;
+            WriteFile(h, u8.data(), static_cast<DWORD>(u8.size()), &wr, nullptr);
+        }
+        CloseHandle(h);
+    }
+}
+
+void CopyWideSafe(wchar_t* dest, size_t destlen, const std::wstring& src) {
+    if (!dest || destlen == 0) return;
+    size_t n = std::min(src.size(), destlen - 1);
+    if (n > 0) std::wmemcpy(dest, src.data(), n);
+    dest[n] = L'\0';
+}
+
+std::wstring GetDllDirectory() {
+    wchar_t path[MAX_PATH * 2] = {};
+    if (g_hinst && GetModuleFileNameW(g_hinst, path, _countof(path)) > 0) {
+        std::wstring s(path);
+        auto pos = s.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) return s.substr(0, pos);
+    }
+    return L".";
+}
+
+// Forward declaration of g_mod
+extern In_Module g_mod;
+
+// ---- Settings persistence ----
+
+std::mutex g_settings_mtx;
+PluginSettings g_settings;
+bool g_settings_loaded = false;
+
+std::wstring ComputeIniPath() {
+    if (g_mod.hMainWindow && IsWindow(g_mod.hMainWindow)) {
+        const wchar_t* ini_dir = reinterpret_cast<const wchar_t*>(
+            SendMessageW(g_mod.hMainWindow, WM_WA_IPC, 0, IPC_GETINIDIRECTORYW));
+        if (ini_dir && ini_dir[0]) {
+            std::wstring p(ini_dir);
+            if (!p.empty() && p.back() != L'\\' && p.back() != L'/') p += L'\\';
+            p += L"Plugins";
+            CreateDirectoryW(p.c_str(), nullptr);
+            p += L"\\in_midisynth.ini";
+            return p;
+        }
+    }
+    return GetDllDirectory() + L"\\in_midisynth.ini";
+}
+
+void LoadSettingsLocked() {
+    std::wstring ini = ComputeIniPath();
+    const wchar_t* sec = L"in_midisynth";
+
+    int backend = GetPrivateProfileIntW(sec, L"output_mode", 0, ini.c_str());
+    g_settings.backend = (backend == 1) ? OutputBackend::SystemWinMm : OutputBackend::SoftwarePcm;
+
+    wchar_t buf[MAX_PATH * 2] = {};
+    GetPrivateProfileStringW(sec, L"soundbank_path", L"", buf, _countof(buf), ini.c_str());
+    g_settings.soundbank_path = buf;
+
+    int sr = GetPrivateProfileIntW(sec, L"sample_rate", 44100, ini.c_str());
+    g_settings.sample_rate = (sr == 48000 || sr == 96000) ? sr : 44100;
+
+    int poly = GetPrivateProfileIntW(sec, L"max_polyphony", 256, ini.c_str());
+    g_settings.max_polyphony = std::max(64, std::min(512, poly));
+
+    int gain = GetPrivateProfileIntW(sec, L"gain_tenths_db", 0, ini.c_str());
+    g_settings.gain_tenths_db = std::max(-120, std::min(120, gain));
+
+    g_settings.reverb_enabled = (GetPrivateProfileIntW(sec, L"reverb_enabled", 1, ini.c_str()) != 0);
+    int rev = GetPrivateProfileIntW(sec, L"reverb_wet_pct", 22, ini.c_str());
+    g_settings.reverb_wet_pct = std::max(0, std::min(60, rev));
+
+    g_settings.loop_playback = (GetPrivateProfileIntW(sec, L"loop_playback", 0, ini.c_str()) != 0);
+
+    int dev = GetPrivateProfileIntW(sec, L"winmm_device_id", -1, ini.c_str());
+    g_settings.winmm_device_id = (dev < 0) ? MIDI_MAPPER : static_cast<UINT>(dev);
+
+    buf[0] = L'\0';
+    GetPrivateProfileStringW(sec, L"winmm_device_name", L"", buf, _countof(buf), ini.c_str());
+    g_settings.winmm_device_name = buf;
+
+    g_settings_loaded = true;
+}
+
+void SaveSettingsLocked() {
+    std::wstring ini = ComputeIniPath();
+    const wchar_t* sec = L"in_midisynth";
+    auto write_int = [&](const wchar_t* key, int val) {
+        wchar_t b[32];
+        wsprintfW(b, L"%d", val);
+        WritePrivateProfileStringW(sec, key, b, ini.c_str());
+    };
+
+    write_int(L"output_mode", static_cast<int>(g_settings.backend));
+    WritePrivateProfileStringW(sec, L"soundbank_path", g_settings.soundbank_path.c_str(), ini.c_str());
+    write_int(L"sample_rate", g_settings.sample_rate);
+    write_int(L"max_polyphony", g_settings.max_polyphony);
+    write_int(L"gain_tenths_db", g_settings.gain_tenths_db);
+    write_int(L"reverb_enabled", g_settings.reverb_enabled ? 1 : 0);
+    write_int(L"reverb_wet_pct", g_settings.reverb_wet_pct);
+    write_int(L"loop_playback", g_settings.loop_playback ? 1 : 0);
+    int dev = (g_settings.winmm_device_id == MIDI_MAPPER) ? -1 : static_cast<int>(g_settings.winmm_device_id);
+    write_int(L"winmm_device_id", dev);
+    WritePrivateProfileStringW(sec, L"winmm_device_name", g_settings.winmm_device_name.c_str(), ini.c_str());
+}
+
+// ---- Small LRU metadata cache (avoids repeated disk reads during playlist/ML queries) ----
+
+struct CachedInfo {
+    std::wstring path;
+    uint64_t mtime = 0;
+    uint64_t size = 0;
+    MidiSongInfo info;
+};
+
+std::mutex g_info_cache_mtx;
+std::deque<CachedInfo> g_info_cache;
+constexpr size_t kMaxInfoCache = 24;
+
+bool GetMidiFileInfoCached(const std::wstring& path, MidiSongInfo& out_info) {
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    uint64_t mt = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                  fad.ftLastWriteTime.dwLowDateTime;
+    uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+                  fad.nFileSizeLow;
+
+    {
+        std::lock_guard<std::mutex> lock(g_info_cache_mtx);
+        for (const auto& entry : g_info_cache) {
+            if (entry.path == path && entry.mtime == mt && entry.size == sz) {
+                out_info = entry.info;
+                return true;
+            }
+        }
+    }
+
+    MidiSongInfo parsed;
+    if (!ParseMidiFileInfo(path, parsed)) {
+        return false;
+    }
+    out_info = parsed;
+
+    {
+        std::lock_guard<std::mutex> lock(g_info_cache_mtx);
+        if (g_info_cache.size() >= kMaxInfoCache) g_info_cache.pop_front();
+        g_info_cache.push_back({path, mt, sz, std::move(parsed)});
+    }
+    return true;
+}
+
+void ClearInfoCache() {
+    std::lock_guard<std::mutex> lock(g_info_cache_mtx);
+    g_info_cache.clear();
+}
+
+// ---- Active playback state ----
+
+struct PlaybackState {
+    std::wstring current_file;
+    std::wstring current_title;
+    int duration_ms = 0;
+    int sample_rate = 44100;
+    bool using_winmm = false;
+    bool out_opened = false;
+
+    std::atomic<bool> paused{false};
+    std::atomic<bool> kill_thread{false};
+    std::atomic<int> seek_needed{-1};
+    std::atomic<int> decode_pos_ms{0};
+    std::atomic<int> last_volume{255};
+    std::atomic<int> last_pan{0};
+
+    std::unique_ptr<MidiSoftwareSynth> pcm_synth;
+    WinMmMidiPlayer winmm_player;
+    std::thread decode_thread;
+};
+
+PlaybackState g_play;
+std::mutex g_meta_mtx;
+
+// Plugin description & file extensions
+#ifdef _WIN64
+wchar_t g_plugin_desc[] = L"MIDI Synthesizer Plug-in v1.0 (SF2/DLS + WinMM)";
+wchar_t g_file_exts[] =
+    L"MID;MIDI;RMI;RMID;KAR;SMF\0MIDI Audio Files (*.MID;*.MIDI;*.RMI;*.RMID;*.KAR;*.SMF)\0";
+#else
+char g_plugin_desc[] = "MIDI Synthesizer Plug-in v1.0 (SF2/DLS + WinMM)";
+char g_file_exts[] =
+    "MID;MIDI;RMI;RMID;KAR;SMF\0MIDI Audio Files (*.MID;*.MIDI;*.RMI;*.RMID;*.KAR;*.SMF)\0";
+#endif
+
+// Forward declarations of In_Module callbacks
+void __cdecl Config(HWND hwndParent);
+void __cdecl About(HWND hwndParent);
+int __cdecl Init();
+void __cdecl Quit();
+void __cdecl GetFileInfo(const in_char* file, in_char* title, int* length_in_ms);
+int __cdecl InfoBox(const in_char* file, HWND hwndParent);
+int __cdecl IsOurFile(const in_char* fn);
+int __cdecl Play(const in_char* fn);
+void __cdecl Pause();
+void __cdecl UnPause();
+#ifdef _WIN64
+void __cdecl PauseX64(int paused);
+#endif
+int __cdecl IsPaused();
+void __cdecl Stop();
+int __cdecl GetLength();
+int __cdecl GetOutputTime();
+void __cdecl SetOutputTime(int time_in_ms);
+void __cdecl SetVolume(int volume);
+void __cdecl SetPan(int pan);
+#ifndef _WIN64
+void __cdecl EQSet(int on, char data[10], int preamp);
+#endif
+
+#ifdef _WIN64
+In_Module g_mod = {
+    static_cast<int>(IN_VER_RET),
+    0u,
+    reinterpret_cast<char*>(g_plugin_desc),
+    nullptr,
+    nullptr,
+    reinterpret_cast<char*>(g_file_exts),
+    1,
+    IN_MODULE_FLAG_USES_OUTPUT_PLUGIN,
+    Config,
+    About,
+    Init,
+    Quit,
+    GetFileInfo,
+    InfoBox,
+    IsOurFile,
+    Play,
+    PauseX64,
+    IsPaused,
+    Stop,
+    GetLength,
+    GetOutputTime,
+    SetOutputTime,
+    SetVolume,
+    SetPan,
+    nullptr,  // SAVSAInit
+    nullptr,  // SAVSADeInit
+    nullptr,  // SAAddPCMData
+    nullptr,  // dsp_isactive
+    nullptr,  // dsp_dosamples
+    nullptr,  // SetInfo
+    nullptr,  // outMod
+    nullptr,  // service
+    nullptr,  // PreUpdateExts
+    nullptr,  // wacup_reserved1
+    nullptr,  // wacup_reserved2
+    nullptr,  // wacup_reserved3
+    {nullptr, nullptr, nullptr, nullptr}
+};
+#else
+In_Module g_mod = {
+    static_cast<int>(IN_VER_RET),
+    g_plugin_desc,
+    nullptr,
+    nullptr,
+    g_file_exts,
+    1,
+    IN_MODULE_FLAG_USES_OUTPUT_PLUGIN,
+    Config,
+    About,
+    Init,
+    Quit,
+    GetFileInfo,
+    InfoBox,
+    IsOurFile,
+    Play,
+    Pause,
+    UnPause,
+    IsPaused,
+    Stop,
+    GetLength,
+    GetOutputTime,
+    SetOutputTime,
+    SetVolume,
+    SetPan,
+    nullptr,  // SAVSAInit
+    nullptr,  // SAVSADeInit
+    nullptr,  // SAAddPCMData
+    nullptr,  // SAGetMode
+    nullptr,  // SAAdd
+    nullptr,  // VSAAddPCMData
+    nullptr,  // VSAGetMode
+    nullptr,  // VSAAdd
+    nullptr,  // VSASetInfo
+    nullptr,  // dsp_isactive
+    nullptr,  // dsp_dosamples
+    EQSet,
+    nullptr,  // SetInfo
+    nullptr,  // outMod
+    nullptr   // service
+};
+#endif
+
+UINT ResolveWinMmDeviceId(const PluginSettings& s) {
+    if (!s.winmm_device_name.empty()) {
+        auto devs = EnumerateMidiOutDevices();
+        for (const auto& d : devs) {
+            if (d.name == s.winmm_device_name) return d.id;
+        }
+    }
+    return s.winmm_device_id;
+}
+
+void PcmDecodeThreadMain() {
+    constexpr int kChunkFrames = 576;
+    const int nch = 2;
+    const int bps = 16;
+    const int srate = g_play.sample_rate;
+    const int bytes_per_frame = nch * (bps / 8);
+
+    // Double-sized buffer for DSP plugins (e.g. tempo/pitch shifters)
+    std::vector<int16_t> pcm_buf(static_cast<size_t>(kChunkFrames) * nch * 2);
+    double decode_pos_sec = 0.0;
+
+    while (!g_play.kill_thread.load(std::memory_order_acquire)) {
+        int seek_ms = g_play.seek_needed.exchange(-1, std::memory_order_acq_rel);
+        if (seek_ms >= 0) {
+            if (g_play.pcm_synth) {
+                g_play.pcm_synth->SeekMs(static_cast<uint32_t>(seek_ms));
+            }
+            decode_pos_sec = static_cast<double>(seek_ms) / 1000.0;
+            g_play.decode_pos_ms.store(seek_ms, std::memory_order_release);
+            if (g_mod.outMod && g_play.out_opened) {
+                g_mod.outMod->Flush(seek_ms);
+            }
+        }
+
+        if (g_play.paused.load(std::memory_order_acquire)) {
+            Sleep(10);
+            continue;
+        }
+
+        if (!g_play.pcm_synth || g_play.pcm_synth->IsFinished()) {
+            // Drain output buffer cleanly before posting EOF
+            if (g_mod.outMod && g_play.out_opened) {
+                g_mod.outMod->CanWrite();
+                if (!g_mod.outMod->IsPlaying()) {
+                    if (g_mod.hMainWindow) {
+                        PostMessageW(g_mod.hMainWindow, WM_WA_MPEG_EOF, 0, 0);
+                    }
+                    break;
+                }
+                Sleep(10);
+                continue;
+            }
+            if (g_mod.hMainWindow) {
+                PostMessageW(g_mod.hMainWindow, WM_WA_MPEG_EOF, 0, 0);
+            }
+            break;
+        }
+
+        const int need_bytes = kChunkFrames * bytes_per_frame *
+                               ((g_mod.dsp_isactive && g_mod.dsp_isactive()) ? 2 : 1);
+        if (g_mod.outMod && g_play.out_opened && g_mod.outMod->CanWrite() < need_bytes) {
+            Sleep(5);
+            continue;
+        }
+
+        int frames = g_play.pcm_synth->RenderInt16(pcm_buf.data(), kChunkFrames);
+        if (frames <= 0) {
+            continue;
+        }
+
+        int pos_ms = static_cast<int>(std::llround(decode_pos_sec * 1000.0));
+        if (g_mod.SAAddPCMData) {
+            g_mod.SAAddPCMData(reinterpret_cast<char*>(pcm_buf.data()), nch, bps, pos_ms);
+        }
+#ifndef _WIN64
+        if (g_mod.VSAAddPCMData) {
+            g_mod.VSAAddPCMData(reinterpret_cast<char*>(pcm_buf.data()), nch, bps, pos_ms);
+        }
+#endif
+
+        int out_frames = frames;
+        if (g_mod.dsp_isactive && g_mod.dsp_isactive() && g_mod.dsp_dosamples) {
+            out_frames = g_mod.dsp_dosamples(pcm_buf.data(), frames, bps, nch, srate);
+        }
+
+        if (out_frames > 0 && g_mod.outMod && g_play.out_opened) {
+            g_mod.outMod->Write(reinterpret_cast<char*>(pcm_buf.data()), out_frames * bytes_per_frame);
+        }
+
+        decode_pos_sec += static_cast<double>(frames) / static_cast<double>(srate);
+        g_play.decode_pos_ms.store(static_cast<int>(std::llround(decode_pos_sec * 1000.0)),
+                                   std::memory_order_release);
+    }
+}
+
+void __cdecl Config(HWND hwndParent) {
+    ShowConfigDialog(hwndParent, g_hinst);
+}
+
+void __cdecl About(HWND hwndParent) {
+    ShowAboutDialog(hwndParent);
+}
+
+int __cdecl Init() {
+    MidiLog(L"Init() hMainWindow=0x%p hDllInstance=0x%p", g_mod.hMainWindow, g_mod.hDllInstance);
+    {
+        std::lock_guard<std::mutex> lock(g_settings_mtx);
+        LoadSettingsLocked();
+    }
+    return IN_INIT_SUCCESS;
+}
+
+void __cdecl Quit() {
+    MidiLog(L"Quit()");
+    Stop();
+    ClearInfoCache();
+    SoundBankCache::Instance().Clear();
+}
+
+void __cdecl GetFileInfo(const in_char* file, in_char* title, int* length_in_ms) {
+    if (!file || !file[0]) {
+        std::lock_guard<std::mutex> lock(g_meta_mtx);
+        if (title) CopyWideSafe(title, GETFILEINFO_TITLE_LENGTH, g_play.current_title);
+        if (length_in_ms) *length_in_ms = g_play.duration_ms;
+        return;
+    }
+
+    std::wstring path(file);
+    MidiSongInfo info;
+    if (GetMidiFileInfoCached(path, info)) {
+        if (length_in_ms) *length_in_ms = static_cast<int>(info.duration_ms);
+        if (title) {
+            if (!info.title.empty()) {
+                CopyWideSafe(title, GETFILEINFO_TITLE_LENGTH, info.title);
+            } else {
+                // Stem fallback
+                auto sl = path.find_last_of(L"\\/");
+                std::wstring stem = (sl == std::wstring::npos) ? path : path.substr(sl + 1);
+                auto dot = stem.find_last_of(L'.');
+                if (dot != std::wstring::npos) stem.resize(dot);
+                CopyWideSafe(title, GETFILEINFO_TITLE_LENGTH, stem);
+            }
+        }
+    } else {
+        if (length_in_ms) *length_in_ms = -1000;
+        if (title) title[0] = L'\0';
+    }
+}
+
+int __cdecl InfoBox(const in_char* file, HWND hwndParent) {
+    std::wstring path;
+    if (file && file[0]) {
+        path = file;
+    } else {
+        std::lock_guard<std::mutex> lock(g_meta_mtx);
+        path = g_play.current_file;
+    }
+    if (path.empty()) return 0;
+
+    MidiSongInfo info;
+    if (!GetMidiFileInfoCached(path, info)) {
+        MessageBoxW(hwndParent, L"Unable to read MIDI file information.",
+                    L"MIDI File Information", MB_OK | MB_ICONWARNING);
+        return 0;
+    }
+    return ShowTrackInfoDialog(hwndParent, g_hinst, path, info);
+}
+
+int __cdecl IsOurFile(const in_char* fn) {
+    if (!fn || !fn[0]) return 0;
+    // Do not intercept URLs; match local files by extension via FileExtensions.
+    if (wcsstr(fn, L"://") != nullptr) return 0;
+    return IsMidiExtension(fn) ? 1 : 0;
+}
+
+int __cdecl Play(const in_char* fn) {
+    if (!fn || !fn[0]) return 1;
+    MidiLog(L"Play(%ls)", fn);
+    Stop();
+
+    std::wstring path(fn);
+    MidiSong song;
+    std::string err;
+    if (!ParseMidiFile(path, song, &err)) {
+        MidiLog(L"ParseMidiFile failed for %ls", fn);
+        return 1;
+    }
+
+    PluginSettings settings = GetPluginSettings();
+    {
+        std::lock_guard<std::mutex> lock(g_meta_mtx);
+        g_play.current_file = path;
+        if (!song.info.title.empty()) {
+            g_play.current_title = song.info.title;
+        } else {
+            auto sl = path.find_last_of(L"\\/");
+            std::wstring stem = (sl == std::wstring::npos) ? path : path.substr(sl + 1);
+            auto dot = stem.find_last_of(L'.');
+            if (dot != std::wstring::npos) stem.resize(dot);
+            g_play.current_title = stem;
+        }
+    }
+
+    g_play.duration_ms = static_cast<int>(song.info.duration_ms);
+    g_play.paused.store(false, std::memory_order_release);
+    g_play.kill_thread.store(false, std::memory_order_release);
+    g_play.seek_needed.store(-1, std::memory_order_release);
+    g_play.decode_pos_ms.store(0, std::memory_order_release);
+
+    // Try System Windows MIDI Out if configured
+    if (settings.backend == OutputBackend::SystemWinMm) {
+        UINT dev_id = ResolveWinMmDeviceId(settings);
+        if (g_play.winmm_player.Start(song, dev_id, settings.loop_playback,
+                                      g_play.last_volume.load(std::memory_order_acquire),
+                                      g_mod.hMainWindow, WM_WA_MPEG_EOF)) {
+            g_play.using_winmm = true;
+            g_play.out_opened = false;
+            g_play.sample_rate = 44100;
+            if (g_mod.SetInfo) {
+                g_mod.SetInfo(0, 44, 2, 1);
+            }
+            MidiLog(L"Started WinMM playback dev=%u dur=%dms", dev_id, g_play.duration_ms);
+            return 0;
+        }
+        MidiLog(L"WinMM open failed, falling back to Software PCM Synth");
+    }
+
+    // Software PCM Synthesizer (TinySoundFont + .sf2 / Windows gm.dls)
+    auto synth = std::make_unique<MidiSoftwareSynth>();
+    SynthConfig sc = settings.ToSynthConfig();
+    BankStatus bs;
+    if (!synth->Open(song, sc, &bs)) {
+        MidiLog(L"MidiSoftwareSynth::Open failed");
+        return 1;
+    }
+
+    if (!g_mod.outMod) {
+        MidiLog(L"g_mod.outMod is null");
+        return 1;
+    }
+
+    const int srate = synth->SampleRate();
+    int maxlatency = g_mod.outMod->Open(srate, 2, 16, -1, -1);
+    if (maxlatency < 0) {
+        MidiLog(L"outMod->Open failed (%d)", maxlatency);
+        return 1;
+    }
+
+    g_play.using_winmm = false;
+    g_play.out_opened = true;
+    g_play.sample_rate = srate;
+    g_play.pcm_synth = std::move(synth);
+
+    g_mod.outMod->SetVolume(g_play.last_volume.load(std::memory_order_acquire));
+    g_mod.outMod->SetPan(g_play.last_pan.load(std::memory_order_acquire));
+
+    if (g_mod.SetInfo) {
+        int kbps = (srate * 2 * 16) / 1000;
+        g_mod.SetInfo(kbps, srate / 1000, 2, 1);
+    }
+    if (g_mod.SAVSAInit) {
+        g_mod.SAVSAInit(maxlatency, srate);
+    }
+#ifndef _WIN64
+    if (g_mod.VSASetInfo) {
+        g_mod.VSASetInfo(srate, 2);
+    }
+#endif
+
+    MidiLog(L"Started Software PCM Synth srate=%d presets=%d dur=%dms",
+            srate, bs.preset_count, g_play.duration_ms);
+
+    g_play.decode_thread = std::thread(PcmDecodeThreadMain);
+    return 0;
+}
+
+void __cdecl Pause() {
+    g_play.paused.store(true, std::memory_order_release);
+    if (g_play.using_winmm) {
+        g_play.winmm_player.SetPaused(true);
+    } else if (g_mod.outMod && g_play.out_opened) {
+        g_mod.outMod->Pause(1);
+    }
+}
+
+void __cdecl UnPause() {
+    g_play.paused.store(false, std::memory_order_release);
+    if (g_play.using_winmm) {
+        g_play.winmm_player.SetPaused(false);
+    } else if (g_mod.outMod && g_play.out_opened) {
+        g_mod.outMod->Pause(0);
+    }
+}
+
+#ifdef _WIN64
+void __cdecl PauseX64(int paused) {
+    if (paused) Pause();
+    else UnPause();
+}
+#endif
+
+int __cdecl IsPaused() {
+    return g_play.paused.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+void __cdecl Stop() {
+    g_play.kill_thread.store(true, std::memory_order_release);
+    g_play.paused.store(false, std::memory_order_release);
+
+    if (g_play.decode_thread.joinable()) {
+        g_play.decode_thread.join();
+    }
+    if (g_play.using_winmm) {
+        g_play.winmm_player.Stop();
+        g_play.using_winmm = false;
+    }
+    if (g_mod.outMod && g_play.out_opened) {
+        g_mod.outMod->Close();
+        g_play.out_opened = false;
+    }
+    if (g_mod.SAVSADeInit) {
+        g_mod.SAVSADeInit();
+    }
+    g_play.pcm_synth.reset();
+    g_play.seek_needed.store(-1, std::memory_order_release);
+}
+
+int __cdecl GetLength() {
+    return g_play.duration_ms;
+}
+
+int __cdecl GetOutputTime() {
+    if (g_play.using_winmm) {
+        return static_cast<int>(g_play.winmm_player.PositionMs());
+    }
+    int pending = g_play.seek_needed.load(std::memory_order_acquire);
+    if (pending >= 0) return pending;
+    if (g_mod.outMod && g_play.out_opened) {
+        int t = g_mod.outMod->GetOutputTime();
+        if (t < 0) t = 0;
+        if (g_play.duration_ms > 0 && t > g_play.duration_ms) t = g_play.duration_ms;
+        return t;
+    }
+    return g_play.decode_pos_ms.load(std::memory_order_acquire);
+}
+
+void __cdecl SetOutputTime(int time_in_ms) {
+    if (time_in_ms < 0) time_in_ms = 0;
+    if (g_play.duration_ms > 0 && time_in_ms > g_play.duration_ms) {
+        time_in_ms = g_play.duration_ms;
+    }
+    if (g_play.using_winmm) {
+        g_play.winmm_player.SeekMs(static_cast<uint32_t>(time_in_ms));
+    } else {
+        g_play.seek_needed.store(time_in_ms, std::memory_order_release);
+    }
+}
+
+void __cdecl SetVolume(int volume) {
+    if (volume < 0) volume = 0;
+    if (volume > 255) volume = 255;
+    g_play.last_volume.store(volume, std::memory_order_release);
+    if (g_play.using_winmm) {
+        g_play.winmm_player.SetVolume(volume);
+    } else if (g_mod.outMod) {
+        g_mod.outMod->SetVolume(volume);
+    }
+}
+
+void __cdecl SetPan(int pan) {
+    g_play.last_pan.store(pan, std::memory_order_release);
+    if (!g_play.using_winmm && g_mod.outMod) {
+        g_mod.outMod->SetPan(pan);
+    }
+}
+
+#ifndef _WIN64
+void __cdecl EQSet(int, char[10], int) {
+    // WACUP applies its native EQ because IN_MODULE_FLAG_EQ is not set.
+}
+#endif
+
+// ---- ExtendedRead (Format Converter / Waveform Seeker / ReplayGain) ----
+
+struct ExtendedReadContext {
+    MidiSoftwareSynth synth;
+    bool as_float = false;
+};
+
+intptr_t OpenExtendedReadInternal(const wchar_t* fn, int* size, int* bps, int* nch, int* srate, bool as_float) {
+    if (!fn || !fn[0] || !IsMidiExtension(fn)) return 0;
+
+    MidiSong song;
+    if (!ParseMidiFile(fn, song)) return 0;
+
+    PluginSettings settings = GetPluginSettings();
+    SynthConfig sc = settings.ToSynthConfig();
+    sc.loop_playback = false;  // Never loop during offline transcoding / waveform scan!
+
+    auto* ctx = new ExtendedReadContext();
+    ctx->as_float = as_float;
+    if (!ctx->synth.Open(song, sc)) {
+        delete ctx;
+        return 0;
+    }
+
+    const int out_bps = as_float ? 32 : 16;
+    const int out_nch = 2;
+    const int out_sr = ctx->synth.SampleRate();
+    if (bps) *bps = out_bps;
+    if (nch) *nch = out_nch;
+    if (srate) *srate = out_sr;
+    if (size) {
+        int64_t est_frames = (static_cast<int64_t>(song.info.duration_ms) * out_sr) / 1000;
+        int64_t total_bytes = est_frames * out_nch * (out_bps / 8);
+        if (total_bytes <= 0) *size = -1;
+        else if (total_bytes > INT_MAX) *size = INT_MAX;
+        else *size = static_cast<int>(total_bytes);
+    }
+    return reinterpret_cast<intptr_t>(ctx);
+}
+
+}  // namespace
+
+PluginSettings GetPluginSettings() {
+    std::lock_guard<std::mutex> lock(g_settings_mtx);
+    if (!g_settings_loaded) LoadSettingsLocked();
+    return g_settings;
+}
+
+void SetPluginSettings(const PluginSettings& s) {
+    std::lock_guard<std::mutex> lock(g_settings_mtx);
+    g_settings = s;
+    g_settings_loaded = true;
+    SaveSettingsLocked();
+}
+
+std::wstring GetSettingsIniPath() {
+    return ComputeIniPath();
+}
+
+}  // namespace midisynth
+
+extern "C" {
+
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hinstDLL);
+        midisynth::g_hinst = hinstDLL;
+        midisynth::MidiLog(L"DllMain DLL_PROCESS_ATTACH hinst=0x%p", hinstDLL);
+    }
+    return TRUE;
+}
+
+__declspec(dllexport) In_Module* __cdecl winampGetInModule2() {
+    return &midisynth::g_mod;
+}
+
+__declspec(dllexport) int __cdecl winampUninstallPlugin(HINSTANCE, HWND, int) {
+    return IN_PLUGIN_UNINSTALL_NOW;
+}
+
+__declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
+    const wchar_t* fn, const char* data, wchar_t* dest, size_t destlen) {
+    if (!data || !dest || destlen == 0) return 0;
+    dest[0] = L'\0';
+
+    if (_stricmp(data, "resetcache") == 0) {
+        midisynth::ClearInfoCache();
+        return 1;
+    }
+
+    if (!fn || !fn[0] || !midisynth::IsMidiExtension(fn)) {
+        return 0;
+    }
+
+    if (_stricmp(data, "type") == 0 || _stricmp(data, "streamtype") == 0) {
+        midisynth::CopyWideSafe(dest, destlen, L"0");
+        return 1;
+    }
+    if (_stricmp(data, "family") == 0) {
+        midisynth::CopyWideSafe(dest, destlen, L"MIDI Audio File");
+        return 1;
+    }
+
+    midisynth::MidiSongInfo info;
+    if (!midisynth::GetMidiFileInfoCached(fn, info)) {
+        return 0;
+    }
+
+    auto set_nonempty = [&](const std::wstring& v) -> int {
+        if (v.empty()) return 0;
+        midisynth::CopyWideSafe(dest, destlen, v);
+        return 1;
+    };
+
+    if (_stricmp(data, "title") == 0) return set_nonempty(info.title);
+    if (_stricmp(data, "artist") == 0) return set_nonempty(info.artist);
+    if (_stricmp(data, "comment") == 0) return set_nonempty(info.comment);
+    if (_stricmp(data, "genre") == 0) return set_nonempty(info.genre);
+    if (_stricmp(data, "year") == 0) return set_nonempty(info.year);
+
+    if (_stricmp(data, "length") == 0) {
+        wchar_t buf[32];
+        wsprintfW(buf, L"%u", info.duration_ms);
+        midisynth::CopyWideSafe(dest, destlen, buf);
+        return 1;
+    }
+
+    midisynth::PluginSettings s = midisynth::GetPluginSettings();
+    wchar_t buf[256] = {};
+    if (_stricmp(data, "srate") == 0 || _stricmp(data, "samplerate") == 0) {
+        wsprintfW(buf, L"%d", s.sample_rate);
+        midisynth::CopyWideSafe(dest, destlen, buf);
+        return 1;
+    }
+    if (_stricmp(data, "nch") == 0 || _stricmp(data, "channels") == 0) {
+        midisynth::CopyWideSafe(dest, destlen, L"2");
+        return 1;
+    }
+    if (_stricmp(data, "bps") == 0 || _stricmp(data, "bitdepth") == 0) {
+        midisynth::CopyWideSafe(dest, destlen, L"16");
+        return 1;
+    }
+    if (_stricmp(data, "bitrate") == 0) {
+        int kbps = (s.sample_rate * 2 * 16) / 1000;
+        wsprintfW(buf, L"%d", kbps);
+        midisynth::CopyWideSafe(dest, destlen, buf);
+        return 1;
+    }
+    if (_stricmp(data, "formatinformation") == 0) {
+        const wchar_t* kind = (info.container == midisynth::MidiFileContainer::Riff) ? L"RIFF MIDI" : L"SMF";
+        _snwprintf_s(buf, _countof(buf), _TRUNCATE,
+                     L"%ls Type %u, %u tracks, %.1f BPM (%d Hz PCM Synth)",
+                     kind, info.format, info.num_tracks, info.initial_bpm, s.sample_rate);
+        midisynth::CopyWideSafe(dest, destlen, buf);
+        return 1;
+    }
+
+    return 0;
+}
+
+__declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_openW(
+    const wchar_t* fn, int* size, int* bps, int* nch, int* srate) {
+    return midisynth::OpenExtendedReadInternal(fn, size, bps, nch, srate, false);
+}
+
+__declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_openW_float(
+    const wchar_t* fn, int* size, int* bps, int* nch, int* srate) {
+    return midisynth::OpenExtendedReadInternal(fn, size, bps, nch, srate, true);
+}
+
+__declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_getData(
+    intptr_t handle, char* dest, size_t len, int* killswitch) {
+    auto* ctx = reinterpret_cast<midisynth::ExtendedReadContext*>(handle);
+    if (!ctx || !dest || len == 0) return 0;
+    if (killswitch && *killswitch) return 0;
+
+    if (ctx->as_float) {
+        size_t max_frames = len / (2 * sizeof(float));
+        if (max_frames == 0) return 0;
+        int got = ctx->synth.RenderFloat(reinterpret_cast<float*>(dest), static_cast<int>(max_frames));
+        return static_cast<intptr_t>(got) * 2 * static_cast<intptr_t>(sizeof(float));
+    } else {
+        size_t max_frames = len / (2 * sizeof(int16_t));
+        if (max_frames == 0) return 0;
+        int got = ctx->synth.RenderInt16(reinterpret_cast<int16_t*>(dest), static_cast<int>(max_frames));
+        return static_cast<intptr_t>(got) * 2 * static_cast<intptr_t>(sizeof(int16_t));
+    }
+}
+
+__declspec(dllexport) int __cdecl winampGetExtendedRead_setTime(
+    intptr_t handle, int millisecs) {
+    auto* ctx = reinterpret_cast<midisynth::ExtendedReadContext*>(handle);
+    if (!ctx) return 0;
+    if (millisecs < 0) millisecs = 0;
+    ctx->synth.SeekMs(static_cast<uint32_t>(millisecs));
+    return 1;
+}
+
+__declspec(dllexport) void __cdecl winampGetExtendedRead_close(intptr_t handle) {
+    auto* ctx = reinterpret_cast<midisynth::ExtendedReadContext*>(handle);
+    delete ctx;
+}
+
+}  // extern "C"

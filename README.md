@@ -1,4 +1,4 @@
-# WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`) & x64 3rd-Party Plug-in Loader (`gen_bigclock2.dll`)
+# WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`), x64 Plug-in Loader (`gen_bigclock2.dll`) & MIDI Synthesizer Plug-in (`in_midisynth.dll`)
 
 **English** | [Русский](README.ru.md)
 
@@ -6,6 +6,7 @@ Native **x86 (32-bit)** and **x64 (64-bit)** components for **WACUP (WinAmp Comm
 1. **`in_cuesheet.dll`** — full `.cue` sheet input plug-in with native sample-accurate decoders (FLAC, WavPack, MP3, Ogg Vorbis, Opus, WAV, TTA1, TAK, WMA + universal WACUP plug-in fallback), gapless playback, automatic playlist expansion, standalone cross-format album deduplication & Playlist Editor auto-sync, and Media Library integration.
 2. **`nde.dll`** — drop-in **SQLite 3.54.1**-backed replacement for WACUP's Nullsoft Database Engine (`nde.dll`), with full 75-ordinal ABI compatibility, NDE query compiler, and automatic one-time migration from existing `.dat`/`.idx` (`NDETABLE` v1 / `NDETBLv2`) databases.
 3. **`gen_bigclock2.dll` (x64)** — zero-patch **third-party x64 plug-in loader** for 64-bit WACUP builds, enabling native 64-bit third-party `in_*.dll`, `gen_*.dll`, `out_*.dll`, and `ml_*.dll` plug-ins along with automatic file-type registration in Open file(s) and Media Library.
+4. **`in_midisynth.dll` (x86 & x64)** — standalone hybrid MIDI input plug-in supporting `.mid`, `.midi`, `.rmi`, `.rmid`, `.kar`, and `.smf` with an embedded **TinySoundFont** software PCM synthesizer (any `.sf2` SoundFont or automatic built-in Windows `gm.dls` Roland GS bank + stereo reverb), optional **System Windows MIDI Out (`winmm.dll`)** backend, `ExtendedRead` support, and native Configure / `Alt+3` Track Info dialogs.
 
 > Named `in_cuesheet.dll` (not `in_cue.dll`) because WACUP disables legacy `in_cue.dll` / `gen_cue.dll` in `profile.ini` by default.
 
@@ -108,6 +109,28 @@ Close WACUP completely, then run:
 
 ---
 
+## 4. Standalone MIDI Synthesizer Input Plug-in (`in_midisynth.dll`)
+
+Native **x86** and **x64** MIDI input plug-in (`midi_plugin/` + MIT-licensed `third_party/tsf/tsf.h`), completely independent of `in_cuesheet.dll`:
+
+- **Supported formats (`midi_plugin/midi_parser.cpp`)**: Standard MIDI Files (SMF Format 0/1/2: `.mid`, `.midi`, `.kar`, `.smf`) and RIFF MIDI (`.rmi`, `.rmid`) with multi-track tempo maps, SMPTE/PPQN timing, SysEx (GM/GM2/GS/XG resets & master volume), RIFF `INFO` tags, and Karaoke `@T` / Lyrics metadata.
+- **Hybrid dual-engine synthesis**:
+  - **Software PCM Synthesizer (default — `midi_plugin/synth_engine.cpp` + `midi_plugin/dls_loader.cpp`)**: Renders stereo PCM directly through WACUP's output plug-in (`outMod`) for full WACUP EQ, volume/pan, DSP, Waveform Seeker, spectrum/oscilloscope visualizations, and Format Converter support. Supports any `.sf2` SoundFont 2 bank, includes a native in-memory **DLS -> SF2 converter** that automatically loads Windows' built-in `gm.dls` (235 Roland GS presets + drum kits) with zero setup, plus toggleable stereo Schroeder reverb and soft limiter.
+  - **System Windows MIDI Out (`midi_plugin/winmm_midi.cpp`)**: Optional `winmm.dll` playback routing directly to Microsoft MIDI Mapper, Microsoft GS Wavetable Synth, CoolSoft VirtualMIDISynth, or any external/virtual MIDI Out port, with volume scaling and state-accurate pause/seek.
+- **State-accurate seeking & ExtendedRead (`midi_plugin/in_midisynth.cpp`, `midi_plugin/midi_dialogs.cpp`)**: Replays Program Change, Bank Select, CC, Pitch Bend, and SysEx state up to any seek target; exports `winampGetExtendedFileInfoW` and `winampGetExtendedRead_openW`/`openW_float` (always PCM-rendered even when playback uses WinMM); includes native Win32 Configure and `Alt+3` Track Info dialogs.
+
+### Installing / Uninstalling `in_midisynth.dll`
+
+Close WACUP completely, then run:
+```powershell
+.\install_midi.bat            # Installs x86 & x64 in_midisynth.dll; disables legacy x86 in_midi.dll -> in_midi.dll.off
+.\install_midi.bat -Uninstall # Removes in_midisynth.dll and restores x86 in_midi.dll
+```
+
+> **Note:** On 64-bit WACUP, make sure `gen_bigclock2.dll` (`.\install_x64_loader.bat`) is installed so WACUP loads third-party x64 plug-ins and automatically prioritizes `in_midisynth.dll` ahead of AdPlug (`in_addanotherplug.dll`).
+
+---
+
 ## Building & Testing
 
 Set `WACUP_TOOLCHAIN_DIR` (or pass `-GxxX86Path` / `-GxxX64Path` for MinGW/w64devkit `g++.exe`):
@@ -121,9 +144,13 @@ Set `WACUP_TOOLCHAIN_DIR` (or pass `-GxxX86Path` / `-GxxX64Path` for MinGW/w64de
 
 # Build WACUP x64 3rd-Party Plug-in Loader + unit tests
 .\build_x64_loader.ps1
+
+# Build standalone MIDI Synthesizer plug-in (x86 & x64) + unit/ABI tests
+.\build_midi.ps1 -Arch all
 ```
 
 Outputs:
 - `build\{x86,x64}\in_cuesheet.dll`, `tak_deco_lib.dll`, `test_cuesheet.exe`, `test_live_wacup.exe`
 - `build\{x86,x64}\nde.dll`, `test_nde_sqlite.exe`
 - `build\x64\gen_bigclock2.dll`, `test_x64_loader.exe`
+- `build\{x86,x64}\in_midisynth.dll`, `test_midisynth.exe`
