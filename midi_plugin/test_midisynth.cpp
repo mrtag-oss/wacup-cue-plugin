@@ -357,6 +357,9 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(mod != nullptr, "winampGetInModule2() non-null");
             if (mod) {
                 CHECK(mod->version == static_cast<int>(IN_VER_RET), "In_Module version matches ABI");
+                const wchar_t* wdesc = reinterpret_cast<const wchar_t*>(mod->description);
+                CHECK(wdesc && wcsstr(wdesc, L"MIDI Synthesizer Plug-in") != nullptr,
+                      "In_Module::description is UTF-16LE on both x86 and x64 (IN_VER_U)");
                 CHECK(mod->is_seekable == 1, "is_seekable == 1");
                 CHECK(mod->UsesOutputPlug == IN_MODULE_FLAG_USES_OUTPUT_PLUGIN, "UsesOutputPlug == 1");
 #ifdef _WIN64

@@ -250,12 +250,14 @@ PlaybackState g_play;
 std::mutex g_meta_mtx;
 
 // Plugin description & file extensions
+// Note: Under UNICODE_INPUT_PLUGIN (IN_VER_U), In_Module::description is UTF-16LE on BOTH x86 and x64,
+// while FileExtensions is UTF-16LE on WACUP x64 and ANSI on classic x86.
 #ifdef _WIN64
-wchar_t g_plugin_desc[] = L"MIDI Synthesizer Plug-in v1.0 (SF2/DLS + WinMM)";
+wchar_t g_plugin_desc[] = L"MIDI Synthesizer Plug-in v1.0 (x64)";
 wchar_t g_file_exts[] =
     L"MID;MIDI;RMI;RMID;KAR;SMF\0MIDI Audio Files (*.MID;*.MIDI;*.RMI;*.RMID;*.KAR;*.SMF)\0";
 #else
-char g_plugin_desc[] = "MIDI Synthesizer Plug-in v1.0 (SF2/DLS + WinMM)";
+wchar_t g_plugin_desc[] = L"MIDI Synthesizer Plug-in v1.0 (x86)";
 char g_file_exts[] =
     "MID;MIDI;RMI;RMID;KAR;SMF\0MIDI Audio Files (*.MID;*.MIDI;*.RMI;*.RMID;*.KAR;*.SMF)\0";
 #endif
@@ -328,7 +330,7 @@ In_Module g_mod = {
 #else
 In_Module g_mod = {
     static_cast<int>(IN_VER_RET),
-    g_plugin_desc,
+    reinterpret_cast<char*>(g_plugin_desc),
     nullptr,
     nullptr,
     g_file_exts,
