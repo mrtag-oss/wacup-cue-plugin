@@ -467,16 +467,35 @@ bool RunAutoAddPlaylistMidisToMediaLibrary() {
     std::vector<std::wstring> midi_files;
     std::unordered_set<std::wstring> seen;
     constexpr size_t kMaxBatch = 500;
+    bool has_non_midi_in_pe = false;
+    bool single_midi_folder = true;
+    std::wstring same_dir_key;
 
-    auto consider = [&](const wchar_t* fn) {
-        if (!fn || !fn[0] || midi_files.size() >= kMaxBatch) return;
-        if (wcsstr(fn, L"://") != nullptr) return;
+    auto consider = [&](const wchar_t* fn, bool from_playlist) {
+        if (!fn || !fn[0]) return;
+        if (wcsstr(fn, L"://") != nullptr) {
+            if (from_playlist) has_non_midi_in_pe = true;
+            return;
+        }
         std::wstring s(fn);
-        if (!IsMidiExtension(s)) return;
+        if (!IsMidiExtension(s)) {
+            if (from_playlist) has_non_midi_in_pe = true;
+            return;
+        }
+        if (midi_files.size() >= kMaxBatch) {
+            single_midi_folder = false;
+            return;
+        }
         std::wstring key = NormalizeLocalPathKey(s);
         if (!seen.insert(key).second) return;
         DWORD attrs = GetFileAttributesW(s.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+        std::wstring dir_key = ParentDirKey(s);
+        if (same_dir_key.empty()) {
+            same_dir_key = dir_key;
+        } else if (dir_key != same_dir_key) {
+            single_midi_folder = false;
+        }
         midi_files.push_back(std::move(s));
     };
 
@@ -484,20 +503,25 @@ bool RunAutoAddPlaylistMidisToMediaLibrary() {
     for (int i = 0; i < total && midi_files.size() < kMaxBatch; ++i) {
         const wchar_t* fn = reinterpret_cast<const wchar_t*>(
             SendMessageW(hw, WM_WA_IPC, static_cast<WPARAM>(i), IPC_GETPLAYLISTFILEW));
-        consider(fn);
+        consider(fn, true);
+    }
+    if (total >= static_cast<int>(kMaxBatch)) {
+        single_midi_folder = false;
     }
     {
         std::lock_guard<std::mutex> lock(g_meta_mtx);
-        if (!g_play.current_file.empty()) consider(g_play.current_file.c_str());
+        if (!g_play.current_file.empty()) consider(g_play.current_file.c_str(), false);
     }
 
     if (midi_files.empty()) return true;
 
     int added = 0;
+    int ensured_in_ml = 0;
     bool need_backfill = false;
     for (const auto& f : midi_files) {
         bool missing_trk = false;
         if (IsFileInLocalLibrary(hwnd_ml, f, &missing_trk)) {
+            ++ensured_in_ml;
             if (missing_trk) need_backfill = true;
             continue;
         }
@@ -511,17 +535,54 @@ bool RunAutoAddPlaylistMidisToMediaLibrary() {
                                    ML_IPC_DB_ADDORUPDATEFILEW);
         if (res == 1) {
             ++added;
+            ++ensured_in_ml;
             if (InferTrackNumberFromFilename(f) <= 0) {
                 need_backfill = true;
             }
         }
     }
 
-    if (added > 0) {
+    // When the Playlist Editor exclusively holds MIDI track(s) from a single folder (e.g. switching
+    // from an entire MIDI folder to a single track or subset), prune other MIDI tracks from that same
+    // folder in Local Library so switching albums and double-clicking opens the exact active subset.
+    int removed = 0;
+    if (total > 0 && !has_non_midi_in_pe && single_midi_folder && !same_dir_key.empty() && ensured_in_ml > 0) {
+        wchar_t qstr[] =
+            L"(filename ENDS \".mid\")|(filename ENDS \".midi\")|"
+            L"(filename ENDS \".rmi\")|(filename ENDS \".rmid\")|"
+            L"(filename ENDS \".kar\")|(filename ENDS \".smf\")";
+        mlQueryStructW q = {};
+        q.query = qstr;
+        q.max_results = 0;
+        SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_RUNQUERYW);
+        std::vector<std::wstring> to_remove;
+        if (q.results.Items && q.results.Size > 0) {
+            for (int i = 0; i < q.results.Size; ++i) {
+                const wchar_t* rfn = q.results.Items[i].filename;
+                if (!rfn || !rfn[0] || !IsMidiExtension(rfn)) continue;
+                std::wstring rs(rfn);
+                if (ParentDirKey(rs) != same_dir_key) continue;
+                if (seen.count(NormalizeLocalPathKey(rs)) == 0) {
+                    to_remove.push_back(std::move(rs));
+                }
+            }
+        }
+        if (q.results.Items) {
+            SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_FREEQUERYRESULTSW);
+        }
+        for (const auto& rm_path : to_remove) {
+            if (SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(rm_path.c_str()),
+                             ML_IPC_DB_REMOVEITEMW) == 1) {
+                ++removed;
+            }
+        }
+    }
+
+    if (added > 0 || removed > 0) {
         SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_DB_SYNCDB);
         RefreshMediaLibraryViews(hwnd_ml);
-        MidiLog(L"AutoAddPlaylistMidisToMediaLibrary: added %d/%zu MIDI tracks to Local Library",
-                added, midi_files.size());
+        MidiLog(L"AutoAddPlaylistMidisToMediaLibrary: added=%d removed=%d (active=%zu MIDI tracks)",
+                added, removed, midi_files.size());
     }
     if (need_backfill) {
         BackfillMissingMidiTrackNumbers(hwnd_ml);
@@ -635,7 +696,9 @@ void __cdecl EQSet(int on, char data[10], int preamp);
 #ifdef _WIN64
 In_Module g_mod = {
     static_cast<int>(IN_VER_RET),
-    0u,
+    IN_MODULE_WACUP_FLAG_GET_EXTENDED_FILE_INFO |
+        IN_MODULE_WACUP_FLAG_EXTENDED_READ |
+        IN_MODULE_WACUP_FLAG_EXTENDED_READ_FLOAT,
     reinterpret_cast<char*>(g_plugin_desc),
     nullptr,
     nullptr,
@@ -1191,7 +1254,7 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
     if (!data || !dest || destlen == 0) return 0;
     dest[0] = L'\0';
 
-    if (_stricmp(data, "resetcache") == 0) {
+    if (_stricmp(data, "resetcache") == 0 || _stricmp(data, "reset") == 0) {
         midisynth::ClearInfoCache();
         return 1;
     }
@@ -1200,7 +1263,8 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
         return 0;
     }
 
-    if (_stricmp(data, "type") == 0 || _stricmp(data, "streamtype") == 0) {
+    if (_stricmp(data, "type") == 0 || _stricmp(data, "streamtype") == 0 ||
+        _stricmp(data, "streammetadata") == 0) {
         midisynth::CopyWideSafe(dest, destlen, L"0");
         return 1;
     }

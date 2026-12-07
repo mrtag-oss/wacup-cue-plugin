@@ -771,7 +771,9 @@ void SyncPlaylistEditorWithAlbum(const std::vector<std::wstring>& removed_dup_no
         return;
     }
 
-    const bool should_sync = (total == 1) || removed_any_dup_in_ml || removed_any_in_pe || has_exact_dup_in_pe;
+    // Only rebuild Playlist Editor when stale cross-format or exact duplicates were actually removed/detected;
+    // never hijack a single-track playlist (total == 1) back into the whole album from Media Library.
+    const bool should_sync = removed_any_dup_in_ml || removed_any_in_pe || has_exact_dup_in_pe;
     if (!should_sync) {
         if (removed_any_in_pe) {
             SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_UPDTITLE);
