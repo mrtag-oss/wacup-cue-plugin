@@ -21,8 +21,12 @@ void UninstallPlaylistHook();
 // If auto_play is true, playback will start on the first expanded track of the current cue.
 void ScheduleCuePlaylistExpansion(bool auto_play);
 
-// Returns true if the given bare .cue path is currently present in Winamp's playlist.
+// Returns true if the given path is currently present in Winamp's playlist.
 bool IsFileInWinampPlaylist(const wchar_t* path);
+
+// Returns true if ANY bare or virtual .cue entry currently in Winamp's Playlist Editor
+// references audio_path (or matches the same album slot as audio_path's companion .cue).
+bool IsCueForAudioFileInPlaylist(const std::wstring& audio_path);
 
 // Removes superseded duplicate track paths from Playlist Editor and, when appropriate,
 // populates/orders the current album's tracks from Local Library without interrupting playback.

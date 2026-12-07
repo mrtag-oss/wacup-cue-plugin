@@ -50,8 +50,9 @@ void ReconcileMediaLibraryCueDuplicates();
 // Schedules debounced UI-thread Media Library reconciliation (safe to call from any thread).
 void ScheduleMediaLibraryReconcile(bool delayed_followups = true);
 
-// Notifications from playback/metadata hooks so Media Library stays free of linked-audio duplicates.
+// Notifications from playback/metadata hooks so Media Library stays in sync between CUE and standalone formats.
 void NotifyMediaLibraryFilePlayed(const wchar_t* fn);
+void NotifyMediaLibraryCuePlayed(const wchar_t* cue_uri);
 void NotifyMediaLibraryBareCueQueried(const wchar_t* cue_path);
 void ClearPendingStandaloneAlbumSync();
 

@@ -312,10 +312,12 @@ inline std::vector<LibraryTrackMeta> CollectSortedAlbumTracks(const std::vector<
     }
 
     std::unordered_set<std::wstring> seen;
+    const bool anchor_is_cue = IsAnyCueInput(anchor.filename.c_str());
     for (const auto& r : records) {
         if (r.type != 0 || r.filename.empty() || r.filename_norm.empty()) continue;
         if (excluded_norms.count(r.filename_norm) > 0) continue;
         if (IsBareCueFile(r.filename.c_str())) continue;
+        if (!anchor_is_cue && IsAnyCueInput(r.filename.c_str())) continue;
         if (r.filename_norm == anchor.filename_norm || AreSameAlbumGroup(r, anchor)) {
             if (seen.insert(r.filename_norm).second) {
                 out.push_back(r);

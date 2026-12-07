@@ -100,7 +100,9 @@ void __cdecl EQSet(int on, char data[10], int preamp);
 #ifdef _WIN64
 In_Module g_mod = {
     static_cast<int>(IN_VER_RET),
-    0u, // wacup_flags
+    IN_MODULE_WACUP_FLAG_GET_EXTENDED_FILE_INFO |
+        IN_MODULE_WACUP_FLAG_EXTENDED_READ |
+        IN_MODULE_WACUP_FLAG_EXTENDED_READ_FLOAT,
     reinterpret_cast<char*>(g_plugin_desc),
     nullptr, // hMainWindow (filled by WACUP)
     nullptr, // hDllInstance (filled by WACUP)

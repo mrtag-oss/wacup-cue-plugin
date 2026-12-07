@@ -214,10 +214,15 @@ void ExpandCueEntriesInPlaylist(bool force_autoplay) {
 
     // Pass 2: Remove duplicate standalone audio image files and superseded intra-batch bare .cue entries
     // FIRST (in reverse order) so playlist indices never shift underneath newly inserted CUE tracks!
+    const bool is_actively_playing =
+        (!has_bare_cue && SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_ISPLAYING) == 1);
     if ((remove_dup_audio && !referenced_audio_files.empty()) || !superseded_bare_indices.empty()) {
         for (int i = total - 1; i >= 0; --i) {
             bool should_delete = (superseded_bare_indices.count(i) > 0);
             if (!should_delete && remove_dup_audio && !referenced_audio_files.empty()) {
+                if (!has_bare_cue && is_actively_playing && i == orig_cur_pos) {
+                    continue; // Never rip out a non-CUE track that the user explicitly started playing
+                }
                 const wchar_t* fn = reinterpret_cast<const wchar_t*>(
                     SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(i), IPC_GETPLAYLISTFILEW));
                 if (fn && !IsAnyCueInput(fn) && referenced_audio_files.count(NormalizePathForCompare(fn)) > 0) {
@@ -497,7 +502,7 @@ LRESULT CALLBACK WinampSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     ScheduleCuePlaylistExpansion(false);
                 }
             } else {
-                ClearPendingStandaloneAlbumSync();
+                NotifyMediaLibraryCuePlayed(playing_fn);
             }
         }
     } else if (msg == WM_WA_IPC && lParam == IPC_PLAYING_FILE && wParam) {
@@ -513,7 +518,7 @@ LRESULT CALLBACK WinampSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                         ScheduleCuePlaylistExpansion(false);
                     }
                 } else {
-                    ClearPendingStandaloneAlbumSync();
+                    NotifyMediaLibraryCuePlayed(playing_w.c_str());
                 }
             }
         }
@@ -570,6 +575,54 @@ bool IsFileInWinampPlaylist(const wchar_t* path) {
         const wchar_t* fn = reinterpret_cast<const wchar_t*>(
             SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(i), IPC_GETPLAYLISTFILEW));
         if (fn && NormalizePathForCompare(fn) == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsCueForAudioFileInPlaylist(const std::wstring& audio_path) {
+    if (audio_path.empty() || !g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) {
+        return false;
+    }
+    const std::wstring audio_norm = NormalizePathForCompare(audio_path);
+    int total = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETLISTLENGTH));
+    if (total <= 0) {
+        return false;
+    }
+
+    std::unordered_set<std::wstring> checked_cues;
+    bool comp_loaded = false;
+    std::shared_ptr<const CueSheet> comp_sheet;
+    for (int i = 0; i < total; ++i) {
+        const wchar_t* fn = reinterpret_cast<const wchar_t*>(
+            SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(i), IPC_GETPLAYLISTFILEW));
+        if (!fn || !fn[0] || !IsAnyCueInput(fn)) {
+            continue;
+        }
+        std::wstring cue_path;
+        int trk = 0;
+        bool is_virt = false;
+        if (!ParseCueUri(fn, cue_path, trk, is_virt) || cue_path.empty()) {
+            continue;
+        }
+        if (!checked_cues.insert(NormalizePathForCompare(cue_path)).second) {
+            continue;
+        }
+        auto sheet = GetCachedCueSheet(cue_path);
+        if (!sheet || sheet->tracks.empty()) {
+            continue;
+        }
+        for (const auto& f : sheet->files) {
+            if (NormalizePathForCompare(f) == audio_norm) {
+                return true;
+            }
+        }
+        if (!comp_loaded) {
+            comp_loaded = true;
+            comp_sheet = FindCompanionCueForAudioFile(audio_path);
+        }
+        if (comp_sheet && comp_sheet->files.size() == 1 && AreCueSheetsSameAlbumSlot(*comp_sheet, *sheet)) {
             return true;
         }
     }
