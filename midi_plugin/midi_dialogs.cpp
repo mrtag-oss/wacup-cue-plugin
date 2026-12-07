@@ -29,6 +29,7 @@ constexpr int IDC_CHK_REVERB    = 1010;
 constexpr int IDC_CMB_REVERB    = 1011;
 constexpr int IDC_CHK_LOOP      = 1012;
 constexpr int IDC_CMB_WINMM     = 1013;
+constexpr int IDC_CHK_ML_AUTO   = 1014;
 
 // Control IDs for InfoBox dialog
 constexpr int IDC_INFO_EDIT     = 2001;
@@ -213,8 +214,9 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam
             }
             SendMessageW(hRev, CB_SETCURSEL, rev_sel, 0);
 
-            // Loop
+            // Loop & Media Library auto-add
             CheckDlgButton(hdlg, IDC_CHK_LOOP, st->settings.loop_playback ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(hdlg, IDC_CHK_ML_AUTO, st->settings.auto_add_playlist_to_ml ? BST_CHECKED : BST_UNCHECKED);
 
             // Windows MIDI Out devices
             st->devices = EnumerateMidiOutDevices();
@@ -293,6 +295,7 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam
                 st->settings.reverb_wet_pct = (rev_i >= 0 && rev_i < 5) ? kWet[rev_i] : 22;
 
                 st->settings.loop_playback = (IsDlgButtonChecked(hdlg, IDC_CHK_LOOP) == BST_CHECKED);
+                st->settings.auto_add_playlist_to_ml = (IsDlgButtonChecked(hdlg, IDC_CHK_ML_AUTO) == BST_CHECKED);
 
                 int dev_i = static_cast<int>(SendDlgItemMessageW(hdlg, IDC_CMB_WINMM, CB_GETCURSEL, 0, 0));
                 if (dev_i >= 0 && static_cast<size_t>(dev_i) < st->devices.size()) {
@@ -339,7 +342,7 @@ void ShowConfigDialog(HWND hwnd_parent, HINSTANCE hinst) {
     ConfigDialogState state;
     state.settings = GetPluginSettings();
 
-    DialogBuilder db(L"WACUP MIDI Synthesizer Configuration", 310, 240, DS_CENTER);
+    DialogBuilder db(L"WACUP MIDI Synthesizer Configuration", 310, 256, DS_CENTER);
 
     // Output backend group
     db.AddItem(0x0080, 0, 8, 6, 294, 44, BS_GROUPBOX, L"Output Engine");
@@ -349,7 +352,7 @@ void ShowConfigDialog(HWND hwnd_parent, HINSTANCE hinst) {
                L"System Windows MIDI Out (winmm.dll: GS Wavetable / VirtualMIDISynth / Port)");
 
     // Software synthesizer group
-    db.AddItem(0x0080, 0, 8, 55, 294, 114, BS_GROUPBOX, L"Software Synthesizer (TinySoundFont)");
+    db.AddItem(0x0080, 0, 8, 55, 294, 128, BS_GROUPBOX, L"Software Synthesizer (TinySoundFont)");
     db.AddItem(0x0082, 0, 16, 68, 52, 10, SS_LEFT, L"Sound Bank:");
     db.AddItem(0x0081, IDC_EDT_BANK, 68, 66, 134, 14, ES_AUTOHSCROLL | ES_READONLY | WS_BORDER | WS_TABSTOP, L"");
     db.AddItem(0x0080, IDC_BTN_BROWSE, 206, 65, 44, 15, BS_PUSHBUTTON | WS_TABSTOP, L"Browse...");
@@ -366,17 +369,19 @@ void ShowConfigDialog(HWND hwnd_parent, HINSTANCE hinst) {
     db.AddItem(0x0080, IDC_CHK_REVERB, 152, 122, 46, 11, BS_AUTOCHECKBOX | WS_TABSTOP, L"Reverb:");
     db.AddItem(0x0085, IDC_CMB_REVERB, 202, 120, 92, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
 
-    db.AddItem(0x0080, IDC_CHK_LOOP, 16, 146, 200, 12, BS_AUTOCHECKBOX | WS_TABSTOP,
+    db.AddItem(0x0080, IDC_CHK_LOOP, 16, 145, 270, 12, BS_AUTOCHECKBOX | WS_TABSTOP,
                L"Loop MIDI playback continuously");
+    db.AddItem(0x0080, IDC_CHK_ML_AUTO, 16, 160, 278, 12, BS_AUTOCHECKBOX | WS_TABSTOP,
+               L"Auto-add queued MIDI playlist tracks to Local Library");
 
     // System Windows MIDI Out group
-    db.AddItem(0x0080, 0, 8, 174, 294, 34, BS_GROUPBOX, L"System Windows MIDI Out Device");
-    db.AddItem(0x0082, 0, 16, 189, 50, 10, SS_LEFT, L"MIDI Port:");
-    db.AddItem(0x0085, IDC_CMB_WINMM, 68, 187, 226, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
+    db.AddItem(0x0080, 0, 8, 189, 294, 34, BS_GROUPBOX, L"System Windows MIDI Out Device");
+    db.AddItem(0x0082, 0, 16, 204, 50, 10, SS_LEFT, L"MIDI Port:");
+    db.AddItem(0x0085, IDC_CMB_WINMM, 68, 202, 226, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
 
     // OK / Cancel
-    db.AddItem(0x0080, IDOK, 198, 217, 50, 15, BS_DEFPUSHBUTTON | WS_TABSTOP, L"OK");
-    db.AddItem(0x0080, IDCANCEL, 252, 217, 50, 15, BS_PUSHBUTTON | WS_TABSTOP, L"Cancel");
+    db.AddItem(0x0080, IDOK, 198, 232, 50, 15, BS_DEFPUSHBUTTON | WS_TABSTOP, L"OK");
+    db.AddItem(0x0080, IDCANCEL, 252, 232, 50, 15, BS_PUSHBUTTON | WS_TABSTOP, L"Cancel");
 
     DialogBoxIndirectParamW(hinst, db.Finalize(), hwnd_parent, ConfigDlgProc,
                             reinterpret_cast<LPARAM>(&state));

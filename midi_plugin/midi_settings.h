@@ -24,6 +24,7 @@ struct PluginSettings {
     bool reverb_enabled = true;
     int reverb_wet_pct = 22;      // 0..60 (%)
     bool loop_playback = false;
+    bool auto_add_playlist_to_ml = true;  // Auto-add queued MIDI files in Playlist Editor to Local Library
     UINT winmm_device_id = MIDI_MAPPER;
     std::wstring winmm_device_name;  // Saved for stable matching if port order changes
 

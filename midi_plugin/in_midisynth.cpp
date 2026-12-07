@@ -2,6 +2,7 @@
 
 #include "../sdk/Winamp/in2.h"
 #include "../sdk/Winamp/wa_ipc.h"
+#include "../sdk/gen_ml/ml.h"
 
 #include "dls_loader.h"
 #include "midi_dialogs.h"
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace midisynth {
@@ -139,6 +141,7 @@ void LoadSettingsLocked() {
     g_settings.reverb_wet_pct = std::max(0, std::min(60, rev));
 
     g_settings.loop_playback = (GetPrivateProfileIntW(sec, L"loop_playback", 0, ini.c_str()) != 0);
+    g_settings.auto_add_playlist_to_ml = (GetPrivateProfileIntW(sec, L"auto_add_playlist_to_ml", 1, ini.c_str()) != 0);
 
     int dev = GetPrivateProfileIntW(sec, L"winmm_device_id", -1, ini.c_str());
     g_settings.winmm_device_id = (dev < 0) ? MIDI_MAPPER : static_cast<UINT>(dev);
@@ -167,6 +170,7 @@ void SaveSettingsLocked() {
     write_int(L"reverb_enabled", g_settings.reverb_enabled ? 1 : 0);
     write_int(L"reverb_wet_pct", g_settings.reverb_wet_pct);
     write_int(L"loop_playback", g_settings.loop_playback ? 1 : 0);
+    write_int(L"auto_add_playlist_to_ml", g_settings.auto_add_playlist_to_ml ? 1 : 0);
     int dev = (g_settings.winmm_device_id == MIDI_MAPPER) ? -1 : static_cast<int>(g_settings.winmm_device_id);
     write_int(L"winmm_device_id", dev);
     WritePrivateProfileStringW(sec, L"winmm_device_name", g_settings.winmm_device_name.c_str(), ini.c_str());
@@ -248,6 +252,181 @@ struct PlaybackState {
 
 PlaybackState g_play;
 std::mutex g_meta_mtx;
+
+// ---- Deferred Media Library auto-add for queued MIDI playlist tracks ----
+
+constexpr UINT WM_APP_SYNC_MIDI_ML = WM_APP + 0x51;
+constexpr UINT_PTR kTimerMlSync = 0x4D494449;
+constexpr wchar_t kMlHelperClass[] = L"WacupMidiMlHelperWnd";
+
+HWND g_ml_helper_hwnd = nullptr;
+ATOM g_ml_helper_atom = 0;
+LRESULT g_ipc_lib_get_wnd = 0;
+int g_ml_sync_retries = 0;
+
+std::wstring NormalizeLocalPathKey(const std::wstring& p) {
+    std::wstring out = p;
+    for (wchar_t& ch : out) {
+        if (ch == L'/') ch = L'\\';
+    }
+    if (!out.empty()) {
+        CharLowerBuffW(&out[0], static_cast<DWORD>(out.size()));
+    }
+    return out;
+}
+
+HWND GetMediaLibraryHwnd() {
+    HWND hw = g_mod.hMainWindow;
+    if (!hw || !IsWindow(hw)) return nullptr;
+
+    if (g_ipc_lib_get_wnd <= 65536) {
+        g_ipc_lib_get_wnd = SendMessageW(hw, WM_WA_IPC,
+                                         reinterpret_cast<WPARAM>("LibraryGetWnd"),
+                                         IPC_REGISTER_WINAMP_IPCMESSAGE);
+    }
+    if (g_ipc_lib_get_wnd > 65536) {
+        HWND h = reinterpret_cast<HWND>(SendMessageW(hw, WM_WA_IPC, 0, g_ipc_lib_get_wnd));
+        if (h && IsWindow(h)) return h;
+    }
+    // WACUP x64 integrates Media Library directly into Winamp.dll (IPC_GETWND wParam=4).
+    HWND h_wacup = reinterpret_cast<HWND>(SendMessageW(hw, WM_WA_IPC, 4, IPC_GETWND));
+    if (h_wacup && IsWindow(h_wacup)) return h_wacup;
+    return nullptr;
+}
+
+void RefreshMediaLibraryViews(HWND hwnd_ml) {
+    if (!hwnd_ml || !IsWindow(hwnd_ml)) return;
+    HWND cur_view = GetWindow(hwnd_ml, GW_CHILD);
+    while (cur_view) {
+        PostMessageW(cur_view, WM_ML_CHILDIPC, 0, ML_CHILDIPC_REFRESH_SEARCH);
+        cur_view = GetWindow(cur_view, GW_HWNDNEXT);
+    }
+}
+
+bool IsFileInLocalLibrary(HWND hwnd_ml, const std::wstring& path) {
+    if (!hwnd_ml || path.empty()) return false;
+    std::wstring query_buf = path;
+    mlQueryStructW q = {};
+    q.query = &query_buf[0];
+    q.max_results = 1;
+    SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_RUNQUERY_FILENAMEW);
+    bool found = (q.results.Size > 0);
+    if (q.results.Items) {
+        SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_FREEQUERYRESULTSW);
+    }
+    return found;
+}
+
+bool RunAutoAddPlaylistMidisToMediaLibrary() {
+    if (!GetPluginSettings().auto_add_playlist_to_ml) return true;
+    HWND hw = g_mod.hMainWindow;
+    if (!hw || !IsWindow(hw)) return true;
+
+    HWND hwnd_ml = GetMediaLibraryHwnd();
+    if (!hwnd_ml) return false;  // ML not ready yet; caller may retry
+
+    std::vector<std::wstring> midi_files;
+    std::unordered_set<std::wstring> seen;
+    constexpr size_t kMaxBatch = 500;
+
+    auto consider = [&](const wchar_t* fn) {
+        if (!fn || !fn[0] || midi_files.size() >= kMaxBatch) return;
+        if (wcsstr(fn, L"://") != nullptr) return;
+        std::wstring s(fn);
+        if (!IsMidiExtension(s)) return;
+        std::wstring key = NormalizeLocalPathKey(s);
+        if (!seen.insert(key).second) return;
+        DWORD attrs = GetFileAttributesW(s.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+        midi_files.push_back(std::move(s));
+    };
+
+    int total = static_cast<int>(SendMessageW(hw, WM_WA_IPC, 0, IPC_GETLISTLENGTH));
+    for (int i = 0; i < total && midi_files.size() < kMaxBatch; ++i) {
+        const wchar_t* fn = reinterpret_cast<const wchar_t*>(
+            SendMessageW(hw, WM_WA_IPC, static_cast<WPARAM>(i), IPC_GETPLAYLISTFILEW));
+        consider(fn);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_meta_mtx);
+        if (!g_play.current_file.empty()) consider(g_play.current_file.c_str());
+    }
+
+    if (midi_files.empty()) return true;
+
+    int added = 0;
+    for (const auto& f : midi_files) {
+        if (IsFileInLocalLibrary(hwnd_ml, f)) continue;
+        std::wstring mutable_path = f;
+        LMDB_FILE_ADD_INFOW add_info = {};
+        add_info.fileName = &mutable_path[0];
+        add_info.meta_mode = -1;
+        add_info.gues_mode = -1;
+        LRESULT res = SendMessageW(hwnd_ml, WM_ML_IPC,
+                                   reinterpret_cast<WPARAM>(&add_info),
+                                   ML_IPC_DB_ADDORUPDATEFILEW);
+        if (res == 1) {
+            ++added;
+        }
+    }
+
+    if (added > 0) {
+        SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_DB_SYNCDB);
+        RefreshMediaLibraryViews(hwnd_ml);
+        MidiLog(L"AutoAddPlaylistMidisToMediaLibrary: added %d/%zu MIDI tracks to Local Library",
+                added, midi_files.size());
+    }
+    return true;
+}
+
+LRESULT CALLBACK MlHelperWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_APP_SYNC_MIDI_ML) {
+        g_ml_sync_retries = 0;
+        SetTimer(hwnd, kTimerMlSync, 300, nullptr);
+        return 0;
+    }
+    if (msg == WM_TIMER && wParam == kTimerMlSync) {
+        KillTimer(hwnd, kTimerMlSync);
+        if (!RunAutoAddPlaylistMidisToMediaLibrary() && g_ml_sync_retries < 6) {
+            ++g_ml_sync_retries;
+            SetTimer(hwnd, kTimerMlSync, 600, nullptr);
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void InitMlHelperWindow() {
+    if (g_ml_helper_hwnd && IsWindow(g_ml_helper_hwnd)) return;
+    HINSTANCE hi = g_hinst ? g_hinst : GetModuleHandleW(nullptr);
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = MlHelperWndProc;
+    wc.hInstance = hi;
+    wc.lpszClassName = kMlHelperClass;
+    g_ml_helper_atom = RegisterClassW(&wc);
+    g_ml_helper_hwnd = CreateWindowExW(0, kMlHelperClass, L"", 0, 0, 0, 0, 0,
+                                       HWND_MESSAGE, nullptr, hi, nullptr);
+}
+
+void ShutdownMlHelperWindow() {
+    if (g_ml_helper_hwnd && IsWindow(g_ml_helper_hwnd)) {
+        KillTimer(g_ml_helper_hwnd, kTimerMlSync);
+        DestroyWindow(g_ml_helper_hwnd);
+    }
+    g_ml_helper_hwnd = nullptr;
+    if (g_ml_helper_atom) {
+        HINSTANCE hi = g_hinst ? g_hinst : GetModuleHandleW(nullptr);
+        UnregisterClassW(kMlHelperClass, hi);
+        g_ml_helper_atom = 0;
+    }
+    g_ipc_lib_get_wnd = 0;
+}
+
+void ScheduleAutoAddPlaylistMidis() {
+    if (g_ml_helper_hwnd && IsWindow(g_ml_helper_hwnd)) {
+        PostMessageW(g_ml_helper_hwnd, WM_APP_SYNC_MIDI_ML, 0, 0);
+    }
+}
 
 // Plugin description & file extensions
 // Note: Under UNICODE_INPUT_PLUGIN (IN_VER_U), In_Module::description is UTF-16LE on BOTH x86 and x64,
@@ -480,11 +659,13 @@ int __cdecl Init() {
         std::lock_guard<std::mutex> lock(g_settings_mtx);
         LoadSettingsLocked();
     }
+    InitMlHelperWindow();
     return IN_INIT_SUCCESS;
 }
 
 void __cdecl Quit() {
     MidiLog(L"Quit()");
+    ShutdownMlHelperWindow();
     Stop();
     ClearInfoCache();
     SoundBankCache::Instance().Clear();
@@ -593,6 +774,9 @@ int __cdecl Play(const in_char* fn) {
                 g_mod.SetInfo(0, 44, 2, 1);
             }
             MidiLog(L"Started WinMM playback dev=%u dur=%dms", dev_id, g_play.duration_ms);
+            if (settings.auto_add_playlist_to_ml) {
+                ScheduleAutoAddPlaylistMidis();
+            }
             return 0;
         }
         MidiLog(L"WinMM open failed, falling back to Software PCM Synth");
@@ -644,6 +828,9 @@ int __cdecl Play(const in_char* fn) {
             srate, bs.preset_count, g_play.duration_ms);
 
     g_play.decode_thread = std::thread(PcmDecodeThreadMain);
+    if (settings.auto_add_playlist_to_ml) {
+        ScheduleAutoAddPlaylistMidis();
+    }
     return 0;
 }
 
