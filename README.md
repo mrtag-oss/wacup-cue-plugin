@@ -1,4 +1,4 @@
-# WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`), x64 Plug-in Loader (`gen_bigclock2.dll`) & MIDI Synthesizer Plug-in (`in_midisynth.dll`)
+# WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`), x64 Plug-in Loader (`gen_bigclock2.dll`), MIDI Synthesizer (`in_midisynth.dll`) & TAK Audio Decoder (`in_takdeco.dll`)
 
 **English** | [Русский](README.ru.md)
 
@@ -7,6 +7,7 @@ Native **x86 (32-bit)** and **x64 (64-bit)** components for **WACUP (WinAmp Comm
 2. **`nde.dll`** — drop-in **SQLite 3.54.1**-backed replacement for WACUP's Nullsoft Database Engine (`nde.dll`), with full 75-ordinal ABI compatibility, NDE query compiler, and automatic one-time migration from existing `.dat`/`.idx` (`NDETABLE` v1 / `NDETBLv2`) databases.
 3. **`gen_bigclock2.dll` (x64)** — zero-patch **third-party x64 plug-in loader** for 64-bit WACUP builds, enabling native 64-bit third-party `in_*.dll`, `gen_*.dll`, `out_*.dll`, and `ml_*.dll` plug-ins along with automatic file-type registration in Open file(s) and Media Library.
 4. **`in_midisynth.dll` (x86 & x64)** — standalone hybrid MIDI input plug-in supporting `.mid`, `.midi`, `.rmi`, `.rmid`, `.kar`, and `.smf` with an embedded **TinySoundFont** software PCM synthesizer (any `.sf2` SoundFont or automatic built-in Windows `gm.dls` Roland GS bank + stereo reverb), optional **System Windows MIDI Out (`winmm.dll`)** backend, `ExtendedRead` support, and native Configure / `Alt+3` Track Info dialogs.
+5. **`in_takdeco.dll` (x86 & x64)** — standalone Unicode `.tak` (Tom's lossless Audio Kompressor) input plug-in built against **TAK 2.3.3 SDK** (`tak_deco_lib.dll`), supporting 8/16/24-bit & multichannel PCM, sample-accurate seeking, full UTF-8 **APEv2** metadata reading & atomic tag editing, ReplayGain, `ExtendedRead` (16/24-bit int & 32-bit float), Media Library integration on both x86 and x64, and native Configure / `Alt+3` Track Info & Tag Editor dialogs.
 
 > Named `in_cuesheet.dll` (not `in_cue.dll`) because WACUP disables legacy `in_cue.dll` / `gen_cue.dll` in `profile.ini` by default.
 
@@ -131,6 +132,26 @@ Close WACUP completely, then run:
 
 ---
 
+## 5. Standalone TAK Lossless Audio Decoder Plug-in (`in_takdeco.dll`)
+
+Native **x86** and **x64** Unicode `.tak` input plug-in (`tak_plugin/`) backed by Thomas Becker's official **TAK 2.3.3 SDK** (`tak_deco_lib.dll`), completely independent of `in_cuesheet.dll`:
+
+- **Full TAK 2.3.3 lossless decoding (`tak_plugin/tak_api.cpp`, `tak_plugin/tak_player.cpp`)**: Full Win32 Unicode (`CreateFileW`) stream I/O interface (supports Cyrillic/Unicode paths), 8/16/24-bit mono/stereo/multichannel PCM, sample-accurate seeking, automatic 24-bit output mode with safe 16-bit fallback when the active `outMod` rejects 24-bit, 24->16-bit visualization downconversion (`SAAddPCMData`/`VSAAddPCMData`), live frame bitrate readout, and configurable damaged-frame skipping / CPU SIMD optimizations.
+- **Full UTF-8 APEv2 metadata & atomic tag editor (`tak_plugin/apev2_tag.cpp`, `tak_plugin/tak_dialogs.cpp`)**: Reads APEv2 tags via the official `tak_SSD_GetAPEv2Tag` API with `Track`/`Disc` `N/Total` splitting, ReplayGain fields, and `lossless=1` / `samplerate` / `bitrate` / `formatinformation` reporting; exports `winampGetExtendedFileInfoW`, `winampSetExtendedFileInfoW`, and `winampWriteExtendedFileInfo` (with full WACUP x64 `In_Module::wacup_flags` support) for native Media Library scanning and in-place atomic APEv2 tag editing (preserving untouched/binary items such as cover art), plus native Win32 Configure and `Alt+3` Track Info & APEv2 Tag Editor dialogs.
+- **ExtendedRead (`tak_plugin/in_takdeco.cpp`)**: Exports `winampGetExtendedRead_openW`, `winampGetExtendedRead_openW_float` (32-bit IEEE float), `_getData`, `_setTime`, and `_close` for Waveform Seeker, ReplayGain Scanner, and Format Converter.
+
+### Installing / Uninstalling `in_takdeco.dll`
+
+Close WACUP completely, then run:
+```powershell
+.\install_tak.bat            # Installs x86 & x64 in_takdeco.dll + tak_deco_lib.dll; disables legacy x86 in_tak.dll -> in_tak.dll.off
+.\install_tak.bat -Uninstall # Removes in_takdeco.dll and restores legacy x86 in_tak.dll
+```
+
+> **Note:** On 64-bit WACUP, make sure `gen_bigclock2.dll` (`.\install_x64_loader.bat`) is installed so 64-bit WACUP loads third-party x64 input plug-ins.
+
+---
+
 ## Building & Testing
 
 Set `WACUP_TOOLCHAIN_DIR` (or pass `-GxxX86Path` / `-GxxX64Path` for MinGW/w64devkit `g++.exe`):
@@ -147,6 +168,9 @@ Set `WACUP_TOOLCHAIN_DIR` (or pass `-GxxX86Path` / `-GxxX64Path` for MinGW/w64de
 
 # Build standalone MIDI Synthesizer plug-in (x86 & x64) + unit/ABI tests
 .\build_midi.ps1 -Arch all
+
+# Build standalone TAK Lossless Audio Decoder plug-in (x86 & x64) + unit/ABI tests
+.\build_tak.ps1 -Arch all
 ```
 
 Outputs:
@@ -154,3 +178,4 @@ Outputs:
 - `build\{x86,x64}\nde.dll`, `test_nde_sqlite.exe`
 - `build\x64\gen_bigclock2.dll`, `test_x64_loader.exe`
 - `build\{x86,x64}\in_midisynth.dll`, `test_midisynth.exe`
+- `build\{x86,x64}\in_takdeco.dll`, `tak_deco_lib.dll`, `test_takdeco.exe`

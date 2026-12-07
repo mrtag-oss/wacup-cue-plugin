@@ -54,6 +54,16 @@ class api_service;
 // Use this if you queried for the replay gain preamp parameter and used it. This is new to 5.54 clients.
 #define IN_MODULE_FLAG_REPLAYGAIN_PREAMP 16
 #ifdef _WIN64
+// WACUP x64 In_Module::wacup_flags bitmask (verified by disassembling WACUP x64 Winamp.dll
+// and native x64 in_*.dll modules):
+#define IN_MODULE_WACUP_FLAG_EXTENDED_CALLBACK      0x00000001u // Has extra callback pointer at +0x108
+#define IN_MODULE_WACUP_FLAG_GET_EXTENDED_FILE_INFO 0x00000002u // Exports winampGetExtendedFileInfoW (required by ML/metadata!)
+#define IN_MODULE_WACUP_FLAG_SET_EXTENDED_FILE_INFO 0x00000004u // Exports winampSetExtendedFileInfoW + winampWriteExtendedFileInfo
+#define IN_MODULE_WACUP_FLAG_UNIFIED_FILE_INFO      0x00000008u // Exports winampUseUnifiedFileInfoDlg / winampAddUnifiedFileInfoPane
+#define IN_MODULE_WACUP_FLAG_EXTENDED_READ          0x00000020u // Exports winampGetExtendedRead_openW (+ getData/setTime/close)
+#define IN_MODULE_WACUP_FLAG_EXTENDED_READ_FLOAT    0x00000080u // Exports winampGetExtendedRead_openW_float
+#define IN_MODULE_WACUP_FLAG_VIDEO                  0x00000200u // Plug-in can play video streams
+
 // WACUP x64 uses a streamlined 64-bit In_Module ABI (verified against Winamp.dll & in_flac.dll x64):
 // - Pause and UnPause are merged into a single callback: void (*Pause)(int paused) at +0x70
 // - Legacy vis callbacks (SAGetMode, SAAdd, VSAAddPCMData, VSAGetMode, VSAAdd, VSASetInfo)
@@ -61,7 +71,7 @@ class api_service;
 typedef struct
 {
   int version;              // +0x00: module type (IN_VER / IN_VER_RET)
-  unsigned int wacup_flags; // +0x04: WACUP x64 internal flags (0 for standard plugins)
+  unsigned int wacup_flags; // +0x04: WACUP x64 capability flags (IN_MODULE_WACUP_FLAG_*)
   char *description;        // +0x08: description of module (wchar_t* when (version & 0xFFFFFF) > 0x100)
 
   HWND hMainWindow;         // +0x10: Winamp/WACUP main window (filled in by host)

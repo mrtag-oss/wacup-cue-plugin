@@ -1,0 +1,12 @@
+LIBRARY in_takdeco
+EXPORTS
+    winampGetInModule2
+    winampUninstallPlugin
+    winampGetExtendedFileInfoW
+    winampSetExtendedFileInfoW
+    winampWriteExtendedFileInfo
+    winampGetExtendedRead_openW
+    winampGetExtendedRead_openW_float
+    winampGetExtendedRead_getData
+    winampGetExtendedRead_setTime
+    winampGetExtendedRead_close
