@@ -8,7 +8,7 @@ Native **x86 (32-bit)** and **x64 (64-bit)** components for **WACUP (WinAmp Comm
 3. **`gen_bigclock2.dll` (x64)** — zero-patch **third-party x64 plug-in loader** for 64-bit WACUP builds, enabling native 64-bit third-party `in_*.dll`, `gen_*.dll`, `out_*.dll`, and `ml_*.dll` plug-ins along with automatic file-type registration in Open file(s) and Media Library.
 4. **`in_midisynth.dll` (x86 & x64)** — standalone hybrid MIDI input plug-in supporting `.mid`, `.midi`, `.rmi`, `.rmid`, `.kar`, and `.smf` with an embedded **TinySoundFont** software PCM synthesizer (any `.sf2` SoundFont or automatic built-in Windows `gm.dls` Roland GS bank + stereo reverb), optional **System Windows MIDI Out (`winmm.dll`)** backend, `ExtendedRead` support, and native Configure / `Alt+3` Track Info dialogs.
 5. **`in_takdeco.dll` (x86 & x64)** — standalone Unicode `.tak` (Tom's lossless Audio Kompressor) input plug-in built against **TAK 2.3.3 SDK** (`tak_deco_lib.dll`), supporting 8/16/24-bit & multichannel PCM, sample-accurate seeking, full UTF-8 **APEv2** metadata reading & atomic tag editing, ReplayGain, `ExtendedRead` (16/24-bit int & 32-bit float), Media Library integration on both x86 and x64, and native Configure / `Alt+3` Track Info & Tag Editor dialogs.
-6. **`in_mfwma.dll` (x64, optional x86)** — standalone Windows Media Audio (`.wma`) input plug-in powered by native **Windows Media Foundation** (`mfplat.dll` + `mfreadwrite.dll`), replacing DirectShow (`in_what.dll` / `quartz.dll`, which hits a `0xC0000409` CFG crash on 64-bit WACUP) with fast pure-C++ ASF header/tag parsing (Standard, Pro 24-bit/surround, Lossless, Voice), Shell `IPropertyStore` tag editing, `ExtendedRead` (16/24-bit int & 32-bit float), and native Configure / `Alt+3` dialogs.
+6. **`in_mfwma.dll` (x86 & x64)** — standalone Windows Media Audio (`.wma`) input plug-in powered by native **Windows Media Foundation** (`mfplat.dll` + `mfreadwrite.dll`), replacing DirectShow (`in_what.dll` / `quartz.dll`, which hits a `0xC0000409` CFG crash on both x64 and x86) with fast pure-C++ ASF header/tag parsing (Standard, Pro 24-bit/surround, Lossless, Voice), Shell `IPropertyStore` tag editing, `ExtendedRead` (16/24-bit int & 32-bit float), and native Configure / `Alt+3` dialogs.
 
 > Named `in_cuesheet.dll` (not `in_cue.dll`) because WACUP disables legacy `in_cue.dll` / `gen_cue.dll` in `profile.ini` by default.
 
@@ -155,7 +155,7 @@ Close WACUP completely, then run:
 
 ## 6. Standalone WMA Media Foundation Decoder Plug-in (`in_mfwma.dll`)
 
-Native **x64** (and optionally x86) `.wma` input plug-in (`wma_plugin/`) backed by **Windows Media Foundation**, completely avoiding DirectShow / `quartz.dll`:
+Native **x86** and **x64** `.wma` input plug-in (`wma_plugin/`) backed by **Windows Media Foundation**, completely avoiding DirectShow / `quartz.dll`:
 
 - **Media Foundation decoding (`wma_plugin/wma_mf_decoder.cpp`)**: Supports WMA Standard, WMA Pro (24-bit & multichannel with optional stereo downmix / automatic fallback), WMA Lossless (`lossless=1`, 16/24-bit PCM), and WMA Voice, with sample-accurate ASF keyframe pre-roll seeking and strict single-thread COM isolation.
 - **Fast native ASF parser & Shell tag editor (`wma_plugin/asf_tag.cpp`, `wma_plugin/wma_dialogs.cpp`)**: Parses ASF File Properties, Stream Properties, Content Description, Extended Content Description, and Header Extension Metadata/Metadata Library objects (including `WM/Picture` cover art and ReplayGain) in `< 0.1 ms` per file without spinning up COM/MF during Media Library scans; edits standard WMA tags via Windows Shell `IPropertyStore` (`winampSetExtendedFileInfoW` / `winampWriteExtendedFileInfo` + `Alt+3` dialog).
@@ -165,11 +165,11 @@ Native **x64** (and optionally x86) `.wma` input plug-in (`wma_plugin/`) backed 
 
 Close WACUP completely, then run:
 ```powershell
-.\install_wma.bat            # Installs build\x64\in_mfwma.dll -> C:\Program Files\WACUP\Plugins\
+.\install_wma.bat            # Installs x86 & x64 in_mfwma.dll -> WACUP\Plugins\
 .\install_wma.bat -Uninstall # Removes in_mfwma.dll
 ```
 
-> **Note:** Requires `gen_bigclock2.dll` (`.\install_x64_loader.bat`) on 64-bit WACUP. Pass `-Arch both` if you also want to install the x86 build.
+> **Note:** On 64-bit WACUP, requires `gen_bigclock2.dll` (`.\install_x64_loader.bat`). On 32-bit WACUP, `in_mfwma.dll` sorts alphabetically ahead of `in_what.dll` and takes priority for `.wma` automatically.
 
 ---
 
@@ -193,8 +193,8 @@ Set `WACUP_TOOLCHAIN_DIR` (or pass `-GxxX86Path` / `-GxxX64Path` for MinGW/w64de
 # Build standalone TAK Lossless Audio Decoder plug-in (x86 & x64) + unit/ABI tests
 .\build_tak.ps1 -Arch all
 
-# Build standalone WMA Media Foundation Decoder plug-in (x64, or -Arch all) + unit/ABI tests
-.\build_wma.ps1 -Arch x64
+# Build standalone WMA Media Foundation Decoder plug-in (x86 & x64) + unit/ABI tests
+.\build_wma.ps1 -Arch all
 ```
 
 Outputs:
@@ -203,4 +203,4 @@ Outputs:
 - `build\x64\gen_bigclock2.dll`, `test_x64_loader.exe`
 - `build\{x86,x64}\in_midisynth.dll`, `test_midisynth.exe`
 - `build\{x86,x64}\in_takdeco.dll`, `tak_deco_lib.dll`, `test_takdeco.exe`
-- `build\x64\in_mfwma.dll`, `test_mfwma.exe`
+- `build\{x86,x64}\in_mfwma.dll`, `test_mfwma.exe`

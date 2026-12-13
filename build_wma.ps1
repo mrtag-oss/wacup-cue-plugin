@@ -1,6 +1,6 @@
 param(
     [ValidateSet("x86", "x64", "all")]
-    [string]$Arch = "x64",
+    [string]$Arch = "all",
     [string]$GxxX86Path = "",
     [string]$GxxX64Path = "",
     [switch]$SkipTests

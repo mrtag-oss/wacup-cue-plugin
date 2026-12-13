@@ -1,6 +1,6 @@
 param(
-    [ValidateSet("x64", "x86", "both", "auto")]
-    [string]$Arch = "x64",
+    [ValidateSet("auto", "x86", "x64", "both")]
+    [string]$Arch = "auto",
     [string]$WacupX86Dir = "C:\Program Files (x86)\WACUP",
     [string]$WacupX64Dir = "C:\Program Files\WACUP",
     [switch]$Uninstall
