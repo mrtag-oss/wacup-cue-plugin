@@ -38,6 +38,7 @@ struct MidiSongInfo {
 
     std::wstring title;
     std::wstring artist;
+    std::wstring album;
     std::wstring copyright;
     std::wstring comment;
     std::wstring genre;

@@ -339,7 +339,7 @@ int wmain(int argc, wchar_t** argv) {
             using ExtInfoFn = int(__cdecl*)(const wchar_t*, const char*, wchar_t*, size_t);
             using SetExtInfoFn = int(__cdecl*)(const wchar_t*, const char*, const wchar_t*);
             using WriteExtInfoFn = int(__cdecl*)();
-            using ExtOpenFn = intptr_t(__cdecl*)(const wchar_t*, int*, int*, int*, int*);
+            using ExtOpenFn = intptr_t(__cdecl*)(const wchar_t*, intptr_t*, int*, int*, int*);
             using ExtGetFn = intptr_t(__cdecl*)(intptr_t, char*, size_t, int*);
             using ExtSetTimeFn = int(__cdecl*)(intptr_t, int);
             using ExtCloseFn = void(__cdecl*)(intptr_t);
@@ -417,10 +417,11 @@ int wmain(int argc, wchar_t** argv) {
                 CHECK(pExtInfo(tak16_uni.c_str(), "title", val, 512) == 1 && wcscmp(val, L"Ночная Симфония") == 0,
                       "Untouched Cyrillic title preserved");
 
-                // ExtendedRead 16-bit + 24-bit + 32-bit float
-                int sz = 0, bps = 0, nch = 0, sr = 0;
+                // ExtendedRead 16-bit + 24-bit + 32-bit float (initialize sz=-1 to verify full 64-bit size write on x64)
+                intptr_t sz = -1;
+                int bps = 0, nch = 0, sr = 0;
                 intptr_t h24 = pExtOpen(tak24.c_str(), &sz, &bps, &nch, &sr);
-                CHECK(h24 != 0 && bps == 24 && nch == 2 && sr == 96000 && sz == static_cast<int>(pcm24_bytes.size()),
+                CHECK(h24 != 0 && bps == 24 && nch == 2 && sr == 96000 && sz == static_cast<intptr_t>(pcm24_bytes.size()),
                       "ExtendedRead_openW (24-bit 96kHz)");
                 if (h24) {
                     char rbuf[12288];

@@ -141,7 +141,7 @@ std::vector<uint8_t> WrapInRiffMidi(const std::vector<uint8_t>& smf) {
     PushLE32(body, static_cast<uint32_t>(smf.size()));
     body.insert(body.end(), smf.begin(), smf.end());
     if (smf.size() & 1u) body.push_back(0);
-    // LIST INFO with IART = "RIFF Composer"
+    // LIST INFO with IART = "RIFF Composer" and IPRD = "RIFF Album '95"
     std::vector<uint8_t> info;
     info.insert(info.end(), {'I','N','F','O'});
     const char* art = "RIFF Composer";
@@ -150,6 +150,12 @@ std::vector<uint8_t> WrapInRiffMidi(const std::vector<uint8_t>& smf) {
     PushLE32(info, alen);
     info.insert(info.end(), art, art + alen);
     if (alen & 1u) info.push_back(0);
+    const char* alb = "RIFF Album '95";
+    uint32_t blen = static_cast<uint32_t>(std::strlen(alb) + 1);
+    info.insert(info.end(), {'I','P','R','D'});
+    PushLE32(info, blen);
+    info.insert(info.end(), alb, alb + blen);
+    if (blen & 1u) info.push_back(0);
 
     body.insert(body.end(), {'L','I','S','T'});
     PushLE32(body, static_cast<uint32_t>(info.size()));
@@ -256,6 +262,7 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(ParseMidiMemory(rmid.data(), rmid.size(), rsong, &err), err.c_str());
     CHECK(rsong.info.container == MidiFileContainer::Riff, "RIFF MIDI container");
     CHECK(rsong.info.artist == L"RIFF Composer", "RIFF INFO IART artist");
+    CHECK(rsong.info.album == L"RIFF Album '95", "RIFF INFO IPRD album");
     CHECK(rsong.info.title == L"Test Symphony", "RIFF embedded SMF title");
     CHECK(rsong.info.duration_ms == 1500, "RIFF duration 1500ms");
 
@@ -348,7 +355,7 @@ int wmain(int argc, wchar_t** argv) {
         if (hm) {
             using GetInModFn = In_Module* (__cdecl*)();
             using ExtInfoFn = int (__cdecl*)(const wchar_t*, const char*, wchar_t*, size_t);
-            using ExtOpenFn = intptr_t (__cdecl*)(const wchar_t*, int*, int*, int*, int*);
+            using ExtOpenFn = intptr_t (__cdecl*)(const wchar_t*, intptr_t*, int*, int*, int*);
             using ExtGetFn = intptr_t (__cdecl*)(intptr_t, char*, size_t, int*);
             using ExtSetTimeFn = int (__cdecl*)(intptr_t, int);
             using ExtCloseFn = void (__cdecl*)(intptr_t);
@@ -417,8 +424,9 @@ int wmain(int argc, wchar_t** argv) {
                 CHECK(pExtInfo(test_mid.c_str(), "track", val, 256) == 1 && wcscmp(val, L"2") == 0,
                       "ExtendedFileInfoW track=2 (inferred from level2)");
 
-                // ExtendedRead 16-bit PCM + seek
-                int sz = 0, bps = 0, nch = 0, sr = 0;
+                // ExtendedRead 16-bit PCM + seek (initialize sz=-1 to catch 32-bit vs 64-bit size ABI mismatch)
+                intptr_t sz = -1;
+                int bps = 0, nch = 0, sr = 0;
                 intptr_t h = pExtOpen(test_mid.c_str(), &sz, &bps, &nch, &sr);
                 CHECK(h != 0 && bps == 16 && nch == 2 && sr == 44100 && sz > 0, "ExtendedRead_openW");
                 if (h) {

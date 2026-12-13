@@ -566,20 +566,52 @@ bool TokenizeNdeQuery(const wchar_t* q, std::vector<Token>& out) {
             }
             continue;
         }
-        if (ch == L'"' || ch == L'\'') {
-            wchar_t quote = ch;
+        if (ch == L'"') {
             ++p;
-            std::wstring val;
+            const wchar_t* start = p;
             // Winamp/WACUP NDE strings do NOT use backslash escaping so Windows folder paths
             // like (filename BEGINSLIKE "C:\Music\") terminate cleanly at the closing quote.
             // Special characters are percent-encoded by ml_ll (e.g. %27, %22, %25, %5B, %5D).
-            while (*p && *p != quote) {
-                val.push_back(*p++);
+            while (*p && *p != L'"') {
+                ++p;
             }
-            if (*p != quote) return false; // unclosed string literal
+            if (*p != L'"') return false; // unclosed double-quoted string literal
+            std::wstring val(start, static_cast<size_t>(p - start));
             ++p;
             out.push_back({TokKind::String, UnescapeNdeQueryToken(val), true});
             continue;
+        }
+        if (ch == L'\'') {
+            // Single quotes may wrap a literal ('Pink Floyd'), OR start a bare word ('93, '90s).
+            // Only treat as a quoted string if a matching closing quote appears before any
+            // unbalanced ')' and is followed by end-of-input, whitespace, or a query delimiter
+            // (so `(album HAS '93) AND (artist HAS O'Connor)` does not merge across clauses).
+            const wchar_t* scan = p + 1;
+            int paren_depth = 0;
+            const wchar_t* close_q = nullptr;
+            while (*scan) {
+                if (*scan == L'(') {
+                    ++paren_depth;
+                } else if (*scan == L')') {
+                    if (paren_depth == 0) break;
+                    --paren_depth;
+                } else if (*scan == L'\'') {
+                    wchar_t nxt = scan[1];
+                    if (nxt == 0 || std::iswspace(nxt) || nxt == L')' || nxt == L'&' ||
+                        nxt == L'|' || nxt == L'!' || nxt == L'=' || nxt == L'<' || nxt == L'>') {
+                        close_q = scan;
+                        break;
+                    }
+                }
+                ++scan;
+            }
+            if (close_q) {
+                std::wstring val(p + 1, static_cast<size_t>(close_q - (p + 1)));
+                p = close_q + 1;
+                out.push_back({TokKind::String, UnescapeNdeQueryToken(val), true});
+                continue;
+            }
+            // Fall through to bare word for lone leading apostrophe (e.g. album HAS '93)
         }
         if (ch == L'[') {
             ++p;
@@ -593,12 +625,13 @@ bool TokenizeNdeQuery(const wchar_t* q, std::vector<Token>& out) {
             continue;
         }
 
-        // Bare word / value token (stops at whitespace or operator delimiters)
+        // Bare word / value token (stops at whitespace or operator delimiters;
+        // apostrophes are valid inside bare words like O'Connor, Ain't, '90s).
         std::wstring word;
         while (*p && !std::iswspace(*p) &&
                *p != L'(' && *p != L')' && *p != L'&' && *p != L'|' &&
                *p != L'!' && *p != L'=' && *p != L'<' && *p != L'>' &&
-               *p != L'"' && *p != L'\'' && *p != L'[' && *p != L']') {
+               *p != L'"' && *p != L'[' && *p != L']') {
             word.push_back(*p++);
         }
         if (word.empty()) return false;
@@ -759,9 +792,19 @@ private:
         bool val_is_bracket = false;
         if (IsBinaryOp(op_tok.kind)) {
             const Token& vt = Peek();
-            if (vt.kind == TokKind::End || vt.kind == TokKind::RParen ||
-                vt.kind == TokKind::And || vt.kind == TokKind::Or) {
+            if (vt.kind == TokKind::End || vt.kind == TokKind::RParen) {
                 return false;
+            }
+            if (vt.kind == TokKind::And || vt.kind == TokKind::Or) {
+                // Allow bare keyword words like `title HAS and` when followed by end/paren/combinator,
+                // while still rejecting missing operands like `artist = & title = foo`.
+                const bool is_word_kw = (vt.text != L"&" && vt.text != L"|");
+                TokKind next_k = Peek(1).kind;
+                if (!is_word_kw ||
+                    (next_k != TokKind::End && next_k != TokKind::RParen &&
+                     next_k != TokKind::And && next_k != TokKind::Or)) {
+                    return false;
+                }
             }
             val_str = vt.text;
             val_is_bracket = (vt.kind == TokKind::Bracket);

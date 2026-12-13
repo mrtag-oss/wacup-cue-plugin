@@ -21,7 +21,7 @@ HMODULE g_self_module = nullptr;
 
 typedef In_Module* (__cdecl *GetInModule2Fn)();
 typedef int (__cdecl *GetExtendedFileInfoWFn)(const wchar_t* fn, const char* data, wchar_t* dest, size_t destlen);
-typedef intptr_t (__cdecl *ExtReadOpenWFn)(const wchar_t* fn, int* size, int* bps, int* nch, int* srate);
+typedef intptr_t (__cdecl *ExtReadOpenWFn)(const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate);
 typedef intptr_t (__cdecl *ExtReadGetDataFn)(intptr_t handle, char* dest, size_t len, int* killswitch);
 typedef int (__cdecl *ExtReadSetTimeFn)(intptr_t handle, int millisecs);
 typedef void (__cdecl *ExtReadCloseFn)(intptr_t handle);
@@ -348,7 +348,8 @@ bool ProbeViaWacupPlugin(const std::wstring& path, AudioFormatInfo& out_info) {
 
     if ((info.duration_ms <= 0 || info.sample_rate == 0 || info.channels == 0) &&
         procs.ext_open && procs.ext_close) {
-        int size = -1, bps = 16, nch = 0, srate = 0;
+        intptr_t size = -1;
+        int bps = 16, nch = 0, srate = 0;
         intptr_t h = procs.ext_open(path.c_str(), &size, &bps, &nch, &srate);
         if (h) {
             if (srate > 0) info.sample_rate = static_cast<uint32_t>(srate);
@@ -404,7 +405,7 @@ bool WacupExtendedDecoder::Open(const std::wstring& path, int64_t start_frames, 
         return false;
     }
 
-    int size = -1;
+    intptr_t size = -1;
     int bps = (preferred_bps > 0) ? preferred_bps : 16;
     int nch = 0;
     int srate = 0;
@@ -566,7 +567,8 @@ bool WacupExtendedDecoder::SeekToTrackMs(int64_t rel_ms, int* killswitch) {
         if (!fn_open_ || !fn_close_ || path_.empty()) return false;
         fn_close_(handle_);
         handle_ = 0;
-        int sz = -1, b = preferred_bps_, nc = 0, sr = 0;
+        intptr_t sz = -1;
+        int b = preferred_bps_, nc = 0, sr = 0;
         handle_ = fn_open_(path_.c_str(), &sz, &b, &nc, &sr);
         if (!handle_) return false;
         cur_abs_sample_ = 0;

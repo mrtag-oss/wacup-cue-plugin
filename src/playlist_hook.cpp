@@ -622,7 +622,8 @@ bool IsCueForAudioFileInPlaylist(const std::wstring& audio_path) {
             comp_loaded = true;
             comp_sheet = FindCompanionCueForAudioFile(audio_path);
         }
-        if (comp_sheet && comp_sheet->files.size() == 1 && AreCueSheetsSameAlbumSlot(*comp_sheet, *sheet)) {
+        if (comp_sheet && comp_sheet->files.size() == 1 && comp_sheet->tracks.size() > 1 &&
+            AreCueSheetsSameAlbumSlot(*comp_sheet, *sheet)) {
             return true;
         }
     }

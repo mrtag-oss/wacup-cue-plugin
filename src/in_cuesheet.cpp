@@ -819,7 +819,16 @@ struct ExtendedReadContext {
     std::vector<uint8_t> pcm_scratch;
 };
 
-intptr_t OpenExtendedReadInternal(const wchar_t* fn, int* size, int* bps, int* nch, int* srate, bool as_float) {
+bool IsLosslessCodecName(const std::wstring& codec) {
+    if (codec.empty()) return false;
+    std::wstring u = ToLowerUnicodeW(codec);
+    return u == L"flac" || u == L"wav" || u == L"pcm" || u == L"tta" || u == L"tak" ||
+           u == L"wv" || u == L"wavpack" || u == L"ape" || u == L"alac" || u == L"shn" ||
+           u == L"aiff" || u == L"aif" || u == L"dsf" || u == L"dff" ||
+           u.find(L"lossless") != std::wstring::npos;
+}
+
+intptr_t OpenExtendedReadInternal(const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate, bool as_float) {
     if (!fn || !fn[0] || !IsAnyCueInput(fn)) {
         return 0;
     }
@@ -852,10 +861,10 @@ intptr_t OpenExtendedReadInternal(const wchar_t* fn, int* size, int* bps, int* n
                               static_cast<int64_t>(out_bps / 8);
         if (total_bytes <= 0) {
             *size = -1;
-        } else if (total_bytes > INT_MAX) {
-            *size = INT_MAX;
+        } else if (total_bytes > static_cast<int64_t>(INTPTR_MAX)) {
+            *size = INTPTR_MAX;
         } else {
-            *size = static_cast<int>(total_bytes);
+            *size = static_cast<intptr_t>(total_bytes);
         }
     }
 
@@ -901,11 +910,8 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
         return 0;
     }
 
-    if (_stricmp(data, "type") == 0) {
-        CopyWideSafe(dest, destlen, L"0"); // 0 = audio
-        return 1;
-    }
-    if (_stricmp(data, "streamtype") == 0) {
+    if (_stricmp(data, "type") == 0 || _stricmp(data, "streamtype") == 0 ||
+        _stricmp(data, "streammetadata") == 0) {
         CopyWideSafe(dest, destlen, L"0");
         return 1;
     }
@@ -967,19 +973,19 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
         CopyWideSafe(dest, destlen, buf);
         return 1;
     }
-    if (_stricmp(data, "totaltracks") == 0) {
+    if (_stricmp(data, "tracks") == 0 || _stricmp(data, "totaltracks") == 0) {
         wchar_t buf[32];
         wsprintfW(buf, L"%d", static_cast<int>(sheet->tracks.size()));
         CopyWideSafe(dest, destlen, buf);
         return 1;
     }
-    if (_stricmp(data, "disc") == 0) {
+    if (_stricmp(data, "disc") == 0 || _stricmp(data, "discnumber") == 0) {
         return set_nonempty(sheet->discnumber);
     }
     if (_stricmp(data, "discs") == 0 || _stricmp(data, "totaldiscs") == 0) {
         return set_nonempty(sheet->totaldiscs);
     }
-    if (_stricmp(data, "length") == 0) {
+    if (_stricmp(data, "length") == 0 || _stricmp(data, "length_seconds") == 0) {
         int64_t ms = 0;
         if (is_virtual) {
             ms = ComputeTrackDurationMs(*sheet, *track, GetSettings().stop_at_pregap);
@@ -994,8 +1000,9 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
             }
         }
         if (ms < 0) return 0;
+        int64_t out_val = (_stricmp(data, "length_seconds") == 0) ? ((ms + 500) / 1000) : ms;
         wchar_t buf[32];
-        _i64tow_s(ms, buf, 32, 10);
+        _i64tow_s(out_val, buf, 32, 10);
         CopyWideSafe(dest, destlen, buf);
         return 1;
     }
@@ -1023,6 +1030,7 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
         _stricmp(data, "srate") == 0 || _stricmp(data, "samplerate") == 0 ||
         _stricmp(data, "nch") == 0 || _stricmp(data, "channels") == 0 ||
         _stricmp(data, "bps") == 0 || _stricmp(data, "bitdepth") == 0 ||
+        _stricmp(data, "bitspersample") == 0 || _stricmp(data, "lossless") == 0 ||
         _stricmp(data, "formatinformation") == 0) {
         AudioFormatInfo fmt;
         if (!ProbeAudioFile(track->audio_file, fmt)) {
@@ -1047,10 +1055,15 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
             CopyWideSafe(dest, destlen, buf);
             return 1;
         }
-        if (_stricmp(data, "bps") == 0 || _stricmp(data, "bitdepth") == 0) {
+        if (_stricmp(data, "bps") == 0 || _stricmp(data, "bitdepth") == 0 ||
+            _stricmp(data, "bitspersample") == 0) {
             if (fmt.bits_per_sample == 0) return 0;
             wsprintfW(buf, L"%u", fmt.bits_per_sample);
             CopyWideSafe(dest, destlen, buf);
+            return 1;
+        }
+        if (_stricmp(data, "lossless") == 0) {
+            CopyWideSafe(dest, destlen, IsLosslessCodecName(fmt.codec_name) ? L"1" : L"0");
             return 1;
         }
         if (_stricmp(data, "formatinformation") == 0) {
@@ -1066,12 +1079,12 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
 }
 
 __declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_openW(
-    const wchar_t* fn, int* size, int* bps, int* nch, int* srate) {
+    const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate) {
     return OpenExtendedReadInternal(fn, size, bps, nch, srate, false);
 }
 
 __declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_openW_float(
-    const wchar_t* fn, int* size, int* bps, int* nch, int* srate) {
+    const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate) {
     return OpenExtendedReadInternal(fn, size, bps, nch, srate, true);
 }
 

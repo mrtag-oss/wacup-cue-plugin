@@ -45,7 +45,7 @@ public:
     int BitrateKbps() const { return bitrate_kbps_; }
 
 private:
-    typedef intptr_t (__cdecl *OpenWFn)(const wchar_t* fn, int* size, int* bps, int* nch, int* srate);
+    typedef intptr_t (__cdecl *OpenWFn)(const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate);
     typedef intptr_t (__cdecl *GetDataFn)(intptr_t handle, char* dest, size_t len, int* killswitch);
     typedef int (__cdecl *SetTimeFn)(intptr_t handle, int millisecs);
     typedef void (__cdecl *CloseFn)(intptr_t handle);

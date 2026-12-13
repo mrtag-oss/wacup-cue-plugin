@@ -489,24 +489,15 @@ bool ParseCueText(const std::wstring& text, const std::wstring& cue_path, CueShe
             current_track.audio_file = current_audio_file;
             current_track.file_index = current_file_index;
         } else if (cmd == L"TITLE") {
-            std::wstring val;
-            if (!ReadCueToken(line, pos, val)) {
-                val = ReadCueRest(line, pos);
-            }
+            std::wstring val = ReadCueRest(line, pos);
             if (in_track) current_track.title = val;
             else out_sheet.title = val;
         } else if (cmd == L"PERFORMER") {
-            std::wstring val;
-            if (!ReadCueToken(line, pos, val)) {
-                val = ReadCueRest(line, pos);
-            }
+            std::wstring val = ReadCueRest(line, pos);
             if (in_track) current_track.performer = val;
             else out_sheet.performer = val;
         } else if (cmd == L"SONGWRITER") {
-            std::wstring val;
-            if (!ReadCueToken(line, pos, val)) {
-                val = ReadCueRest(line, pos);
-            }
+            std::wstring val = ReadCueRest(line, pos);
             if (in_track) current_track.songwriter = val;
             else out_sheet.songwriter = val;
         } else if (cmd == L"ISRC" && in_track) {

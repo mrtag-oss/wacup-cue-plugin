@@ -239,6 +239,33 @@ void TestUnitParserAndUri() {
     CHECK(sheet.tracks[0].end_frames_excl_pregap == (3 * 60 + 10) * 75, "Track 1 end_frames_excl_pregap == Track 2 INDEX 00");
     CHECK(sheet.tracks[1].end_frames == -1, "Track 2 end_frames == -1 (EOF)");
 
+    // Inner quotes & unquoted multi-word values in TITLE / PERFORMER / SONGWRITER
+    const std::wstring quotes_cue =
+        L"PERFORMER \"James \"Iron Head\" Baker\"\r\n"
+        L"TITLE Unquoted Multi Word Album\r\n"
+        L"SONGWRITER John \"The Boss\" Doe\r\n"
+        L"FILE \"image.wav\" WAVE\r\n"
+        L"  TRACK 01 AUDIO\r\n"
+        L"    TITLE \"Ain't \"That\" 100%\"\r\n"
+        L"    PERFORMER \"James \"Iron Head\" Baker\"\r\n"
+        L"    INDEX 01 00:00:00\r\n"
+        L"  TRACK 02 AUDIO\r\n"
+        L"    TITLE Unquoted Second Track\r\n"
+        L"    PERFORMER Pink Floyd Tribute\r\n"
+        L"    INDEX 01 01:00:00\r\n";
+    CueSheet qsheet;
+    CHECK(ParseCueText(quotes_cue, L"C:\\Music\\Quotes.cue", qsheet), "ParseCueText with inner quotes & unquoted multi-word");
+    CHECK(qsheet.title == L"Unquoted Multi Word Album", "Unquoted multi-word album TITLE preserved");
+    CHECK(qsheet.performer == L"James \"Iron Head\" Baker", "Inner-quoted album PERFORMER preserved");
+    CHECK(qsheet.songwriter == L"John \"The Boss\" Doe", "Unquoted multi-word SONGWRITER preserved");
+    CHECK(qsheet.tracks.size() == 2, "Quotes CUE has 2 tracks");
+    if (qsheet.tracks.size() == 2) {
+        CHECK(qsheet.tracks[0].title == L"Ain't \"That\" 100%", "Inner-quoted track TITLE preserved");
+        CHECK(qsheet.tracks[0].performer == L"James \"Iron Head\" Baker", "Inner-quoted track PERFORMER preserved");
+        CHECK(qsheet.tracks[1].title == L"Unquoted Second Track", "Unquoted multi-word track TITLE preserved");
+        CHECK(qsheet.tracks[1].performer == L"Pink Floyd Tribute", "Unquoted multi-word track PERFORMER preserved");
+    }
+
     std::wstring uri = MakeCueTrackUri(L"C:\\Music\\My Album.cue", 7);
     CHECK(uri == L"C:\\Music\\My Album.cue#07.cue", "MakeCueTrackUri format");
     CHECK(IsVirtualCueUri(uri.c_str()), "IsVirtualCueUri true");
@@ -357,7 +384,7 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
 
     typedef In_Module* (__cdecl *GetInModFn)();
     typedef int (__cdecl *GetExtInfoWFn)(const wchar_t*, const char*, wchar_t*, size_t);
-    typedef intptr_t (__cdecl *ExtOpenWFn)(const wchar_t*, int*, int*, int*, int*);
+    typedef intptr_t (__cdecl *ExtOpenWFn)(const wchar_t*, intptr_t*, int*, int*, int*);
     typedef intptr_t (__cdecl *ExtGetDataFn)(intptr_t, char*, size_t, int*);
     typedef int (__cdecl *ExtSetTimeFn)(intptr_t, int);
     typedef void (__cdecl *ExtCloseFn)(intptr_t);
@@ -445,7 +472,8 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
 
     for (int trk_num : test_tracks) {
         std::wstring uri = MakeCueTrackUri(cue_path, trk_num);
-        int size = 0, bps = 16, nch = 0, srate = 0;
+        intptr_t size = -1;
+        int bps = 16, nch = 0, srate = 0;
         intptr_t h = fn_open(uri.c_str(), &size, &bps, &nch, &srate);
         CHECK(h != 0, "ExtendedRead_openW succeeds");
         CHECK(static_cast<uint32_t>(srate) == expected_srate && nch == 2 && bps == 16, "ExtendedRead format matches expected");
@@ -505,7 +533,8 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
     std::printf("[Test 4b] Verifying winampGetExtendedRead_openW_float on Track 02...\n");
     if (fn_open_float) {
         std::wstring trk2_uri_f = MakeCueTrackUri(cue_path, 2);
-        int fsize = 0, fbps = 0, fnch = 0, fsrate = 0;
+        intptr_t fsize = -1;
+        int fbps = 0, fnch = 0, fsrate = 0;
         intptr_t hf = fn_open_float(trk2_uri_f.c_str(), &fsize, &fbps, &fnch, &fsrate);
         CHECK(hf != 0, "ExtendedRead_openW_float succeeds");
         CHECK(fbps == 32 && fnch == 2 && static_cast<uint32_t>(fsrate) == expected_srate,
@@ -513,7 +542,8 @@ void TestRealAlbumAndPlugin(const std::wstring& cue_path, const std::wstring& dl
         int64_t exp_float_bytes = expected_track_samples[1] * 8LL;
         CHECK(fsize == exp_float_bytes, "ExtendedRead_openW_float reported exact float32 byte size");
 
-        int isize = 0, ibps = 16, inch = 0, israte = 0;
+        intptr_t isize = -1;
+        int ibps = 16, inch = 0, israte = 0;
         intptr_t hi = fn_open(trk2_uri_f.c_str(), &isize, &ibps, &inch, &israte);
         CHECK(hi != 0, "ExtendedRead_openW companion succeeds");
 
@@ -834,11 +864,15 @@ void TestAlbumDedupAndSync() {
         // WAV with missing track/disc tag matches FLAC by title+album+duration across formats
         make_rec(L"C:\\Music\\Wav\\03. Rattler.wav", L"Old Rattler", L"Moses Platt", kAlb, L"", -1, -1, 203, 3000, 10),
         make_rec(L"C:\\Music\\Flac\\03. Rattler.flac", L"Old Rattler", L"Moses Platt", kAlb, L"Various Artists", 1, 3, 204, 2500, 11),
+        // Single-file full-album image carrying a track tag (57 min) must NEVER collide with a 2-min split track
+        make_rec(L"C:\\Music\\FullImg\\FullAlbum.flac", L"Black Betty", L"James \"Iron Head\" Baker", kAlb, L"Various Artists", 1, 2, 3432, 9999, 12),
     };
 
     // Case 1: Startup reconcile (no preferred path) -> higher lastplay wins in every duplicate cluster
     auto d1 = FindDuplicateStandaloneTracksToRemove(recs, L"");
     CHECK(d1.filenames_to_remove.size() == 3, "Startup dedup finds exactly 3 cross-format duplicates");
+    CHECK(d1.removed_norm_set.count(NormalizePathForCompare(L"C:\\Music\\FullImg\\FullAlbum.flac")) == 0,
+          "57-min single-file album image with track=2 is NOT collided with 87-sec split track");
     CHECK(d1.removed_norm_set.count(NormalizePathForCompare(L"C:\\Music\\Flac\\01. Cane.flac")) == 1,
           "Older lastplay 01.flac removed");
     CHECK(d1.removed_norm_set.count(NormalizePathForCompare(L"C:\\Music\\Flac\\02. Black Betty.flac")) == 1,
@@ -861,9 +895,9 @@ void TestAlbumDedupAndSync() {
 
     // Case 3: CollectSortedAlbumTracks excludes removed duplicates & sorts cleanly
     auto sorted = CollectSortedAlbumTracks(recs, recs[1], d1.removed_norm_set);
-    CHECK(sorted.size() == 3, "Album Big Brazos has 3 unique tracks after dedup");
-    if (sorted.size() == 3) {
-        CHECK(sorted[0].track == 1 && sorted[1].track == 2 && sorted[2].filename == L"C:\\Music\\Wav\\03. Rattler.wav",
+    CHECK(sorted.size() == 4, "Album Big Brazos has 4 unique tracks after dedup (3 split + 1 full-image)");
+    if (sorted.size() == 4) {
+        CHECK(sorted[0].track == 1 && sorted[1].track == 2 && sorted[3].filename == L"C:\\Music\\Wav\\03. Rattler.wav",
               "Disc-1 tracks sort before untagged trackno and strictly in track order");
     }
     // Check explicit numbered multi-format album sorting

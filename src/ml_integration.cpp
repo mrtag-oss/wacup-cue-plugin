@@ -1089,11 +1089,13 @@ bool AddCueTracksToLocalLibrary(const CueSheet& sheet) {
 
                     if (it.type == 1) continue; // skip genuine unrelated video items
 
-                    // Also catch older-format raw linked single-file album images whose tags may be missing/different (e.g. WAV/TTA),
+                    // Also catch older-format raw linked single-file album images whose tags may be missing/different
+                    // (e.g. untagged WAV/TTA, or single-file FLAC/TAK images carrying a trackno tag),
                     // without removing genuine split individual track files referenced by a multi-file CUE.
-                    if (remove_dup_audio && !IsAnyCueInput(it.filename) && it.track <= 0) {
+                    if (remove_dup_audio && !IsAnyCueInput(it.filename)) {
                         auto comp_sheet = FindCompanionCueForAudioFile(it.filename);
-                        if (comp_sheet && comp_sheet->files.size() == 1 && AreCueSheetsSameAlbumSlot(*comp_sheet, sheet)) {
+                        if (comp_sheet && comp_sheet->files.size() == 1 && comp_sheet->tracks.size() > 1 &&
+                            AreCueSheetsSameAlbumSlot(*comp_sheet, sheet)) {
                             if (remove_keys.insert(fn_norm).second) {
                                 items_to_remove.push_back(it.filename);
                             }
@@ -1199,10 +1201,18 @@ bool AddCueTracksToLocalLibrary(const CueSheet& sheet) {
         rec.discs = total_discs;
         rec.bpm = -1;
 #ifdef _WIN64
-        rec.samplerate = -1;
+        rec.samplerate = (has_fmt && fmt.sample_rate > 0) ? static_cast<int>(fmt.sample_rate) : -1;
         rec.wacup_item_id = -1;
         rec.ispodcast = 0;
-        rec.lossless = 0;
+        {
+            std::wstring cl = has_fmt ? ToLowerUnicodeW(fmt.codec_name) : L"";
+            rec.lossless = (cl == L"flac" || cl == L"wav" || cl == L"pcm" || cl == L"tta" ||
+                            cl == L"tak" || cl == L"wv" || cl == L"wavpack" || cl == L"ape" ||
+                            cl == L"alac" || cl == L"shn" || cl == L"aiff" || cl == L"aif" ||
+                            cl == L"dsf" || cl == L"dff" || cl.find(L"lossless") != std::wstring::npos)
+                               ? 1
+                               : 0;
+        }
         rec.hasartwork = 0;
         rec.dateadded = -1;
 #endif
@@ -1405,7 +1415,7 @@ void ReconcileMediaLibraryCueDuplicates() {
                     // Also remove a raw linked single-file album image of an older format if another format of the SAME album
                     // is already present as CUE tracks in Local Library (never remove split individual track files).
                     auto comp = FindCompanionCueForAudioFile(fn);
-                    if (comp && comp->files.size() == 1) {
+                    if (comp && comp->files.size() == 1 && comp->tracks.size() > 1) {
                         for (const auto& active_sheet : active_cue_sheets) {
                             if (AreCueSheetsSameAlbumSlot(*comp, *active_sheet)) {
                                 is_dup = true;
@@ -1461,6 +1471,7 @@ void ReconcileMediaLibraryCueDuplicates() {
                                 }
                             }
                             if (!sheet_matches && active_comp && active_comp->files.size() == 1 &&
+                                active_comp->tracks.size() > 1 &&
                                 AreCueSheetsSameAlbumSlot(*active_comp, *rsheet)) {
                                 sheet_matches = true;
                             }

@@ -706,7 +706,7 @@ struct ExtendedReadContext {
     int bytes_per_frame = 4;
 };
 
-intptr_t OpenExtendedReadInternal(const wchar_t* fn, int* size, int* bps, int* nch, int* srate, bool as_float) {
+intptr_t OpenExtendedReadInternal(const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate, bool as_float) {
     if (!fn || !fn[0] || !IsTakExtension(fn)) return 0;
 
     TakPluginSettings settings = GetPluginSettings();
@@ -732,8 +732,8 @@ intptr_t OpenExtendedReadInternal(const wchar_t* fn, int* size, int* bps, int* n
     if (size) {
         int64_t total_bytes = ctx->decoder.TotalSamples() * static_cast<int64_t>(ctx->bytes_per_frame);
         if (total_bytes <= 0) *size = -1;
-        else if (total_bytes > INT_MAX) *size = INT_MAX;
-        else *size = static_cast<int>(total_bytes);
+        else if (total_bytes > static_cast<int64_t>(INTPTR_MAX)) *size = INTPTR_MAX;
+        else *size = static_cast<intptr_t>(total_bytes);
     }
     return reinterpret_cast<intptr_t>(ctx);
 }
@@ -909,12 +909,12 @@ __declspec(dllexport) int __cdecl winampWriteExtendedFileInfo() {
 }
 
 __declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_openW(
-    const wchar_t* fn, int* size, int* bps, int* nch, int* srate) {
+    const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate) {
     return takplugin::OpenExtendedReadInternal(fn, size, bps, nch, srate, false);
 }
 
 __declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_openW_float(
-    const wchar_t* fn, int* size, int* bps, int* nch, int* srate) {
+    const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate) {
     return takplugin::OpenExtendedReadInternal(fn, size, bps, nch, srate, true);
 }
 

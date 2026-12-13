@@ -268,7 +268,16 @@ int g_ml_sync_retries = 0;
 int g_ml_backfill_retries = 0;
 
 std::wstring NormalizeLocalPathKey(const std::wstring& p) {
-    std::wstring out = p;
+    if (p.empty()) return L"";
+    wchar_t buf[4096];
+    DWORD n = GetFullPathNameW(p.c_str(), 4096, buf, nullptr);
+    std::wstring out = (n > 0 && n < 4096) ? std::wstring(buf, n) : p;
+    if (out.find(L'~') != std::wstring::npos) {
+        DWORD ln = GetLongPathNameW(out.c_str(), buf, 4096);
+        if (ln > 0 && ln < 4096) {
+            out.assign(buf, ln);
+        }
+    }
     for (wchar_t& ch : out) {
         if (ch == L'/') ch = L'\\';
     }
@@ -276,6 +285,23 @@ std::wstring NormalizeLocalPathKey(const std::wstring& p) {
         CharLowerBuffW(&out[0], static_cast<DWORD>(out.size()));
     }
     return out;
+}
+
+std::wstring GetParentFolderDisplayName(const wchar_t* path) {
+    if (!path || !path[0]) return L"";
+    std::wstring s(path);
+    for (wchar_t& ch : s) {
+        if (ch == L'/') ch = L'\\';
+    }
+    auto sl = s.find_last_of(L'\\');
+    if (sl == std::wstring::npos || sl == 0) return L"";
+    std::wstring dir = s.substr(0, sl);
+    while (dir.size() > 1 && dir.back() == L'\\') dir.pop_back();
+    if (dir.size() == 2 && dir[1] == L':') return L""; // drive root like C:
+    auto prev = dir.find_last_of(L'\\');
+    std::wstring leaf = (prev == std::wstring::npos) ? dir : dir.substr(prev + 1);
+    if (leaf.empty() || (leaf.size() == 2 && leaf[1] == L':')) return L"";
+    return leaf;
 }
 
 std::wstring ParentDirKey(const std::wstring& p) {
@@ -1178,7 +1204,7 @@ struct ExtendedReadContext {
     bool as_float = false;
 };
 
-intptr_t OpenExtendedReadInternal(const wchar_t* fn, int* size, int* bps, int* nch, int* srate, bool as_float) {
+intptr_t OpenExtendedReadInternal(const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate, bool as_float) {
     if (!fn || !fn[0] || !IsMidiExtension(fn)) return 0;
 
     MidiSong song;
@@ -1205,8 +1231,8 @@ intptr_t OpenExtendedReadInternal(const wchar_t* fn, int* size, int* bps, int* n
         int64_t est_frames = (static_cast<int64_t>(song.info.duration_ms) * out_sr) / 1000;
         int64_t total_bytes = est_frames * out_nch * (out_bps / 8);
         if (total_bytes <= 0) *size = -1;
-        else if (total_bytes > INT_MAX) *size = INT_MAX;
-        else *size = static_cast<int>(total_bytes);
+        else if (total_bytes > static_cast<int64_t>(INTPTR_MAX)) *size = INTPTR_MAX;
+        else *size = static_cast<intptr_t>(total_bytes);
     }
     return reinterpret_cast<intptr_t>(ctx);
 }
@@ -1288,6 +1314,15 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
 
     if (_stricmp(data, "title") == 0) return set_nonempty(info.title);
     if (_stricmp(data, "artist") == 0) return set_nonempty(info.artist);
+    if (_stricmp(data, "album") == 0) {
+        if (!info.album.empty()) return set_nonempty(info.album);
+        // When an SMF file carries an embedded Track Name, ml_ll skips folder-based album guessing;
+        // provide the parent folder name so titled MIDI folders still group into their own album tile.
+        if (!info.title.empty()) {
+            return set_nonempty(midisynth::GetParentFolderDisplayName(fn));
+        }
+        return 0;
+    }
     if (_stricmp(data, "comment") == 0) return set_nonempty(info.comment);
     if (_stricmp(data, "genre") == 0) return set_nonempty(info.genre);
     if (_stricmp(data, "year") == 0) return set_nonempty(info.year);
@@ -1309,6 +1344,12 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
         midisynth::CopyWideSafe(dest, destlen, buf);
         return 1;
     }
+    if (_stricmp(data, "length_seconds") == 0) {
+        wchar_t buf[32];
+        wsprintfW(buf, L"%u", (info.duration_ms + 500u) / 1000u);
+        midisynth::CopyWideSafe(dest, destlen, buf);
+        return 1;
+    }
 
     midisynth::PluginSettings s = midisynth::GetPluginSettings();
     wchar_t buf[256] = {};
@@ -1321,7 +1362,8 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
         midisynth::CopyWideSafe(dest, destlen, L"2");
         return 1;
     }
-    if (_stricmp(data, "bps") == 0 || _stricmp(data, "bitdepth") == 0) {
+    if (_stricmp(data, "bps") == 0 || _stricmp(data, "bitdepth") == 0 ||
+        _stricmp(data, "bitspersample") == 0) {
         midisynth::CopyWideSafe(dest, destlen, L"16");
         return 1;
     }
@@ -1344,12 +1386,12 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
 }
 
 __declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_openW(
-    const wchar_t* fn, int* size, int* bps, int* nch, int* srate) {
+    const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate) {
     return midisynth::OpenExtendedReadInternal(fn, size, bps, nch, srate, false);
 }
 
 __declspec(dllexport) intptr_t __cdecl winampGetExtendedRead_openW_float(
-    const wchar_t* fn, int* size, int* bps, int* nch, int* srate) {
+    const wchar_t* fn, intptr_t* size, int* bps, int* nch, int* srate) {
     return midisynth::OpenExtendedReadInternal(fn, size, bps, nch, srate, true);
 }
 

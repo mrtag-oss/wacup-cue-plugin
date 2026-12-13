@@ -128,6 +128,7 @@ void ParseRiffInfoList(const uint8_t* data, size_t start, size_t end, MidiSongIn
         if (!val.empty()) {
             if (std::memcmp(id, "INAM", 4) == 0 && info.title.empty()) info.title = val;
             else if (std::memcmp(id, "IART", 4) == 0 && info.artist.empty()) info.artist = val;
+            else if (std::memcmp(id, "IPRD", 4) == 0 && info.album.empty()) info.album = val;
             else if (std::memcmp(id, "ICOP", 4) == 0 && info.copyright.empty()) info.copyright = val;
             else if (std::memcmp(id, "ICMT", 4) == 0 && info.comment.empty()) info.comment = val;
             else if (std::memcmp(id, "IGNR", 4) == 0 && info.genre.empty()) info.genre = val;

@@ -158,7 +158,20 @@ inline bool AreSameStandaloneTrackSlot(const LibraryTrackMeta& a, const LibraryT
     }
 
     if (a.track > 0 && b.track > 0) {
-        return a.track == b.track;
+        if (a.track != b.track) {
+            return false;
+        }
+        // Guard against colliding a single-file full-album image carrying a track tag (e.g. 57 min)
+        // with an individual split track of the same album/track/title (e.g. 2 min).
+        if (a.length > 0 && b.length > 0) {
+            int min_len = std::min(a.length, b.length);
+            int diff = std::abs(a.length - b.length);
+            int tol = std::max(15, min_len / 5);
+            if (diff > tol) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // If track number is missing on at least one side, only match across different formats with matching duration.

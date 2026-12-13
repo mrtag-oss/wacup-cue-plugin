@@ -951,6 +951,18 @@ void TestQueryPercentUnescaping(const NdeApi& a, const std::wstring& tmp_dir) {
     CHECK(CountQueryMatches(a, s, L"artist=\"%D0%9A%D0%B8%D0%BD%D0%BE\"") == 1, "Query with UTF-8 Cyrillic %XX");
     CHECK(CountQueryMatches(a, s, L"artist=Rock%20%22N%22%20Roll") == 1, "Bare token with %20 and %22");
 
+    // Unquoted apostrophes inside/leading bare tokens and bare keyword values
+    addRow(L"C:\\Music\\OConnor\\01.flac", L"Ain't No Sunshine", L"Sin\x00E9" L"ad O'Connor", L"Doom '93", 1993, nullptr);
+    addRow(L"C:\\Music\\Words\\02.flac", L"Rock and Roll", L"Test Band", L"Or Else", 2001, nullptr);
+    CHECK(CountQueryMatches(a, s, L"artist HAS O'Connor") == 1, "Bare token mid-word apostrophe (O'Connor)");
+    CHECK(CountQueryMatches(a, s, L"title HAS Ain't") == 1, "Bare token apostrophe (Ain't)");
+    CHECK(CountQueryMatches(a, s, L"album HAS '93") == 1, "Bare token leading apostrophe ('93)");
+    CHECK(CountQueryMatches(a, s, L"(album HAS '93) AND (artist HAS O'Connor)") == 1, "Compound bare leading + mid-word apostrophes in parens");
+    CHECK(CountQueryMatches(a, s, L"album HAS '93 AND artist HAS O'Connor") == 1, "Compound bare leading + mid-word apostrophes unparenthesized");
+    CHECK(CountQueryMatches(a, s, L"artist = 'Sin\x00E9" L"ad O'Connor'") == 1, "Single-quoted literal with internal apostrophe");
+    CHECK(CountQueryMatches(a, s, L"title HAS and") == 1, "Bare keyword value after HAS (and)");
+    CHECK(CountQueryMatches(a, s, L"(album BEGINS or) AND (year = 2001)") == 1, "Bare keyword value (or) inside parens");
+
     a.TableDestroyScanner(tbl, s);
     a.CloseTableAndDestroy(db, tbl);
     CleanupDbFiles(dat, idx);
