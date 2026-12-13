@@ -1,0 +1,88 @@
+param(
+    [ValidateSet("x64", "x86", "both", "auto")]
+    [string]$Arch = "x64",
+    [string]$WacupX86Dir = "C:\Program Files (x86)\WACUP",
+    [string]$WacupX64Dir = "C:\Program Files\WACUP",
+    [switch]$Uninstall
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+
+if (-not $isAdmin) {
+    Write-Host "Administrator privileges are required to write to Program Files. Requesting UAC elevation..."
+    $argList = @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", "`"$($MyInvocation.MyCommand.Path)`"",
+        "-Arch", $Arch,
+        "-WacupX86Dir", "`"$WacupX86Dir`"",
+        "-WacupX64Dir", "`"$WacupX64Dir`""
+    )
+    if ($Uninstall) { $argList += "-Uninstall" }
+    $proc = Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait -PassThru
+    exit $proc.ExitCode
+}
+
+$running = Get-Process -Name wacup, winamp -ErrorAction SilentlyContinue
+if ($running) {
+    Write-Warning "WACUP is currently running. Please close WACUP before installing/updating in_mfwma.dll."
+}
+
+function Install-WmaTarget([string]$TargetArch, [string]$WacupDir) {
+    $PluginsDir = Join-Path $WacupDir "Plugins"
+    if (-not (Test-Path $PluginsDir)) {
+        Write-Host "[$TargetArch] Skipped (not found: $PluginsDir)"
+        return
+    }
+
+    $DstDll = Join-Path $PluginsDir "in_mfwma.dll"
+
+    if ($Uninstall) {
+        if (Test-Path $DstDll) {
+            Remove-Item -Force $DstDll
+            Write-Host "[$TargetArch] Removed: $DstDll"
+        } else {
+            Write-Host "[$TargetArch] Not installed: $DstDll"
+        }
+        return
+    }
+
+    $SrcDll = Join-Path $Root "build\$TargetArch\in_mfwma.dll"
+    if (-not (Test-Path $SrcDll)) {
+        throw "[$TargetArch] Built plugin not found: $SrcDll. Run .\build_wma.ps1 -Arch $TargetArch first."
+    }
+
+    Copy-Item -Force $SrcDll $DstDll
+    $srcHash = (Get-FileHash $SrcDll -Algorithm SHA256).Hash
+    $dstHash = (Get-FileHash $DstDll -Algorithm SHA256).Hash
+    if ($srcHash -ne $dstHash) {
+        throw "[$TargetArch] Hash mismatch after copy of in_mfwma.dll!"
+    }
+    Write-Host "[$TargetArch] Installed: $DstDll"
+    Write-Host "[$TargetArch] SHA256: $dstHash"
+
+    if ($TargetArch -eq "x64") {
+        $LoaderDll = Join-Path $PluginsDir "gen_bigclock2.dll"
+        $loaderOk = $false
+        if (Test-Path $LoaderDll) {
+            $co = (Get-Item $LoaderDll).VersionInfo.CompanyName
+            if ($co -ne "WACUP") { $loaderOk = $true }
+        }
+        if (-not $loaderOk) {
+            Write-Warning "[x64] WACUP x64 3rd-Party Plug-in Loader (gen_bigclock2.dll) is not installed or was overwritten by a WACUP update. Run .\install_x64_loader.bat so 64-bit WACUP loads in_mfwma.dll ahead of in_what.dll."
+        }
+    }
+}
+
+$doX86 = ($Arch -eq "x86" -or $Arch -eq "both" -or ($Arch -eq "auto" -and (Test-Path (Join-Path $WacupX86Dir "Plugins"))))
+$doX64 = ($Arch -eq "x64" -or $Arch -eq "both" -or ($Arch -eq "auto" -and (Test-Path (Join-Path $WacupX64Dir "Plugins"))))
+
+if (-not $doX86 -and -not $doX64) {
+    throw "No WACUP installations found in '$WacupX86Dir' or '$WacupX64Dir'."
+}
+
+if ($doX86) { Install-WmaTarget "x86" $WacupX86Dir }
+if ($doX64) { Install-WmaTarget "x64" $WacupX64Dir }

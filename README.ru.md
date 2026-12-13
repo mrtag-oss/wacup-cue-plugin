@@ -1,4 +1,4 @@
-# WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`), загрузчик x64-плагинов (`gen_bigclock2.dll`), MIDI-синтезатор (`in_midisynth.dll`) и TAK-декодер (`in_takdeco.dll`)
+# WACUP CUE Sheet Plug-in (`in_cuesheet.dll`), SQLite NDE Bridge (`nde.dll`), загрузчик x64-плагинов (`gen_bigclock2.dll`), MIDI-синтезатор (`in_midisynth.dll`), TAK-декодер (`in_takdeco.dll`) и WMA-декодер (`in_mfwma.dll`)
 
 [English](README.md) | **Русский**
 
@@ -8,6 +8,7 @@
 3. **`gen_bigclock2.dll` (x64)** — загрузчик **сторонних 64-битных плагинов** для x64-сборки WACUP без патчинга `wacup.exe` и `Winamp.dll`: загружает сторонние `in_*.dll`, `gen_*.dll`, `out_*.dll` и `ml_*.dll` и автоматически регистрирует типы файлов входных плагинов в диалоге *Open file(s)* и Медиатеке.
 4. **`in_midisynth.dll` (x86 и x64)** — отдельный гибридный MIDI-плагин для `.mid`, `.midi`, `.rmi`, `.rmid`, `.kar` и `.smf` со встроенным программным PCM-синтезатором **TinySoundFont** (любые банки `.sf2` или автоподхват штатного Windows `gm.dls` Roland GS + стерео-реверб), опциональным выводом через системный **Windows MIDI Out (`winmm.dll`)**, поддержкой `ExtendedRead` и нативными диалогами *Configure* / `Alt+3`.
 5. **`in_takdeco.dll` (x86 и x64)** — отдельный Unicode-плагин для `.tak` (Tom's lossless Audio Kompressor) на базе официального **TAK 2.3.3 SDK** (`tak_deco_lib.dll`): поддержка 8/16/24-bit и многоканального PCM, посэмпловая перемотка, чтение и атомарное редактирование UTF-8 тегов **APEv2**, ReplayGain, `ExtendedRead` (16/24-bit int и 32-bit float), полная интеграция с Медиатекой на x86 и x64 и нативные диалоги *Configure* / `Alt+3`.
+6. **`in_mfwma.dll` (x64, опционально x86)** — отдельный входной плагин для Windows Media Audio (`.wma`) на базе нативного **Windows Media Foundation** (`mfplat.dll` + `mfreadwrite.dll`), заменяющий DirectShow (`in_what.dll` / `quartz.dll`, падающий с `0xC0000409` CFG на 64-битном WACUP): быстрый нативный ASF-парсер тегов, поддержка WMA Standard/Pro/Lossless/Voice, редактирование тегов через Windows Shell `IPropertyStore`, `ExtendedRead` (16/24-bit int и 32-bit float) и нативные диалоги *Configure* / `Alt+3`.
 
 > Плагин назван `in_cuesheet.dll` (а не `in_cue.dll`), потому что WACUP по умолчанию отключает устаревшие `in_cue.dll` / `gen_cue.dll` в `profile.ini`.
 
@@ -152,6 +153,26 @@
 
 ---
 
+## 6. Отдельный декодер WMA на Media Foundation (`in_mfwma.dll`)
+
+Нативный **x64** (и опционально x86) входной плагин для `.wma` (`wma_plugin/`) на базе **Windows Media Foundation**, полностью без DirectShow и `quartz.dll`:
+
+- **Декодирование через Media Foundation (`wma_plugin/wma_mf_decoder.cpp`)**: поддержка WMA Standard, WMA Pro (24-bit и многоканал с опциональным стерео-даунмиксом и автоматическим fallback), WMA Lossless (`lossless=1`, 16/24-bit PCM) и WMA Voice, посэмпловая перемотка с pre-roll по ключевым кадрам ASF и строгая изоляция COM в одном потоке декодирования.
+- **Быстрый ASF-парсер и редактор тегов (`wma_plugin/asf_tag.cpp`, `wma_plugin/wma_dialogs.cpp`)**: прямое чтение ASF-заголовков (File Properties, Stream Properties, Content Description, Extended Content Description, Header Extension Metadata / Metadata Library, включая обложки `WM/Picture` и ReplayGain) за `< 0.1 мс` без запуска COM/MF при сканировании Медиатеки; редактирование тегов через Windows Shell `IPropertyStore` (`winampSetExtendedFileInfoW` / `winampWriteExtendedFileInfo` + диалог `Alt+3`).
+- **Автоматический приоритет над `in_what.dll` и `ExtendedRead` (`wma_plugin/in_mfwma.cpp`)**: загружается и ставится в начало списка входных модулей WACUP x64 загрузчиком `gen_bigclock2.dll` (не затрагивая `in_what.dll` для видеоформатов); экспортирует 64-битные `intptr_t*` `winampGetExtendedRead_openW` и `_openW_float`.
+
+### Установка и удаление `in_mfwma.dll`
+
+Полностью закройте WACUP, затем выполните:
+```powershell
+.\install_wma.bat            # Ставит build\x64\in_mfwma.dll -> C:\Program Files\WACUP\Plugins\
+.\install_wma.bat -Uninstall # Удаляет in_mfwma.dll
+```
+
+> **Примечание:** для 64-битного WACUP требуется установленный загрузчик `gen_bigclock2.dll` (`.\install_x64_loader.bat`).
+
+---
+
 ## Сборка и тестирование
 
 Укажите `WACUP_TOOLCHAIN_DIR` (либо передайте `-GxxX86Path` / `-GxxX64Path` на `g++.exe` из MinGW/w64devkit):
@@ -171,6 +192,9 @@
 
 # Сборка отдельного TAK-декодера (x86 и x64) + модульные/ABI-тесты
 .\build_tak.ps1 -Arch all
+
+# Сборка отдельного WMA-декодера (x64, либо -Arch all) + модульные/ABI-тесты
+.\build_wma.ps1 -Arch x64
 ```
 
 Результаты сборки:
@@ -179,3 +203,4 @@
 - `build\x64\gen_bigclock2.dll`, `test_x64_loader.exe`
 - `build\{x86,x64}\in_midisynth.dll`, `test_midisynth.exe`
 - `build\{x86,x64}\in_takdeco.dll`, `tak_deco_lib.dll`, `test_takdeco.exe`
+- `build\x64\in_mfwma.dll`, `test_mfwma.exe`
