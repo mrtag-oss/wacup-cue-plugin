@@ -83,7 +83,7 @@ Close WACUP completely, then run:
 .\install_nde.bat -Restore   # Restores original nde.dll from nde.orig.dll
 ```
 
-> **After updating WACUP:** The WACUP updater overwrites `nde.dll` with the stock version. If your `library.dat` / `history.dat` databases have already been migrated to SQLite, re-run `.\install_nde.bat` before launching the updated WACUP.
+> **After updating WACUP:** The WACUP updater overwrites `nde.dll` with the stock version. Use `.\protect_wacup.bat` (see Section 7 below) to lock and auto-restore your plug-ins around updates, or re-run `.\install_nde.bat` before launching the updated WACUP if your `library.dat` / `history.dat` databases have already been migrated to SQLite.
 
 ---
 
@@ -107,7 +107,7 @@ Close WACUP completely, then run:
 .\install_x64_loader.bat -Uninstall # Removes gen_bigclock2.dll
 ```
 
-> **Note:** 32-bit (x86) plug-ins cannot run inside a 64-bit process and are safely skipped. In **Portable Mode** (`portable=1` in `paths.ini`), set `no_plugins=0` under `[Winamp]` in `winamp.ini` (standard installs under `C:\Program Files\WACUP` work out of the box). After updating 64-bit WACUP, the installer may overwrite an existing `Plugins\gen_bigclock2.dll` with a stock copy of `gen_bigclock.dll` — simply re-run `.\install_x64_loader.bat` (dynamic symbol resolution handles shifted `Winamp.dll` offsets automatically).
+> **Note:** 32-bit (x86) plug-ins cannot run inside a 64-bit process and are safely skipped. In **Portable Mode** (`portable=1` in `paths.ini`), set `no_plugins=0` under `[Winamp]` in `winamp.ini` (standard installs under `C:\Program Files\WACUP` work out of the box). After updating 64-bit WACUP, the installer may overwrite an existing `Plugins\gen_bigclock2.dll` with a stock copy of `gen_bigclock.dll` — use `.\protect_wacup.bat` (Section 7) or re-run `.\install_x64_loader.bat` (dynamic symbol resolution handles shifted `Winamp.dll` offsets automatically).
 
 ---
 
@@ -170,6 +170,31 @@ Close WACUP completely, then run:
 ```
 
 > **Note:** On 64-bit WACUP, requires `gen_bigclock2.dll` (`.\install_x64_loader.bat`). On 32-bit WACUP, `in_mfwma.dll` sorts alphabetically ahead of `in_what.dll` and takes priority for `.wma` automatically.
+
+---
+
+## 7. Update Overwrite Protection (`protect_wacup.bat`)
+
+Two-layer protection (`protect_wacup.bat`, `protect_wacup.ps1`, `wacup_guard_common.ps1`) that prevents WACUP preview/release updates from silently replacing `nde.dll`, `Plugins\gen_bigclock2.dll` (x64), `in_cuesheet.dll`, `in_midisynth.dll`, `in_takdeco.dll`, `tak_deco_lib.dll`, or `in_mfwma.dll` across both x86 and x64 installations:
+
+- **Layer 1 — Locale-safe NTFS Write/Delete Lock**: Applies a Deny-Write/Delete ACE on universal SID `*S-1-1-0` (works on any Windows language) while keeping `Read & Execute` and `ChangePermissions` intact so WACUP runs normally and installers/unlocking never get stuck.
+- **Layer 2 — Golden Backup Vault & ABI-Verified Restore**: Stores verified copies and SHA-256 hashes in `%ProgramData%\WACUP_PluginGuard\{x86,x64}\` (`manifest.json` + `guard.log`). When restoring after an update (including `MoveFileEx`-based reinstalls), automatically verifies the updated `Winamp.dll` x64 ABI via `build\x64\test_x64_loader.exe`, checks new stock `nde.dll` PE export counts, archives the updated stock `nde.dll` -> `nde.orig.dll`, restores all protected DLLs, re-disables recreated legacy x86 `in_midi.dll` / `in_tak.dll` -> `.off`, and re-locks everything.
+- **Seamless installer integration**: All six `install*.bat` / `install*.ps1` scripts automatically unlock locked target DLLs before copying, update the vault snapshot, and re-apply the NTFS lock afterward.
+
+### Usage
+
+```powershell
+.\protect_wacup.bat                                  # Interactive menu
+.\protect_wacup.bat -Lock                            # Snapshot vault + lock protected DLLs (x86 & x64)
+.\protect_wacup.bat -Status                          # Read-only status, hashes & x64 Winamp.dll ABI check
+.\protect_wacup.bat -Restore                         # ABI-checked restore + archive stock nde.dll -> nde.orig.dll + re-lock
+.\protect_wacup.bat -Unlock                          # Remove NTFS locks (for manual uninstall/maintenance)
+.\protect_wacup.bat -InstallerPath <WACUP_Setup.exe> # SafeUpdate: unlock -> run installer -> verify ABI -> restore -> re-lock
+.\protect_wacup.bat -InstallTask                     # Optional: register hidden Logon Auto-Guard scheduled task
+.\protect_wacup.bat -RemoveTask                      # Remove Logon Auto-Guard scheduled task
+```
+
+> **Tip:** You can also **drag-and-drop** any `WACUP_Preview_*.exe` installer directly onto `protect_wacup.bat` to run `SafeUpdate` automatically.
 
 ---
 

@@ -83,7 +83,7 @@
 .\install_nde.bat -Restore   # Возвращает штатную nde.dll из nde.orig.dll
 ```
 
-> **После обновления WACUP:** установщик WACUP перезаписывает `nde.dll` штатной версией. Если ваши базы `library.dat` / `history.dat` уже переведены в формат SQLite, обязательно повторно запустите `.\install_nde.bat` **до** запуска обновлённого WACUP.
+> **После обновления WACUP:** установщик WACUP перезаписывает `nde.dll` штатной версией. Используйте `.\protect_wacup.bat` (раздел 7 ниже) для защиты и автовосстановления плагинов при обновлении, либо повторно запустите `.\install_nde.bat` **до** запуска обновлённого WACUP, если базы `library.dat` / `history.dat` уже переведены в формат SQLite.
 
 ---
 
@@ -107,7 +107,7 @@
 .\install_x64_loader.bat -Uninstall # Удаляет gen_bigclock2.dll
 ```
 
-> **Примечание:** 32-битные (x86) плагины физически не могут работать в 64-битном процессе и безопасно пропускаются. В **портативном режиме** (`portable=1` в `paths.ini`) задайте `no_plugins=0` в секции `[Winamp]` файла `winamp.ini` (обычная установка в `C:\Program Files\WACUP` работает «из коробки»). После обновления 64-битного WACUP установщик может перезаписать существующий `Plugins\gen_bigclock2.dll` штатной копией `gen_bigclock.dll` — просто запустите `.\install_x64_loader.bat` ещё раз (динамический поиск адресов автоматически подстроится под новый `Winamp.dll`).
+> **Примечание:** 32-битные (x86) плагины физически не могут работать в 64-битном процессе и безопасно пропускаются. В **портативном режиме** (`portable=1` в `paths.ini`) задайте `no_plugins=0` в секции `[Winamp]` файла `winamp.ini` (обычная установка в `C:\Program Files\WACUP` работает «из коробки»). После обновления 64-битного WACUP установщик может перезаписать существующий `Plugins\gen_bigclock2.dll` штатной копией `gen_bigclock.dll` — используйте `.\protect_wacup.bat` (раздел 7) или запустите `.\install_x64_loader.bat` ещё раз (динамический поиск адресов автоматически подстроится под новый `Winamp.dll`).
 
 ---
 
@@ -170,6 +170,31 @@
 ```
 
 > **Примечание:** для 64-битного WACUP требуется установленный загрузчик `gen_bigclock2.dll` (`.\install_x64_loader.bat`). В 32-битном WACUP `in_mfwma.dll` идёт раньше `in_what.dll` по алфавиту и автоматически перехватывает `.wma`.
+
+---
+
+## 7. Защита от перезаписи при обновлении WACUP (`protect_wacup.bat`)
+
+Двухуровневая система защиты (`protect_wacup.bat`, `protect_wacup.ps1`, `wacup_guard_common.ps1`), предохраняющая `nde.dll`, `Plugins\gen_bigclock2.dll` (x64), `in_cuesheet.dll`, `in_midisynth.dll`, `in_takdeco.dll`, `tak_deco_lib.dll` и `in_mfwma.dll` от тихой перезаписи при обновлениях WACUP x86 и x64:
+
+- **Уровень 1 — NTFS-блокировка записи и удаления (независимо от языка Windows)**: добавляет Deny-ACE на универсальный SID `*S-1-1-0`, сохраняя права *Read & Execute* и *ChangePermissions* — WACUP работает штатно, прямая перезапись файлов блокируется, а снятие блокировки всегда проходит чисто.
+- **Уровень 2 — эталонное хранилище (Golden Vault) и восстановление с проверкой ABI**: хранит эталонные копии и SHA-256 хеши в `%ProgramData%\WACUP_PluginGuard\{x86,x64}\` (`manifest.json` + `guard.log`). При восстановлении после обновления (включая переустановку через `MoveFileEx`) автоматически проверяет ABI нового `Winamp.dll` x64 через `build\x64\test_x64_loader.exe`, проверяет таблицу экспортов новой штатной `nde.dll`, архивирует свежую штатную `nde.dll` -> `nde.orig.dll`, восстанавливает перезаписанные/удалённые плагины, повторно отключает пересозданные старые x86 `in_midi.dll` / `in_tak.dll` -> `.off` и возвращает блокировку.
+- **Прозрачная работа со всеми установщиками**: все 6 скриптов `install*.bat` / `install*.ps1` сами снимают NTFS-блокировку перед копированием новой сборки, обновляют копию в хранилище и возвращают блокировку обратно.
+
+### Использование
+
+```powershell
+.\protect_wacup.bat                                  # Интерактивное меню
+.\protect_wacup.bat -Lock                            # Сохранить эталоны в Vault и заблокировать DLL (x86 и x64)
+.\protect_wacup.bat -Status                          # Проверка статуса, хешей и ABI нового Winamp.dll (только чтение)
+.\protect_wacup.bat -Restore                         # Восстановление с проверкой ABI + архив nde.orig.dll + повторный Lock
+.\protect_wacup.bat -Unlock                          # Снять NTFS-блокировку (для ручного обслуживания/удаления)
+.\protect_wacup.bat -InstallerPath <WACUP_Setup.exe> # SafeUpdate: снять Lock -> запустить установщик -> проверить ABI -> восстановить -> Lock
+.\protect_wacup.bat -InstallTask                     # Опционально: задача Планировщика Windows при входе в систему (Logon Auto-Guard)
+.\protect_wacup.bat -RemoveTask                      # Удалить задачу Планировщика Windows
+```
+
+> **Совет:** можно просто **перетащить** файл установщика `WACUP_Preview_*.exe` мышкой прямо на `protect_wacup.bat` — автоматически запустится режим `SafeUpdate`.
 
 ---
 

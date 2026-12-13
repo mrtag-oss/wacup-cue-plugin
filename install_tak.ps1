@@ -9,6 +9,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $Root "wacup_guard_common.ps1")
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -46,8 +47,7 @@ function Install-TakTarget([string]$TargetArch, [string]$WacupDir) {
     $LegacyOff = Join-Path $PluginsDir "in_tak.dll.off"
 
     if ($Uninstall) {
-        if (Test-Path $DstDll) {
-            Remove-Item -Force $DstDll
+        if (Remove-WacupProtectedFile -Path $DstDll) {
             Write-Host "[$TargetArch] Removed: $DstDll"
         } else {
             Write-Host "[$TargetArch] Not installed: $DstDll"
@@ -68,21 +68,13 @@ function Install-TakTarget([string]$TargetArch, [string]$WacupDir) {
         throw "[$TargetArch] tak_deco_lib.dll not found: $SrcDeco."
     }
 
-    Copy-Item -Force $SrcDll $DstDll
-    $srcHash = (Get-FileHash $SrcDll -Algorithm SHA256).Hash
-    $dstHash = (Get-FileHash $DstDll -Algorithm SHA256).Hash
-    if ($srcHash -ne $dstHash) {
-        throw "[$TargetArch] Hash mismatch after copy of in_takdeco.dll!"
-    }
+    $dstHash = Copy-WacupProtectedFile -Source $SrcDll -Destination $DstDll
+    Save-WacupVaultCopy -TargetArch $TargetArch -Name "in_takdeco.dll" -SourcePath $SrcDll
     Write-Host "[$TargetArch] Installed: $DstDll"
     Write-Host "[$TargetArch] SHA256: $dstHash"
 
-    Copy-Item -Force $SrcDeco $DstDeco
-    $srcDecoHash = (Get-FileHash $SrcDeco -Algorithm SHA256).Hash
-    $dstDecoHash = (Get-FileHash $DstDeco -Algorithm SHA256).Hash
-    if ($srcDecoHash -ne $dstDecoHash) {
-        throw "[$TargetArch] Hash mismatch after copy of tak_deco_lib.dll!"
-    }
+    $dstDecoHash = Copy-WacupProtectedFile -Source $SrcDeco -Destination $DstDeco
+    Save-WacupVaultCopy -TargetArch $TargetArch -Name "tak_deco_lib.dll" -SourcePath $SrcDeco
     Write-Host "[$TargetArch] Installed: $DstDeco"
 
     if ($TargetArch -eq "x86" -and (-not $KeepLegacyInTak) -and (Test-Path $LegacyTak)) {

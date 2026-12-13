@@ -8,6 +8,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $Root "wacup_guard_common.ps1")
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -45,6 +46,7 @@ function Update-Target([string]$TargetArch, [string]$WacupDir) {
             Write-Host "[$TargetArch] Backup not found: $BackupDll (nothing to restore)"
             return
         }
+        if (Test-WacupFileLocked -Path $DstDll) { [void](Unlock-WacupFile -Path $DstDll) }
         Copy-Item -Force $BackupDll $DstDll
         $bakHash = (Get-FileHash $BackupDll -Algorithm SHA256).Hash
         $dstHash = (Get-FileHash $DstDll -Algorithm SHA256).Hash
@@ -62,17 +64,13 @@ function Update-Target([string]$TargetArch, [string]$WacupDir) {
         throw "Built $TargetArch nde.dll not found: $SrcDll. Run .\build_nde.ps1 first."
     }
 
-    if ((Test-Path $DstDll) -and (-not (Test-Path $BackupDll))) {
+    if ((Test-Path $DstDll) -and (-not (Test-Path $BackupDll)) -and (-not (Test-IsOurSqliteNde -Path $DstDll))) {
         Copy-Item -Force $DstDll $BackupDll
         Write-Host "[$TargetArch] Backed up original nde.dll -> $BackupDll"
     }
 
-    Copy-Item -Force $SrcDll $DstDll
-    $srcHash = (Get-FileHash $SrcDll -Algorithm SHA256).Hash
-    $dstHash = (Get-FileHash $DstDll -Algorithm SHA256).Hash
-    if ($srcHash -ne $dstHash) {
-        throw "[$TargetArch] Hash mismatch after install!"
-    }
+    $dstHash = Copy-WacupProtectedFile -Source $SrcDll -Destination $DstDll
+    Save-WacupVaultCopy -TargetArch $TargetArch -Name "nde.dll" -SourcePath $SrcDll
     Write-Host "[$TargetArch] Installed SQLite-backed nde.dll -> $DstDll"
     Write-Host "[$TargetArch] SHA256: $dstHash"
     Write-Host "[$TargetArch] Original nde.dll backup: $BackupDll"

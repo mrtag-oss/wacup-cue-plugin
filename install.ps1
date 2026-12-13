@@ -8,6 +8,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $Root "wacup_guard_common.ps1")
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -40,8 +41,7 @@ function Install-Target([string]$TargetArch, [string]$WacupDir) {
     $DstDll = Join-Path $PluginsDir "in_cuesheet.dll"
 
     if ($Uninstall) {
-        if (Test-Path $DstDll) {
-            Remove-Item -Force $DstDll
+        if (Remove-WacupProtectedFile -Path $DstDll) {
             Write-Host "[$TargetArch] Removed: $DstDll"
         } else {
             Write-Host "[$TargetArch] Not installed at: $DstDll"
@@ -54,12 +54,8 @@ function Install-Target([string]$TargetArch, [string]$WacupDir) {
         throw "Built $TargetArch plugin not found: $SrcDll. Run .\build.ps1 first."
     }
 
-    Copy-Item -Force $SrcDll $DstDll
-    $srcHash = (Get-FileHash $SrcDll -Algorithm SHA256).Hash
-    $dstHash = (Get-FileHash $DstDll -Algorithm SHA256).Hash
-    if ($srcHash -ne $dstHash) {
-        throw "[$TargetArch] Hash mismatch after copy!"
-    }
+    $dstHash = Copy-WacupProtectedFile -Source $SrcDll -Destination $DstDll
+    Save-WacupVaultCopy -TargetArch $TargetArch -Name "in_cuesheet.dll" -SourcePath $SrcDll
     Write-Host "[$TargetArch] Installed: $DstDll"
     Write-Host "[$TargetArch] SHA256: $dstHash"
 
@@ -70,12 +66,8 @@ function Install-Target([string]$TargetArch, [string]$WacupDir) {
     $TakSrc = $TakCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($TakSrc) {
         $TakDst = Join-Path $PluginsDir "tak_deco_lib.dll"
-        Copy-Item -Force $TakSrc $TakDst
-        $takSrcHash = (Get-FileHash $TakSrc -Algorithm SHA256).Hash
-        $takDstHash = (Get-FileHash $TakDst -Algorithm SHA256).Hash
-        if ($takSrcHash -ne $takDstHash) {
-            throw "[$TargetArch] tak_deco_lib.dll hash mismatch after copy!"
-        }
+        $takDstHash = Copy-WacupProtectedFile -Source $TakSrc -Destination $TakDst
+        Save-WacupVaultCopy -TargetArch $TargetArch -Name "tak_deco_lib.dll" -SourcePath $TakSrc
         Write-Host "[$TargetArch] Installed: $TakDst"
         Write-Host "[$TargetArch] SHA256: $takDstHash"
     }

@@ -8,6 +8,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $Root "wacup_guard_common.ps1")
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -41,8 +42,7 @@ function Install-WmaTarget([string]$TargetArch, [string]$WacupDir) {
     $DstDll = Join-Path $PluginsDir "in_mfwma.dll"
 
     if ($Uninstall) {
-        if (Test-Path $DstDll) {
-            Remove-Item -Force $DstDll
+        if (Remove-WacupProtectedFile -Path $DstDll) {
             Write-Host "[$TargetArch] Removed: $DstDll"
         } else {
             Write-Host "[$TargetArch] Not installed: $DstDll"
@@ -55,12 +55,8 @@ function Install-WmaTarget([string]$TargetArch, [string]$WacupDir) {
         throw "[$TargetArch] Built plugin not found: $SrcDll. Run .\build_wma.ps1 -Arch $TargetArch first."
     }
 
-    Copy-Item -Force $SrcDll $DstDll
-    $srcHash = (Get-FileHash $SrcDll -Algorithm SHA256).Hash
-    $dstHash = (Get-FileHash $DstDll -Algorithm SHA256).Hash
-    if ($srcHash -ne $dstHash) {
-        throw "[$TargetArch] Hash mismatch after copy of in_mfwma.dll!"
-    }
+    $dstHash = Copy-WacupProtectedFile -Source $SrcDll -Destination $DstDll
+    Save-WacupVaultCopy -TargetArch $TargetArch -Name "in_mfwma.dll" -SourcePath $SrcDll
     Write-Host "[$TargetArch] Installed: $DstDll"
     Write-Host "[$TargetArch] SHA256: $dstHash"
 

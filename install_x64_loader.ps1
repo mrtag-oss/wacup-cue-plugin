@@ -5,6 +5,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $Root "wacup_guard_common.ps1")
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -35,8 +36,7 @@ function Install-LoaderTarget([string]$WacupDir) {
     $DstDll = Join-Path $PluginsDir "gen_bigclock2.dll"
 
     if ($Uninstall) {
-        if (Test-Path $DstDll) {
-            Remove-Item -Force $DstDll
+        if (Remove-WacupProtectedFile -Path $DstDll) {
             Write-Host "[x64] Removed: $DstDll"
         } else {
             Write-Host "[x64] Not installed at: $DstDll"
@@ -49,12 +49,8 @@ function Install-LoaderTarget([string]$WacupDir) {
         throw "Built x64 loader not found: $SrcDll. Run .\build_x64_loader.ps1 first."
     }
 
-    Copy-Item -Force $SrcDll $DstDll
-    $srcHash = (Get-FileHash $SrcDll -Algorithm SHA256).Hash
-    $dstHash = (Get-FileHash $DstDll -Algorithm SHA256).Hash
-    if ($srcHash -ne $dstHash) {
-        throw "[x64] Hash mismatch after copy!"
-    }
+    $dstHash = Copy-WacupProtectedFile -Source $SrcDll -Destination $DstDll
+    Save-WacupVaultCopy -TargetArch "x64" -Name "gen_bigclock2.dll" -SourcePath $SrcDll
     Write-Host "[x64] Installed WACUP x64 3rd-Party Plug-in Loader: $DstDll"
     Write-Host "[x64] SHA256: $dstHash"
     Write-Host "[x64] Drop native x64 3rd-party plug-ins (in_*.dll, gen_*.dll, out_*.dll, ml_*.dll) into $PluginsDir and start WACUP."
