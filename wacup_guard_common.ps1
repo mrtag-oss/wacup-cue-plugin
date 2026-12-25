@@ -172,32 +172,60 @@ function Get-PeExportSummary {
                 OrdinalBase = 0
                 NumberOfFunctions = 0
                 NumberOfNames = 0
+                ActiveOrdinals = @()
             }
         }
 
+        $secs = @()
         $secOff = $optOff + $optSize
-        $expFileOff = -1
         for ($i = 0; $i -lt $numSec; $i++) {
             $s = $secOff + ($i * 40)
             if (($s + 40) -gt $bytes.Length) { break }
-            $vSize = [BitConverter]::ToUInt32($bytes, $s + 8)
-            $vAddr = [BitConverter]::ToUInt32($bytes, $s + 12)
-            $rawSize = [BitConverter]::ToUInt32($bytes, $s + 16)
-            $rawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
-            $span = [Math]::Max($vSize, $rawSize)
-            if ($expRva -ge $vAddr -and $expRva -lt ($vAddr + $span)) {
-                $expFileOff = [int]($rawPtr + ($expRva - $vAddr))
-                break
+            $secs += [PSCustomObject]@{
+                VSize = [BitConverter]::ToUInt32($bytes, $s + 8)
+                VAddr = [BitConverter]::ToUInt32($bytes, $s + 12)
+                RSize = [BitConverter]::ToUInt32($bytes, $s + 16)
+                RPtr  = [BitConverter]::ToUInt32($bytes, $s + 20)
             }
         }
+        $rvaToOff = {
+            param([uint32]$rva)
+            foreach ($sc in $secs) {
+                $span = [Math]::Max($sc.VSize, $sc.RSize)
+                if ($rva -ge $sc.VAddr -and $rva -lt ($sc.VAddr + $span)) {
+                    return [int]($sc.RPtr + ($rva - $sc.VAddr))
+                }
+            }
+            return -1
+        }
+
+        $expFileOff = & $rvaToOff $expRva
         if ($expFileOff -lt 0 -or ($expFileOff + 40) -gt $bytes.Length) { return $null }
+
+        $ordBase = [BitConverter]::ToUInt32($bytes, $expFileOff + 16)
+        $numFuncs = [BitConverter]::ToUInt32($bytes, $expFileOff + 20)
+        $numNames = [BitConverter]::ToUInt32($bytes, $expFileOff + 24)
+        $funcsRva = [BitConverter]::ToUInt32($bytes, $expFileOff + 28)
+        $funcsOff = & $rvaToOff $funcsRva
+
+        $activeOrds = @()
+        if ($funcsOff -ge 0) {
+            for ($i = 0; $i -lt $numFuncs; $i++) {
+                $pos = $funcsOff + ($i * 4)
+                if (($pos + 4) -gt $bytes.Length) { break }
+                if ([BitConverter]::ToUInt32($bytes, $pos) -ne 0) {
+                    $activeOrds += [int]($ordBase + $i)
+                }
+            }
+        }
 
         return [PSCustomObject]@{
             Arch = if ($is64) { "x64" } else { "x86" }
             Machine = $machine
-            OrdinalBase = [BitConverter]::ToUInt32($bytes, $expFileOff + 16)
-            NumberOfFunctions = [BitConverter]::ToUInt32($bytes, $expFileOff + 20)
-            NumberOfNames = [BitConverter]::ToUInt32($bytes, $expFileOff + 24)
+            OrdinalBase = $ordBase
+            NumberOfFunctions = $numFuncs
+            NumberOfNames = $numNames
+            ActiveOrdinals = $activeOrds
         }
     } catch {
         return $null

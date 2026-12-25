@@ -62,7 +62,7 @@ function Invoke-SelfElevate([string]$TargetAction) {
     if ($InstallerPath) { $argList += @("-InstallerPath", "`"$InstallerPath`"") }
     if ($Force) { $argList += "-Force" }
     if ($Silent) { $argList += "-Silent" }
-    $proc = Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait -PassThru
+    $proc = Start-Process powershell.exe -Verb RunAs -WorkingDirectory $Root -ArgumentList $argList -Wait -PassThru
     exit $proc.ExitCode
 }
 
@@ -94,6 +94,7 @@ function Test-X64LoaderAbiHealth([string]$WacupDir) {
     }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
+    Push-Location -LiteralPath $Root
     try {
         $out = & $tester $winampDll 2>&1
         $rc = $LASTEXITCODE
@@ -105,6 +106,7 @@ function Test-X64LoaderAbiHealth([string]$WacupDir) {
     } catch {
         return [PSCustomObject]@{ Ok = $false; Detail = $_.Exception.Message }
     } finally {
+        Pop-Location
         $ErrorActionPreference = $prevEap
     }
 }
@@ -115,17 +117,27 @@ function Test-NdeAbiCompatible([string]$StockNdePath, [string]$OurNdePath) {
     if (-not $stockExp -or -not $ourExp) {
         return [PSCustomObject]@{ Ok = $true; Detail = "PE summary unavailable" }
     }
-    # Stock WACUP nde.dll should not require MORE exports/ordinals than our SQLite bridge provides.
-    if ($stockExp.NumberOfFunctions -gt $ourExp.NumberOfFunctions -or
+    # Stock WACUP nde.dll should not export any ordinal or more names than our SQLite bridge provides.
+    $missingOrds = @()
+    if ($stockExp.ActiveOrdinals -and $ourExp.ActiveOrdinals) {
+        $ourSet = @{}
+        foreach ($o in $ourExp.ActiveOrdinals) { $ourSet[$o] = $true }
+        foreach ($o in $stockExp.ActiveOrdinals) {
+            if (-not $ourSet.ContainsKey($o)) { $missingOrds += "@$o" }
+        }
+    }
+    if ($missingOrds.Count -gt 0 -or
+        $stockExp.NumberOfFunctions -gt $ourExp.NumberOfFunctions -or
         $stockExp.NumberOfNames -gt $ourExp.NumberOfNames) {
+        $extraInfo = if ($missingOrds.Count -gt 0) { " Missing ordinals: $($missingOrds -join ', ')." } else { "" }
         return [PSCustomObject]@{
             Ok = $false
-            Detail = "NEW WACUP nde.dll has more exports ($($stockExp.NumberOfFunctions) funcs / $($stockExp.NumberOfNames) names) than SQLite nde.dll ($($ourExp.NumberOfFunctions) / $($ourExp.NumberOfNames))! Rebuild nde.dll before overwriting."
+            Detail = "NEW WACUP nde.dll has incompatible exports (stock=$($stockExp.ActiveOrdinals.Count) active / $($stockExp.NumberOfFunctions)f / $($stockExp.NumberOfNames)n vs bridge=$($ourExp.ActiveOrdinals.Count) active / $($ourExp.NumberOfFunctions)f / $($ourExp.NumberOfNames)n).$extraInfo Rebuild nde.dll before overwriting."
         }
     }
     return [PSCustomObject]@{
         Ok = $true
-        Detail = "ABI OK (stock=$($stockExp.NumberOfFunctions)f/$($stockExp.NumberOfNames)n, bridge=$($ourExp.NumberOfFunctions)f/$($ourExp.NumberOfNames)n)"
+        Detail = "ABI OK (stock=$($stockExp.ActiveOrdinals.Count) active / $($stockExp.NumberOfNames)n, bridge=$($ourExp.ActiveOrdinals.Count) active / $($ourExp.NumberOfNames)n)"
     }
 }
 
