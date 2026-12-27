@@ -322,7 +322,35 @@ int wmain(int argc, wchar_t** argv) {
     }
     printf("  Post-seek peak=%.4f\n", seek_peak);
     CHECK(seek_peak > 0.02, "Audible audio after SeekMs(1000)");
+
+    printf("[Test 3b] Live parameter updates (SetLiveParams) & strict ProbeBank...\n");
+    synth.SeekMs(0);
+    synth.SetLiveParams(128, 6.0f, false, 0.0f, true);
+    int live_frames = synth.RenderFloat(fbuf.data(), 512);
+    CHECK(live_frames == 512, "RenderFloat succeeds after SetLiveParams");
+    synth.SetLiveParams(256, 0.0f, true, 0.35f, false);
     synth.Close();
+
+    {
+        BankStatus ok_def = SoundBankCache::Instance().ProbeBank(L"");
+        CHECK(ok_def.loaded && ok_def.preset_count > 100, "ProbeBank(default) loads gm.dls");
+
+        BankStatus miss = SoundBankCache::Instance().ProbeBank(L"C:\\definitely_missing_bank_99999.sf2");
+        CHECK(!miss.loaded && !miss.error.empty(), "ProbeBank(missing) fails strictly without silent gm.dls fallback");
+
+        wchar_t tmp_dir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        std::wstring bad_sf2 = std::wstring(tmp_dir) + L"wacup_bad_test_bank.sf2";
+        std::vector<uint8_t> junk = {'N','O','T','A','S','F','2','!',0,1,2,3,4,5,6,7};
+        CHECK(WriteBytes(bad_sf2, junk), "Write temp invalid .sf2");
+        BankStatus bad = SoundBankCache::Instance().ProbeBank(bad_sf2);
+        CHECK(!bad.loaded && !bad.error.empty(), "ProbeBank(corrupt) fails strictly without silent gm.dls fallback");
+        DeleteFileW(bad_sf2.c_str());
+
+        BankStatus ok_after = SoundBankCache::Instance().ProbeBank(L"");
+        CHECK(ok_after.loaded && ok_after.preset_count == ok_def.preset_count,
+              "Active default bank remains healthy after failed ProbeBank");
+    }
 
     printf("[Test 4] WinMM MIDI Out Device Enumeration & Filename Track Inference...\n");
     auto devs = EnumerateMidiOutDevices();

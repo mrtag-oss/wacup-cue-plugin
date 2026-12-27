@@ -156,6 +156,17 @@ void LoadSettingsLocked() {
 
 void SaveSettingsLocked() {
     std::wstring ini = ComputeIniPath();
+    // Create new INI with UTF-16LE BOM so Unicode SoundFont paths round-trip losslessly.
+    if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        HANDLE h = CreateFileW(ini.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            const uint8_t bom[2] = {0xFF, 0xFE};
+            DWORD wr = 0;
+            WriteFile(h, bom, 2, &wr, nullptr);
+            CloseHandle(h);
+        }
+    }
     const wchar_t* sec = L"in_midisynth";
     auto write_int = [&](const wchar_t* key, int val) {
         wchar_t b[32];
@@ -241,6 +252,8 @@ struct PlaybackState {
 
     std::atomic<bool> paused{false};
     std::atomic<bool> kill_thread{false};
+    std::atomic<bool> loop_playback{false};
+    std::atomic<uint32_t> live_settings_gen{0};
     std::atomic<int> seek_needed{-1};
     std::atomic<int> decode_pos_ms{0};
     std::atomic<int> last_volume{255};
@@ -813,6 +826,8 @@ UINT ResolveWinMmDeviceId(const PluginSettings& s) {
         for (const auto& d : devs) {
             if (d.name == s.winmm_device_name) return d.id;
         }
+        // Saved named MIDI port is no longer present (e.g. unplugged USB synth); use MIDI Mapper safely.
+        return MIDI_MAPPER;
     }
     return s.winmm_device_id;
 }
@@ -827,8 +842,24 @@ void PcmDecodeThreadMain() {
     // Double-sized buffer for DSP plugins (e.g. tempo/pitch shifters)
     std::vector<int16_t> pcm_buf(static_cast<size_t>(kChunkFrames) * nch * 2);
     double decode_pos_sec = 0.0;
+    uint32_t applied_gen = g_play.live_settings_gen.load(std::memory_order_acquire);
 
     while (!g_play.kill_thread.load(std::memory_order_acquire)) {
+        uint32_t cur_gen = g_play.live_settings_gen.load(std::memory_order_acquire);
+        if (cur_gen != applied_gen) {
+            applied_gen = cur_gen;
+            if (g_play.pcm_synth) {
+                PluginSettings ls = GetPluginSettings();
+                g_play.pcm_synth->SetLiveParams(
+                    ls.max_polyphony,
+                    static_cast<float>(ls.gain_tenths_db) * 0.1f,
+                    ls.reverb_enabled,
+                    static_cast<float>(ls.reverb_wet_pct) * 0.01f,
+                    ls.loop_playback);
+                g_play.loop_playback.store(ls.loop_playback, std::memory_order_release);
+            }
+        }
+
         int seek_ms = g_play.seek_needed.exchange(-1, std::memory_order_acq_rel);
         if (seek_ms >= 0) {
             if (g_play.pcm_synth) {
@@ -1015,6 +1046,7 @@ int __cdecl Play(const in_char* fn) {
     g_play.duration_ms = static_cast<int>(song.info.duration_ms);
     g_play.paused.store(false, std::memory_order_release);
     g_play.kill_thread.store(false, std::memory_order_release);
+    g_play.loop_playback.store(settings.loop_playback, std::memory_order_release);
     g_play.seek_needed.store(-1, std::memory_order_release);
     g_play.decode_pos_ms.store(0, std::memory_order_release);
 
@@ -1155,7 +1187,13 @@ int __cdecl GetOutputTime() {
     if (g_mod.outMod && g_play.out_opened) {
         int t = g_mod.outMod->GetOutputTime();
         if (t < 0) t = 0;
-        if (g_play.duration_ms > 0 && t > g_play.duration_ms) t = g_play.duration_ms;
+        if (g_play.duration_ms > 0) {
+            if (g_play.loop_playback.load(std::memory_order_acquire)) {
+                t %= g_play.duration_ms;
+            } else if (t > g_play.duration_ms) {
+                t = g_play.duration_ms;
+            }
+        }
         return t;
     }
     return g_play.decode_pos_ms.load(std::memory_order_acquire);
@@ -1246,10 +1284,20 @@ PluginSettings GetPluginSettings() {
 }
 
 void SetPluginSettings(const PluginSettings& s) {
-    std::lock_guard<std::mutex> lock(g_settings_mtx);
-    g_settings = s;
-    g_settings_loaded = true;
-    SaveSettingsLocked();
+    bool enabled_ml_auto = false;
+    {
+        std::lock_guard<std::mutex> lock(g_settings_mtx);
+        enabled_ml_auto = (!g_settings.auto_add_playlist_to_ml && s.auto_add_playlist_to_ml);
+        g_settings = s;
+        g_settings_loaded = true;
+        SaveSettingsLocked();
+    }
+    g_play.loop_playback.store(s.loop_playback, std::memory_order_release);
+    g_play.winmm_player.SetLoop(s.loop_playback);
+    g_play.live_settings_gen.fetch_add(1, std::memory_order_acq_rel);
+    if (enabled_ml_auto) {
+        ScheduleAutoAddPlaylistMidis();
+    }
 }
 
 std::wstring GetSettingsIniPath() {
@@ -1375,9 +1423,15 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
     }
     if (_stricmp(data, "formatinformation") == 0) {
         const wchar_t* kind = (info.container == midisynth::MidiFileContainer::Riff) ? L"RIFF MIDI" : L"SMF";
-        _snwprintf_s(buf, _countof(buf), _TRUNCATE,
-                     L"%ls Type %u, %u tracks, %.1f BPM (%d Hz PCM Synth)",
-                     kind, info.format, info.num_tracks, info.initial_bpm, s.sample_rate);
+        if (s.backend == midisynth::OutputBackend::SystemWinMm) {
+            _snwprintf_s(buf, _countof(buf), _TRUNCATE,
+                         L"%ls Type %u, %u tracks, %.1f BPM (Windows MIDI Out)",
+                         kind, info.format, info.num_tracks, info.initial_bpm);
+        } else {
+            _snwprintf_s(buf, _countof(buf), _TRUNCATE,
+                         L"%ls Type %u, %u tracks, %.1f BPM (%d Hz PCM Synth)",
+                         kind, info.format, info.num_tracks, info.initial_bpm, s.sample_rate);
+        }
         midisynth::CopyWideSafe(dest, destlen, buf);
         return 1;
     }

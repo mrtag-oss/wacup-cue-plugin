@@ -42,6 +42,7 @@ public:
 
     void SeekMs(uint32_t target_ms);
     void SetVolume(int vol_255);
+    void SetLoop(bool loop) { loop_.store(loop, std::memory_order_release); }
 
     uint32_t PositionMs() const;
     uint32_t DurationMs() const { return song_.info.duration_ms; }
@@ -59,7 +60,7 @@ private:
 
     MidiSong song_;
     UINT device_id_ = MIDI_MAPPER;
-    bool loop_ = false;
+    std::atomic<bool> loop_{false};
     HWND notify_hwnd_ = nullptr;
     UINT eof_msg_ = 0;
 

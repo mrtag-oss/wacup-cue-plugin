@@ -109,6 +109,10 @@ public:
     // State-accurate seek (replays non-note state events from t=0 up to target_ms).
     void SeekMs(uint32_t target_ms);
 
+    // Live parameter updates (call only from the owning render thread).
+    void SetLiveParams(int max_polyphony, float gain_db, bool reverb_enabled, float reverb_wet,
+                       bool loop_playback);
+
     // Renders interleaved stereo float samples [-1.0, +1.0]. Returns frames rendered (0 at EOF).
     int RenderFloat(float* out_stereo, int max_frames);
 

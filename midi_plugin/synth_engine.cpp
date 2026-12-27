@@ -157,8 +157,51 @@ void SoundBankCache::ReleaseInstance(tsf* instance) {
 
 BankStatus SoundBankCache::ProbeBank(const std::wstring& requested_path) {
     BankStatus st;
-    tsf* inst = AcquireInstance(requested_path, &st);
-    if (inst) ReleaseInstance(inst);
+    const bool is_custom = !requested_path.empty();
+    std::wstring target = is_custom ? requested_path : GetWindowsDefaultDlsPath();
+    st.resolved_path = target;
+
+    uint64_t mtime = 0, fsize = 0;
+    if (!GetFileStamp(target, mtime, fsize)) {
+        st.loaded = false;
+        st.error = is_custom ? "File not found (will fall back to Windows gm.dls)"
+                             : "Windows default gm.dls not found";
+        return st;
+    }
+
+    // Fast path: already loaded in cache with identical path & file stamp
+    {
+        std::lock_guard<std::mutex> lock(g_cache_mutex);
+        if (g_cached_tsf && g_cached_path == target &&
+            g_cached_mtime == mtime && g_cached_size == fsize) {
+            return g_cached_status;
+        }
+    }
+
+    // Strict validation without fallback and without evicting the active cached bank
+    LoadedSoundBank bank;
+    std::string err;
+    if (!LoadSoundBankFile(target, bank, &err)) {
+        st.loaded = false;
+        std::string base = err.empty() ? "Failed to parse SoundFont / DLS bank" : err;
+        st.error = is_custom ? (base + " (will fall back to Windows gm.dls)") : base;
+        return st;
+    }
+
+    tsf* tmp = tsf_load_memory(bank.sf2_bytes.data(), static_cast<int>(bank.sf2_bytes.size()));
+    if (!tmp) {
+        st.loaded = false;
+        st.error = is_custom ? "Invalid SoundFont2 data (will fall back to Windows gm.dls)"
+                             : "TinySoundFont failed to load default bank";
+        return st;
+    }
+
+    st.loaded = true;
+    st.kind = bank.kind;
+    st.resolved_path = target;
+    st.bank_name = bank.bank_name;
+    st.preset_count = tsf_get_presetcount(tmp);
+    tsf_close(tmp);
     return st;
 }
 
@@ -328,6 +371,35 @@ uint32_t MidiSoftwareSynth::PositionMs() const {
         ms = static_cast<double>(song_.info.duration_ms);
     }
     return static_cast<uint32_t>(std::llround(ms));
+}
+
+void MidiSoftwareSynth::SetLiveParams(int max_polyphony, float gain_db, bool reverb_enabled,
+                                      float reverb_wet, bool loop_playback) {
+    if (max_polyphony < 32) max_polyphony = 32;
+    if (max_polyphony > 512) max_polyphony = 512;
+    if (gain_db < -18.0f) gain_db = -18.0f;
+    if (gain_db > 18.0f) gain_db = 18.0f;
+    if (reverb_wet < 0.0f) reverb_wet = 0.0f;
+    if (reverb_wet > 0.65f) reverb_wet = 0.65f;
+
+    if (tsf_ && max_polyphony != cfg_.max_polyphony) {
+        cfg_.max_polyphony = max_polyphony;
+        tsf_set_max_voices(tsf_, cfg_.max_polyphony);
+    } else {
+        cfg_.max_polyphony = max_polyphony;
+    }
+
+    if (std::fabs(gain_db - cfg_.gain_db) > 0.001f) {
+        cfg_.gain_db = gain_db;
+        RecomputeEffectiveGain();
+    }
+
+    if (reverb_enabled != cfg_.reverb_enabled) {
+        reverb_.Reset();
+    }
+    cfg_.reverb_enabled = reverb_enabled;
+    cfg_.reverb_wet = reverb_wet;
+    cfg_.loop_playback = loop_playback;
 }
 
 void MidiSoftwareSynth::RecomputeEffectiveGain() {

@@ -30,6 +30,12 @@ constexpr int IDC_CMB_REVERB    = 1011;
 constexpr int IDC_CHK_LOOP      = 1012;
 constexpr int IDC_CMB_WINMM     = 1013;
 constexpr int IDC_CHK_ML_AUTO   = 1014;
+constexpr int IDC_LBL_BANK      = 1015;
+constexpr int IDC_LBL_SRATE     = 1016;
+constexpr int IDC_LBL_POLY      = 1017;
+constexpr int IDC_LBL_GAIN      = 1018;
+constexpr int IDC_LBL_WINMM     = 1019;
+constexpr int IDC_LBL_NOTE      = 1020;
 
 // Control IDs for InfoBox dialog
 constexpr int IDC_INFO_EDIT     = 2001;
@@ -106,30 +112,50 @@ private:
 struct ConfigDialogState {
     PluginSettings settings;
     std::vector<MidiOutDeviceInfo> devices;
+    bool bank_valid = true;
+    std::wstring bank_error;
 };
 
-std::wstring Utf8ToWideLocal(const std::string& s) {
+std::wstring BankStrToWide(const std::string& s) {
     if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(),
+                                static_cast<int>(s.size()), nullptr, 0);
+    if (n > 0) {
+        std::wstring w(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(),
+                            static_cast<int>(s.size()), &w[0], n);
+        return w;
+    }
+    // Many .sf2 / .dls INAM chunks use legacy ANSI (Windows-1251/1252) encoding.
+    n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
     if (n <= 0) return {};
     std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &w[0], n);
+    MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), &w[0], n);
     return w;
 }
 
-void UpdateBankStatusLabel(HWND hdlg, const std::wstring& path) {
+void UpdateBankStatusLabel(HWND hdlg, ConfigDialogState* state, const std::wstring& path) {
     BankStatus st = SoundBankCache::Instance().ProbeBank(path);
     std::wstring msg;
     if (st.loaded) {
         const wchar_t* kind_str = (st.kind == SoundBankKind::Sf2) ? L"SF2" : L"DLS";
-        std::wstring bname = Utf8ToWideLocal(st.bank_name);
+        std::wstring bname = BankStrToWide(st.bank_name);
         if (bname.empty()) bname = L"(Unnamed Bank)";
         wchar_t buf[512];
         _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"Active [%ls]: %ls (%d presets)",
                      kind_str, bname.c_str(), st.preset_count);
         msg = buf;
+        if (state) {
+            state->bank_valid = true;
+            state->bank_error.clear();
+        }
     } else {
-        msg = L"Error: " + Utf8ToWideLocal(st.error);
+        std::wstring errw = BankStrToWide(st.error);
+        msg = L"Error: " + errw;
+        if (state) {
+            state->bank_valid = false;
+            state->bank_error = errw;
+        }
     }
     SetDlgItemTextW(hdlg, IDC_LBL_BANKSTAT, msg.c_str());
 }
@@ -138,15 +164,21 @@ void UpdateBackendControlStates(HWND hdlg) {
     bool is_pcm = (IsDlgButtonChecked(hdlg, IDC_RAD_PCM) == BST_CHECKED);
     bool reverb_on = (IsDlgButtonChecked(hdlg, IDC_CHK_REVERB) == BST_CHECKED);
 
+    EnableWindow(GetDlgItem(hdlg, IDC_LBL_BANK), is_pcm);
     EnableWindow(GetDlgItem(hdlg, IDC_EDT_BANK), is_pcm);
     EnableWindow(GetDlgItem(hdlg, IDC_BTN_BROWSE), is_pcm);
     EnableWindow(GetDlgItem(hdlg, IDC_BTN_DEFAULT), is_pcm);
+    EnableWindow(GetDlgItem(hdlg, IDC_LBL_BANKSTAT), is_pcm);
+    EnableWindow(GetDlgItem(hdlg, IDC_LBL_SRATE), is_pcm);
     EnableWindow(GetDlgItem(hdlg, IDC_CMB_SRATE), is_pcm);
+    EnableWindow(GetDlgItem(hdlg, IDC_LBL_POLY), is_pcm);
     EnableWindow(GetDlgItem(hdlg, IDC_CMB_POLY), is_pcm);
+    EnableWindow(GetDlgItem(hdlg, IDC_LBL_GAIN), is_pcm);
     EnableWindow(GetDlgItem(hdlg, IDC_CMB_GAIN), is_pcm);
     EnableWindow(GetDlgItem(hdlg, IDC_CHK_REVERB), is_pcm);
     EnableWindow(GetDlgItem(hdlg, IDC_CMB_REVERB), is_pcm && reverb_on);
 
+    EnableWindow(GetDlgItem(hdlg, IDC_LBL_WINMM), !is_pcm);
     EnableWindow(GetDlgItem(hdlg, IDC_CMB_WINMM), !is_pcm);
 }
 
@@ -164,7 +196,7 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam
             SetDlgItemTextW(hdlg, IDC_EDT_BANK,
                             st->settings.soundbank_path.empty() ? L"(Windows default: gm.dls)"
                                                                 : st->settings.soundbank_path.c_str());
-            UpdateBankStatusLabel(hdlg, st->settings.soundbank_path);
+            UpdateBankStatusLabel(hdlg, st, st->settings.soundbank_path);
 
             // Sample rates
             HWND hSr = GetDlgItem(hdlg, IDC_CMB_SRATE);
@@ -177,26 +209,36 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam
             }
             SendMessageW(hSr, CB_SETCURSEL, sr_sel, 0);
 
-            // Polyphony
+            // Polyphony (nearest match in case INI was edited manually)
             HWND hPoly = GetDlgItem(hdlg, IDC_CMB_POLY);
             static const int kPolys[4] = {64, 128, 256, 512};
             int poly_sel = 2;
+            int best_poly_diff = 999999;
             for (int i = 0; i < 4; ++i) {
                 wchar_t buf[32];
-                wsprintfW(buf, L"%d voices", kPolys[i]);
+                _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%d voices", kPolys[i]);
                 SendMessageW(hPoly, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(buf));
-                if (st->settings.max_polyphony == kPolys[i]) poly_sel = i;
+                int d = std::abs(st->settings.max_polyphony - kPolys[i]);
+                if (d < best_poly_diff) {
+                    best_poly_diff = d;
+                    poly_sel = i;
+                }
             }
             SendMessageW(hPoly, CB_SETCURSEL, poly_sel, 0);
 
-            // Master Gain (-12 dB .. +12 dB in 2 dB steps)
+            // Master Gain (-12 dB .. +12 dB in 2 dB steps; avoid user32 wsprintfW which lacks %+d)
             HWND hGain = GetDlgItem(hdlg, IDC_CMB_GAIN);
             int gain_sel = 6;  // 0 dB
+            int best_gain_diff = 999999;
             for (int db = -12, idx = 0; db <= 12; db += 2, ++idx) {
                 wchar_t buf[32];
-                wsprintfW(buf, L"%+d dB", db);
+                _snwprintf_s(buf, _countof(buf), _TRUNCATE, (db > 0) ? L"+%d dB" : L"%d dB", db);
                 SendMessageW(hGain, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(buf));
-                if (std::abs(st->settings.gain_tenths_db - db * 10) <= 10) gain_sel = idx;
+                int d = std::abs(st->settings.gain_tenths_db - db * 10);
+                if (d < best_gain_diff) {
+                    best_gain_diff = d;
+                    gain_sel = idx;
+                }
             }
             SendMessageW(hGain, CB_SETCURSEL, gain_sel, 0);
 
@@ -240,14 +282,28 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam
 
         case WM_COMMAND: {
             int id = LOWORD(wParam);
-            if (id == IDC_RAD_PCM || id == IDC_RAD_WINMM || id == IDC_CHK_REVERB) {
+            int code = HIWORD(wParam);
+            if ((id == IDC_RAD_PCM || id == IDC_RAD_WINMM || id == IDC_CHK_REVERB) && code == BN_CLICKED) {
                 UpdateBackendControlStates(hdlg);
                 return TRUE;
             }
-            if (id == IDC_BTN_BROWSE && st) {
+            if (id == IDC_BTN_BROWSE && code == BN_CLICKED && st) {
                 wchar_t file_buf[MAX_PATH * 2] = {};
+                std::wstring init_dir;
                 if (!st->settings.soundbank_path.empty()) {
-                    wcsncpy_s(file_buf, st->settings.soundbank_path.c_str(), _TRUNCATE);
+                    DWORD attrs = GetFileAttributesW(st->settings.soundbank_path.c_str());
+                    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                        wcsncpy_s(file_buf, st->settings.soundbank_path.c_str(), _TRUNCATE);
+                    } else {
+                        auto sl = st->settings.soundbank_path.find_last_of(L"\\/");
+                        if (sl != std::wstring::npos && sl > 0) {
+                            std::wstring dir = st->settings.soundbank_path.substr(0, sl);
+                            DWORD da = GetFileAttributesW(dir.c_str());
+                            if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_DIRECTORY)) {
+                                init_dir = dir;
+                            }
+                        }
+                    }
                 }
                 OPENFILENAMEW ofn = {};
                 ofn.lStructSize = sizeof(ofn);
@@ -258,24 +314,40 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam
                                   L"All Files (*.*)\0*.*\0";
                 ofn.lpstrFile = file_buf;
                 ofn.nMaxFile = _countof(file_buf);
-                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+                if (!init_dir.empty()) {
+                    ofn.lpstrInitialDir = init_dir.c_str();
+                }
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
                 if (GetOpenFileNameW(&ofn)) {
                     st->settings.soundbank_path = file_buf;
                     SetDlgItemTextW(hdlg, IDC_EDT_BANK, file_buf);
-                    UpdateBankStatusLabel(hdlg, st->settings.soundbank_path);
+                    UpdateBankStatusLabel(hdlg, st, st->settings.soundbank_path);
                 }
                 return TRUE;
             }
-            if (id == IDC_BTN_DEFAULT && st) {
+            if (id == IDC_BTN_DEFAULT && code == BN_CLICKED && st) {
                 st->settings.soundbank_path.clear();
                 SetDlgItemTextW(hdlg, IDC_EDT_BANK, L"(Windows default: gm.dls)");
-                UpdateBankStatusLabel(hdlg, st->settings.soundbank_path);
+                UpdateBankStatusLabel(hdlg, st, st->settings.soundbank_path);
                 return TRUE;
             }
-            if (id == IDOK && st) {
-                st->settings.backend = (IsDlgButtonChecked(hdlg, IDC_RAD_WINMM) == BST_CHECKED)
-                                           ? OutputBackend::SystemWinMm
-                                           : OutputBackend::SoftwarePcm;
+            if (id == IDOK && code == BN_CLICKED && st) {
+                OutputBackend chosen_backend = (IsDlgButtonChecked(hdlg, IDC_RAD_WINMM) == BST_CHECKED)
+                                                   ? OutputBackend::SystemWinMm
+                                                   : OutputBackend::SoftwarePcm;
+
+                if (chosen_backend == OutputBackend::SoftwarePcm &&
+                    !st->settings.soundbank_path.empty() && !st->bank_valid) {
+                    std::wstring warn = L"The selected sound bank could not be loaded:\r\n" +
+                                        st->bank_error +
+                                        L"\r\n\r\nSave anyway (playback will fall back to Windows default gm.dls)?";
+                    if (MessageBoxW(hdlg, warn.c_str(), L"Sound Bank Warning",
+                                    MB_YESNO | MB_ICONWARNING) != IDYES) {
+                        return TRUE;
+                    }
+                }
+
+                st->settings.backend = chosen_backend;
 
                 static const int kRates[3] = {44100, 48000, 96000};
                 int sr_i = static_cast<int>(SendDlgItemMessageW(hdlg, IDC_CMB_SRATE, CB_GETCURSEL, 0, 0));
@@ -307,7 +379,7 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam
                 EndDialog(hdlg, IDOK);
                 return TRUE;
             }
-            if (id == IDCANCEL) {
+            if (id == IDCANCEL && code == BN_CLICKED) {
                 EndDialog(hdlg, IDCANCEL);
                 return TRUE;
             }
@@ -324,7 +396,9 @@ INT_PTR CALLBACK InfoDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (text) {
                 SetDlgItemTextW(hdlg, IDC_INFO_EDIT, text->c_str());
             }
-            return TRUE;
+            SendDlgItemMessageW(hdlg, IDC_INFO_EDIT, EM_SETSEL, 0, 0);
+            SetFocus(GetDlgItem(hdlg, IDOK));
+            return FALSE;
         }
         case WM_COMMAND:
             if (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL) {
@@ -342,46 +416,52 @@ void ShowConfigDialog(HWND hwnd_parent, HINSTANCE hinst) {
     ConfigDialogState state;
     state.settings = GetPluginSettings();
 
-    DialogBuilder db(L"WACUP MIDI Synthesizer Configuration", 310, 256, DS_CENTER);
+    DialogBuilder db(L"WACUP MIDI Synthesizer Configuration", 310, 274, DS_CENTER);
 
     // Output backend group
-    db.AddItem(0x0080, 0, 8, 6, 294, 44, BS_GROUPBOX, L"Output Engine");
-    db.AddItem(0x0080, IDC_RAD_PCM, 16, 19, 278, 12, BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
+    db.AddItem(0x0080, 0, 8, 6, 294, 42, BS_GROUPBOX, L"Output Engine");
+    db.AddItem(0x0080, IDC_RAD_PCM, 16, 18, 278, 12, BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
                L"Software PCM Synthesizer (.sf2 / Windows gm.dls -> WACUP Output / EQ / Vis)");
-    db.AddItem(0x0080, IDC_RAD_WINMM, 16, 33, 278, 12, BS_AUTORADIOBUTTON | WS_TABSTOP,
+    db.AddItem(0x0080, IDC_RAD_WINMM, 16, 32, 278, 12, BS_AUTORADIOBUTTON,
                L"System Windows MIDI Out (winmm.dll: GS Wavetable / VirtualMIDISynth / Port)");
 
-    // Software synthesizer group
-    db.AddItem(0x0080, 0, 8, 55, 294, 128, BS_GROUPBOX, L"Software Synthesizer (TinySoundFont)");
-    db.AddItem(0x0082, 0, 16, 68, 52, 10, SS_LEFT, L"Sound Bank:");
-    db.AddItem(0x0081, IDC_EDT_BANK, 68, 66, 134, 14, ES_AUTOHSCROLL | ES_READONLY | WS_BORDER | WS_TABSTOP, L"");
-    db.AddItem(0x0080, IDC_BTN_BROWSE, 206, 65, 44, 15, BS_PUSHBUTTON | WS_TABSTOP, L"Browse...");
-    db.AddItem(0x0080, IDC_BTN_DEFAULT, 253, 65, 42, 15, BS_PUSHBUTTON | WS_TABSTOP, L"Default");
-    db.AddItem(0x0082, IDC_LBL_BANKSTAT, 16, 84, 278, 11, SS_LEFT | SS_PATHELLIPSIS, L"");
+    // Software synthesizer group (WS_GROUP ends the radio button group cleanly)
+    db.AddItem(0x0080, 0, 8, 53, 294, 92, BS_GROUPBOX | WS_GROUP, L"Software Synthesizer (TinySoundFont)");
+    db.AddItem(0x0082, IDC_LBL_BANK, 16, 66, 50, 10, SS_LEFT, L"Sound Bank:");
+    db.AddItem(0x0081, IDC_EDT_BANK, 68, 64, 134, 14,
+               ES_AUTOHSCROLL | ES_READONLY | WS_GROUP | WS_TABSTOP, L"", WS_EX_CLIENTEDGE);
+    db.AddItem(0x0080, IDC_BTN_BROWSE, 206, 63, 44, 15, BS_PUSHBUTTON | WS_TABSTOP, L"Browse...");
+    db.AddItem(0x0080, IDC_BTN_DEFAULT, 253, 63, 42, 15, BS_PUSHBUTTON | WS_TABSTOP, L"Default");
+    db.AddItem(0x0082, IDC_LBL_BANKSTAT, 16, 82, 278, 11, SS_LEFT | SS_PATHELLIPSIS | SS_NOPREFIX, L"");
 
-    db.AddItem(0x0082, 0, 16, 102, 50, 10, SS_LEFT, L"Sample Rate:");
-    db.AddItem(0x0085, IDC_CMB_SRATE, 68, 100, 74, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
-    db.AddItem(0x0082, 0, 152, 102, 46, 10, SS_LEFT, L"Polyphony:");
-    db.AddItem(0x0085, IDC_CMB_POLY, 202, 100, 92, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
+    db.AddItem(0x0082, IDC_LBL_SRATE, 16, 100, 50, 10, SS_LEFT, L"Sample Rate:");
+    db.AddItem(0x0085, IDC_CMB_SRATE, 68, 98, 74, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
+    db.AddItem(0x0082, IDC_LBL_POLY, 152, 100, 46, 10, SS_LEFT, L"Polyphony:");
+    db.AddItem(0x0085, IDC_CMB_POLY, 202, 98, 92, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
 
-    db.AddItem(0x0082, 0, 16, 122, 50, 10, SS_LEFT, L"Master Gain:");
-    db.AddItem(0x0085, IDC_CMB_GAIN, 68, 120, 74, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
-    db.AddItem(0x0080, IDC_CHK_REVERB, 152, 122, 46, 11, BS_AUTOCHECKBOX | WS_TABSTOP, L"Reverb:");
-    db.AddItem(0x0085, IDC_CMB_REVERB, 202, 120, 92, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
-
-    db.AddItem(0x0080, IDC_CHK_LOOP, 16, 145, 270, 12, BS_AUTOCHECKBOX | WS_TABSTOP,
-               L"Loop MIDI playback continuously");
-    db.AddItem(0x0080, IDC_CHK_ML_AUTO, 16, 160, 278, 12, BS_AUTOCHECKBOX | WS_TABSTOP,
-               L"Auto-add queued MIDI playlist tracks to Local Library");
+    db.AddItem(0x0082, IDC_LBL_GAIN, 16, 120, 50, 10, SS_LEFT, L"Master Gain:");
+    db.AddItem(0x0085, IDC_CMB_GAIN, 68, 118, 74, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
+    db.AddItem(0x0080, IDC_CHK_REVERB, 152, 120, 46, 11, BS_AUTOCHECKBOX | WS_TABSTOP, L"Reverb:");
+    db.AddItem(0x0085, IDC_CMB_REVERB, 202, 118, 92, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
 
     // System Windows MIDI Out group
-    db.AddItem(0x0080, 0, 8, 189, 294, 34, BS_GROUPBOX, L"System Windows MIDI Out Device");
-    db.AddItem(0x0082, 0, 16, 204, 50, 10, SS_LEFT, L"MIDI Port:");
-    db.AddItem(0x0085, IDC_CMB_WINMM, 68, 202, 226, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
+    db.AddItem(0x0080, 0, 8, 150, 294, 34, BS_GROUPBOX, L"System Windows MIDI Out Device");
+    db.AddItem(0x0082, IDC_LBL_WINMM, 16, 165, 50, 10, SS_LEFT, L"MIDI Port:");
+    db.AddItem(0x0085, IDC_CMB_WINMM, 68, 163, 226, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, L"");
+
+    // Shared playback & Media Library options (apply to both engines)
+    db.AddItem(0x0080, 0, 8, 189, 294, 42, BS_GROUPBOX, L"Playback && Media Library");
+    db.AddItem(0x0080, IDC_CHK_LOOP, 16, 201, 278, 12, BS_AUTOCHECKBOX | WS_TABSTOP,
+               L"Loop MIDI playback continuously");
+    db.AddItem(0x0080, IDC_CHK_ML_AUTO, 16, 215, 278, 12, BS_AUTOCHECKBOX | WS_TABSTOP,
+               L"Auto-add queued MIDI playlist tracks to Local Library");
+
+    db.AddItem(0x0082, IDC_LBL_NOTE, 10, 236, 290, 10, SS_LEFT | SS_NOPREFIX,
+               L"Gain, Reverb, Polyphony & Loop apply immediately; engine/bank/rate on next track.");
 
     // OK / Cancel
-    db.AddItem(0x0080, IDOK, 198, 232, 50, 15, BS_DEFPUSHBUTTON | WS_TABSTOP, L"OK");
-    db.AddItem(0x0080, IDCANCEL, 252, 232, 50, 15, BS_PUSHBUTTON | WS_TABSTOP, L"Cancel");
+    db.AddItem(0x0080, IDOK, 198, 252, 50, 15, BS_DEFPUSHBUTTON | WS_TABSTOP, L"OK");
+    db.AddItem(0x0080, IDCANCEL, 252, 252, 50, 15, BS_PUSHBUTTON | WS_TABSTOP, L"Cancel");
 
     DialogBoxIndirectParamW(hinst, db.Finalize(), hwnd_parent, ConfigDlgProc,
                             reinterpret_cast<LPARAM>(&state));
@@ -442,7 +522,7 @@ int ShowTrackInfoDialog(HWND hwnd_parent, HINSTANCE hinst, const std::wstring& f
     text += buf;
 
     if (!info.reset_standard.empty()) {
-        text += L"MIDI Standard: " + Utf8ToWideLocal(info.reset_standard) + L"\r\n";
+        text += L"MIDI Standard: " + BankStrToWide(info.reset_standard) + L"\r\n";
     }
 
     // Active engine info
@@ -452,7 +532,7 @@ int ShowTrackInfoDialog(HWND hwnd_parent, HINSTANCE hinst, const std::wstring& f
     } else {
         BankStatus bs = SoundBankCache::Instance().ProbeBank(s.soundbank_path);
         text += L"Engine: Software PCM Synth (" + std::to_wstring(s.sample_rate) + L" Hz, " +
-                (bs.loaded ? Utf8ToWideLocal(bs.bank_name) : L"unavailable") + L")\r\n";
+                (bs.loaded ? BankStrToWide(bs.bank_name) : L"fallback: Windows gm.dls") + L")\r\n";
     }
 
     text += L"\r\n--- Embedded Metadata ---\r\n";

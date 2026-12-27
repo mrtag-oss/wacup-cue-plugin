@@ -161,7 +161,7 @@ bool WinMmMidiPlayer::Start(const MidiSong& song, UINT device_id, bool loop, int
 
     song_ = song;
     device_id_ = open_id;
-    loop_ = loop;
+    loop_.store(loop, std::memory_order_release);
     notify_hwnd_ = notify_hwnd;
     eof_msg_ = eof_msg;
     hmo_ = hmo;
@@ -279,7 +279,7 @@ void WinMmMidiPlayer::ThreadMain() {
         position_ms_.store(ms);
 
         if (cursor_ >= song_.events.size() && cur_sec >= end_sec + 0.5) {
-            if (loop_ && end_sec > 0.05) {
+            if (loop_.load(std::memory_order_acquire) && end_sec > 0.05) {
                 std::lock_guard<std::mutex> lock(midi_mutex_);
                 ApplySeekLocked(0);
                 cur_sec = 0.0;
