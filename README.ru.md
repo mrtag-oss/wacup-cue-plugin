@@ -12,6 +12,15 @@
 
 > Плагин назван `in_cuesheet.dll` (а не `in_cue.dll`), потому что WACUP по умолчанию отключает устаревшие `in_cue.dll` / `gen_cue.dll` в `profile.ini`.
 
+## Быстрая установка (`WACUP_Plugins_Setup.exe`)
+
+Запустите автономный установщик **`WACUP_Plugins_Setup.exe`** (один `.exe`-файл без зависимостей; содержит все 13 сжатых DLL для x86 и x64 с проверкой SHA-256, проверкой ABI `Winamp.dll` / `nde.dll`, интерфейсом RU/EN, NTFS-защитой и режимом безопасного обновления WACUP):
+- Откройте **`WACUP_Plugins_Setup.exe`**, выберите редакции WACUP (x86 / x64) и нужные компоненты, нажмите **«Установить»** (там же доступны **«Восстановить»**, **«Обновить WACUP...»**, **«Снять Lock»** и **«Удалить»**).
+- Перетащите установщик `WACUP_Preview_*.exe` на `WACUP_Plugins_Setup.exe` (или прямо в открытое окно) для автоматического **безопасного обновления**.
+- Поддерживается и консольный режим (`--install`, `--uninstall`, `--restore`, `--lock`, `--unlock`, `--status`, `--safe-update <exe>`, `--components cue,nde,loader,midi,tak,wma`, `--arch x86|x64|both`, `--silent`).
+
+> **Примечание:** при использовании экспериментальных компонентов (`nde.dll` или x64-загрузчика `gen_bigclock2.dll`) отключите Crash Reporter в WACUP, чтобы не отправлять сторонние крэш-репорты разработчику WACUP.
+
 ## Поддержка x86 и x64
 
 - **WACUP 32-bit (`C:\Program Files (x86)\WACUP\wacup.exe`)**: полная поддержка и сквозная проверка внутри живого WACUP (`build\x86\in_cuesheet.dll`, `build\x86\nde.dll`).
@@ -220,9 +229,13 @@
 
 # Сборка отдельного WMA-декодера (x86 и x64) + модульные/ABI-тесты
 .\build_wma.ps1 -Arch all
+
+# Упаковка всех 13 x86/x64 DLL в автономный GUI/CLI установщик WACUP_Plugins_Setup.exe
+.\build_installer.ps1
 ```
 
 Результаты сборки:
+- `WACUP_Plugins_Setup.exe` (автономный однофайловый GUI/CLI установщик со всеми 13 сжатыми x86/x64 DLL)
 - `build\{x86,x64}\in_cuesheet.dll`, `tak_deco_lib.dll`, `test_cuesheet.exe`, `test_live_wacup.exe`
 - `build\{x86,x64}\nde.dll`, `test_nde_sqlite.exe`
 - `build\x64\gen_bigclock2.dll`, `test_x64_loader.exe`

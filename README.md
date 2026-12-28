@@ -12,6 +12,15 @@ Native **x86 (32-bit)** and **x64 (64-bit)** components for **WACUP (WinAmp Comm
 
 > Named `in_cuesheet.dll` (not `in_cue.dll`) because WACUP disables legacy `in_cue.dll` / `gen_cue.dll` in `profile.ini` by default.
 
+## Quick Install (`WACUP_Plugins_Setup.exe`)
+
+Run the standalone **`WACUP_Plugins_Setup.exe`** GUI installer (zero dependencies; embeds all 13 compressed x86 & x64 DLLs with SHA-256 verification, PE/ABI checks, RU/EN interface, NTFS overwrite protection, and drag-and-drop `SafeUpdate` for `WACUP_Preview_*.exe`):
+- Double-click **`WACUP_Plugins_Setup.exe`** to select x86 / x64 WACUP folders and components, install/update, restore after a WACUP update, unlock, or uninstall cleanly.
+- Drag-and-drop any `WACUP_Preview_*.exe` onto `WACUP_Plugins_Setup.exe` (or into its open window) to run **Safe Update** automatically.
+- Headless CLI mode is also supported (`--install`, `--uninstall`, `--restore`, `--lock`, `--unlock`, `--status`, `--safe-update <exe>`, `--components cue,nde,loader,midi,tak,wma`, `--arch x86|x64|both`, `--silent`).
+
+> **Note:** When using experimental components (`nde.dll` or x64 `gen_bigclock2.dll`), please disable WACUP's Crash Reporter so third-party crash reports are not sent to the WACUP developer.
+
 ## x86 vs x64 Support
 
 - **WACUP 32-bit (`C:\Program Files (x86)\WACUP\wacup.exe`)**: Fully supported and verified end-to-end live inside WACUP (`build\x86\in_cuesheet.dll`, `build\x86\nde.dll`).
@@ -220,9 +229,13 @@ Set `WACUP_TOOLCHAIN_DIR` (or pass `-GxxX86Path` / `-GxxX64Path` for MinGW/w64de
 
 # Build standalone WMA Media Foundation Decoder plug-in (x86 & x64) + unit/ABI tests
 .\build_wma.ps1 -Arch all
+
+# Pack all 13 x86/x64 binaries into standalone GUI/CLI WACUP_Plugins_Setup.exe
+.\build_installer.ps1
 ```
 
 Outputs:
+- `WACUP_Plugins_Setup.exe` (standalone single-file GUI & CLI installer with all 13 compressed x86/x64 DLLs)
 - `build\{x86,x64}\in_cuesheet.dll`, `tak_deco_lib.dll`, `test_cuesheet.exe`, `test_live_wacup.exe`
 - `build\{x86,x64}\nde.dll`, `test_nde_sqlite.exe`
 - `build\x64\gen_bigclock2.dll`, `test_x64_loader.exe`
