@@ -14,7 +14,7 @@
 
 ## Быстрая установка (`WACUP_Plugins_Setup.exe`)
 
-Запустите автономный установщик **`WACUP_Plugins_Setup.exe`** (один `.exe`-файл без зависимостей; содержит все 13 сжатых DLL для x86 и x64 с проверкой SHA-256, проверкой ABI `Winamp.dll` / `nde.dll`, интерфейсом RU/EN, NTFS-защитой и режимом безопасного обновления WACUP):
+Скачайте автономный установщик **`WACUP_Plugins_Setup.exe`** со страницы **[GitHub Releases](https://github.com/mrtag-oss/wacup-cue-plugin/releases/latest)** (один `.exe`-файл без зависимостей; содержит все 13 сжатых DLL для x86 и x64 с проверкой SHA-256, проверкой ABI `Winamp.dll` / `nde.dll`, интерфейсом RU/EN, NTFS-защитой и режимом безопасного обновления WACUP):
 - Откройте **`WACUP_Plugins_Setup.exe`**, выберите редакции WACUP (x86 / x64) и нужные компоненты, нажмите **«Установить»** (там же доступны **«Восстановить»**, **«Обновить WACUP...»**, **«Снять Lock»** и **«Удалить»**).
 - Перетащите установщик `WACUP_Preview_*.exe` на `WACUP_Plugins_Setup.exe` (или прямо в открытое окно) для автоматического **безопасного обновления**.
 - Поддерживается и консольный режим (`--install`, `--uninstall`, `--restore`, `--lock`, `--unlock`, `--status`, `--safe-update <exe>`, `--components cue,nde,loader,midi,tak,wma`, `--arch x86|x64|both`, `--silent`).

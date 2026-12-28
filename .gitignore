@@ -4,6 +4,7 @@
 build/*/wv_obj/
 build/*/sqlite_obj/
 build/installer/
+WACUP_Plugins_Setup.exe
 
 # Logs & temporary DB files
 *.log

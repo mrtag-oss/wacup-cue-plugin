@@ -14,7 +14,7 @@ Native **x86 (32-bit)** and **x64 (64-bit)** components for **WACUP (WinAmp Comm
 
 ## Quick Install (`WACUP_Plugins_Setup.exe`)
 
-Run the standalone **`WACUP_Plugins_Setup.exe`** GUI installer (zero dependencies; embeds all 13 compressed x86 & x64 DLLs with SHA-256 verification, PE/ABI checks, RU/EN interface, NTFS overwrite protection, and drag-and-drop `SafeUpdate` for `WACUP_Preview_*.exe`):
+Download the standalone **`WACUP_Plugins_Setup.exe`** GUI installer from **[GitHub Releases](https://github.com/mrtag-oss/wacup-cue-plugin/releases/latest)** (zero dependencies; embeds all 13 compressed x86 & x64 DLLs with SHA-256 verification, PE/ABI checks, RU/EN interface, NTFS overwrite protection, and drag-and-drop `SafeUpdate` for `WACUP_Preview_*.exe`):
 - Double-click **`WACUP_Plugins_Setup.exe`** to select x86 / x64 WACUP folders and components, install/update, restore after a WACUP update, unlock, or uninstall cleanly.
 - Drag-and-drop any `WACUP_Preview_*.exe` onto `WACUP_Plugins_Setup.exe` (or into its open window) to run **Safe Update** automatically.
 - Headless CLI mode is also supported (`--install`, `--uninstall`, `--restore`, `--lock`, `--unlock`, `--status`, `--safe-update <exe>`, `--components cue,nde,loader,midi,tak,wma`, `--arch x86|x64|both`, `--silent`).
