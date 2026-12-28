@@ -144,7 +144,7 @@ try {
     & $WindresPath -F pe-x86-64 -O coff -I $InstDir $RcFile $ResObj
     if ($LASTEXITCODE -ne 0) { throw "windres failed compiling installer.rc" }
 
-    $Args = @(
+    $GxxArgs = @(
         "-m64",
         "-std=c++17",
         "-O2",
@@ -164,7 +164,7 @@ try {
     )
 
     Write-Host "Compiling standalone installer: $OutputExe ..."
-    & $GxxPath @Args
+    & $GxxPath @GxxArgs
     if ($LASTEXITCODE -ne 0) { throw "g++ failed compiling WACUP_Plugins_Setup.exe" }
     $len = (Get-Item -LiteralPath $OutputExe).Length
     Write-Host ("Built standalone installer: {0} ({1:N0} bytes / {2:N2} MB)" -f $OutputExe, $len, ($len / 1MB))
