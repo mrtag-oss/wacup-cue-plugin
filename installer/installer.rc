@@ -1,13 +1,14 @@
 #include <winver.h>
 #include <winuser.h>
+#include "version.h"
 
 1 ICON "installer.ico"
 1 RT_MANIFEST "installer.manifest"
 101 RCDATA "../build/installer/payload.bin"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION SETUP_VER_MAJOR,SETUP_VER_MINOR,SETUP_VER_PATCH,SETUP_VER_BUILD
+ PRODUCTVERSION SETUP_VER_MAJOR,SETUP_VER_MINOR,SETUP_VER_PATCH,SETUP_VER_BUILD
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -20,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "mrtag-oss"
             VALUE "FileDescription", "WACUP Plugins Pack Installer & Update Guard"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", SETUP_VER_STR_A
             VALUE "InternalName", "WACUP_Plugins_Setup.exe"
             VALUE "OriginalFilename", "WACUP_Plugins_Setup.exe"
             VALUE "ProductName", "WACUP Plugins Pack (x86 & x64)"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", SETUP_VER_STR_A
         END
     END
     BLOCK "VarFileInfo"

@@ -14,10 +14,11 @@ Native **x86 (32-bit)** and **x64 (64-bit)** components for **WACUP (WinAmp Comm
 
 ## Quick Install (`WACUP_Plugins_Setup.exe`)
 
-Download the standalone **`WACUP_Plugins_Setup.exe`** GUI installer from **[GitHub Releases](https://github.com/mrtag-oss/wacup-cue-plugin/releases/latest)** (zero dependencies; embeds all 13 compressed x86 & x64 DLLs with SHA-256 verification, PE/ABI checks, RU/EN interface, NTFS overwrite protection, and drag-and-drop `SafeUpdate` for `WACUP_Preview_*.exe`):
+Download the standalone **`WACUP_Plugins_Setup.exe`** GUI installer from **[GitHub Releases](https://github.com/mrtag-oss/wacup-cue-plugin/releases/latest)** (zero dependencies; embeds all 13 compressed x86 & x64 DLLs with SHA-256 verification, PE/ABI checks, RU/EN interface, NTFS overwrite protection, built-in GitHub Releases self-update, and drag-and-drop `SafeUpdate` for `WACUP_Preview_*.exe`):
 - Double-click **`WACUP_Plugins_Setup.exe`** to select x86 / x64 WACUP folders and components, install/update, restore after a WACUP update, unlock, or uninstall cleanly.
+- **Built-in installer auto-update**: checks GitHub Releases automatically in the background on startup (silently skipped when offline) and via the **Check Updates** button — downloads the new `.exe` over HTTPS (`WinHTTP`), verifies its **SHA-256** against the GitHub Release digest, replaces itself atomically in-place, and restarts automatically.
 - Drag-and-drop any `WACUP_Preview_*.exe` onto `WACUP_Plugins_Setup.exe` (or into its open window) to run **Safe Update** automatically.
-- Headless CLI mode is also supported (`--install`, `--uninstall`, `--restore`, `--lock`, `--unlock`, `--status`, `--safe-update <exe>`, `--components cue,nde,loader,midi,tak,wma`, `--arch x86|x64|both`, `--silent`).
+- Headless CLI mode is also supported (`--install`, `--uninstall`, `--restore`, `--lock`, `--unlock`, `--status`, `--safe-update <exe>`, `--check-update`, `--self-update`, `--no-update-check`, `--components cue,nde,loader,midi,tak,wma`, `--arch x86|x64|both`, `--silent`).
 
 > **Note:** When using experimental components (`nde.dll` or x64 `gen_bigclock2.dll`), please disable WACUP's Crash Reporter so third-party crash reports are not sent to the WACUP developer.
 

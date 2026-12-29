@@ -14,10 +14,11 @@
 
 ## Быстрая установка (`WACUP_Plugins_Setup.exe`)
 
-Скачайте автономный установщик **`WACUP_Plugins_Setup.exe`** со страницы **[GitHub Releases](https://github.com/mrtag-oss/wacup-cue-plugin/releases/latest)** (один `.exe`-файл без зависимостей; содержит все 13 сжатых DLL для x86 и x64 с проверкой SHA-256, проверкой ABI `Winamp.dll` / `nde.dll`, интерфейсом RU/EN, NTFS-защитой и режимом безопасного обновления WACUP):
-- Откройте **`WACUP_Plugins_Setup.exe`**, выберите редакции WACUP (x86 / x64) и нужные компоненты, нажмите **«Установить»** (там же доступны **«Восстановить»**, **«Обновить WACUP...»**, **«Снять Lock»** и **«Удалить»**).
+Скачайте автономный установщик **`WACUP_Plugins_Setup.exe`** со страницы **[GitHub Releases](https://github.com/mrtag-oss/wacup-cue-plugin/releases/latest)** (один `.exe`-файл без зависимостей; содержит все 13 сжатых DLL для x86 и x64 с проверкой SHA-256, проверкой ABI `Winamp.dll` / `nde.dll`, интерфейсом RU/EN, NTFS-защитой, встроенным автообновлением из GitHub Releases и режимом безопасного обновления WACUP):
+- Откройте **`WACUP_Plugins_Setup.exe`**, выберите редакции WACUP (x86 / x64) и нужные компоненты, нажмите **«Установить»** (там же доступны **«Восстановить»**, **«Обновить WACUP...»**, **«Снять Lock»**, **«Удалить»** и **«Обновления»**).
+- **Встроенное автообновление установщика**: при запуске тихо проверяет свежий релиз на GitHub Releases в фоне (без ошибок в офлайне) и по кнопке **«Обновления»** — скачивает новый `.exe` по HTTPS (`WinHTTP`), сверяет **SHA-256** с дайджестом релиза на GitHub, атомарно заменяет сам себя и перезапускается.
 - Перетащите установщик `WACUP_Preview_*.exe` на `WACUP_Plugins_Setup.exe` (или прямо в открытое окно) для автоматического **безопасного обновления**.
-- Поддерживается и консольный режим (`--install`, `--uninstall`, `--restore`, `--lock`, `--unlock`, `--status`, `--safe-update <exe>`, `--components cue,nde,loader,midi,tak,wma`, `--arch x86|x64|both`, `--silent`).
+- Поддерживается и консольный режим (`--install`, `--uninstall`, `--restore`, `--lock`, `--unlock`, `--status`, `--safe-update <exe>`, `--check-update`, `--self-update`, `--no-update-check`, `--components cue,nde,loader,midi,tak,wma`, `--arch x86|x64|both`, `--silent`).
 
 > **Примечание:** при использовании экспериментальных компонентов (`nde.dll` или x64-загрузчика `gen_bigclock2.dll`) отключите Crash Reporter в WACUP, чтобы не отправлять сторонние крэш-репорты разработчику WACUP.
 

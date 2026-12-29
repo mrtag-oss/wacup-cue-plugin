@@ -160,7 +160,7 @@ try {
         "-o", $OutputExe,
         "-static", "-static-libgcc", "-static-libstdc++",
         "-lkernel32", "-luser32", "-lgdi32", "-lcomctl32", "-lcomdlg32",
-        "-lshell32", "-lole32", "-luuid", "-ladvapi32", "-lversion", "-lbcrypt"
+        "-lshell32", "-lole32", "-luuid", "-ladvapi32", "-lversion", "-lbcrypt", "-lwinhttp"
     )
 
     Write-Host "Compiling standalone installer: $OutputExe ..."

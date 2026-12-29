@@ -1,5 +1,7 @@
 #include "guard_ops.h"
 #include "payload_bundle.h"
+#include "self_updater.h"
+#include "version.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -11,6 +13,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -55,11 +58,15 @@ constexpr int IDC_BTN_UNINSTALL = 1045;
 constexpr int IDC_PROGRESS      = 1050;
 constexpr int IDC_EDT_LOG       = 1051;
 constexpr int IDC_LBL_FOOTER    = 1052;
+constexpr int IDC_BTN_UPDATE    = 1053;
 
-constexpr UINT WM_APP_LOG       = WM_APP + 10;
-constexpr UINT WM_APP_PROGRESS  = WM_APP + 11;
-constexpr UINT WM_APP_DONE      = WM_APP + 12;
-constexpr UINT WM_APP_AUTOSTART = WM_APP + 13;
+constexpr UINT WM_APP_LOG               = WM_APP + 10;
+constexpr UINT WM_APP_PROGRESS          = WM_APP + 11;
+constexpr UINT WM_APP_DONE              = WM_APP + 12;
+constexpr UINT WM_APP_AUTOSTART         = WM_APP + 13;
+constexpr UINT WM_APP_UPDATE_INFO       = WM_APP + 14;
+constexpr UINT WM_APP_MANUAL_CHECK_DONE = WM_APP + 15;
+constexpr UINT WM_APP_SELF_UPDATED      = WM_APP + 16;
 
 // ---- Localized Strings (Russian / English) ----
 
@@ -87,6 +94,8 @@ struct UiStrings {
     const wchar_t* btn_safeupd;
     const wchar_t* btn_unlock;
     const wchar_t* btn_uninstall;
+    const wchar_t* btn_update;
+    const wchar_t* btn_update_avail_prefix;
     const wchar_t* btn_close;
     const wchar_t* footer_hint;
     const wchar_t* not_found;
@@ -99,11 +108,17 @@ struct UiStrings {
     const wchar_t* pick_folder_title;
     const wchar_t* done_ok;
     const wchar_t* done_err;
+    const wchar_t* upd_title;
+    const wchar_t* upd_up_to_date;
+    const wchar_t* upd_prompt_fmt;
+    const wchar_t* upd_err_prefix;
+    const wchar_t* upd_found_log_fmt;
+    const wchar_t* upd_checking_log;
 };
 
 const UiStrings kStrEn = {
-    L"WACUP Plugins Pack Installer",
-    L"WACUP Plugins Pack Installer (x86 & x64)",
+    L"WACUP Plugins Pack Installer " SETUP_VER_TAG_W,
+    L"WACUP Plugins Pack Installer " SETUP_VER_TAG_W L" (x86 & x64)",
     L"Self-contained setup with SHA-256 verification, ABI checks and NTFS update protection",
     L"RU",
     L"WACUP Installations",
@@ -125,8 +140,10 @@ const UiStrings kStrEn = {
     L"Safe Update...",
     L"Unlock All",
     L"Uninstall",
+    L"Check Updates",
+    L"Update -> ",
     L"Close",
-    L"Tip: Drag & drop WACUP_Preview_*.exe onto this window for Safe Update.",
+    L"Drag & drop WACUP_Preview_*.exe here for Safe Update.",
     L"Not found (folder missing or no Plugins subfolder)",
     L"WACUP is currently running. Close WACUP automatically and continue?",
     L"WACUP is Running",
@@ -136,12 +153,18 @@ const UiStrings kStrEn = {
     L"Select WACUP Setup Installer (.exe)",
     L"Select WACUP installation folder",
     L"Operation completed successfully.",
-    L"Operation finished with warnings/errors — see log above."
+    L"Operation finished with warnings/errors — see log above.",
+    L"Installer Update",
+    L"You already have the latest version of WACUP Plugins Pack Installer.",
+    L"A new version (%ls) is available (current: %ls).\n\nDownload from GitHub Releases, verify SHA-256, replace this installer and restart now?",
+    L"Update check failed: ",
+    L"Update available: %ls (current: %ls) — click \"Update -> %ls\" to upgrade.",
+    L"Checking GitHub Releases for installer updates..."
 };
 
 const UiStrings kStrRu = {
-    L"Установщик плагинов WACUP",
-    L"Установщик пакета плагинов WACUP (x86 & x64)",
+    L"Установщик плагинов WACUP " SETUP_VER_TAG_W,
+    L"Установщик пакета плагинов WACUP " SETUP_VER_TAG_W L" (x86 & x64)",
     L"Автономный установщик: проверка SHA-256, ABI и NTFS-защита от перезаписи",
     L"EN",
     L"Установленные редакции WACUP",
@@ -163,8 +186,10 @@ const UiStrings kStrRu = {
     L"Обновить WACUP...",
     L"Снять Lock",
     L"Удалить",
+    L"Обновления",
+    L"Обновить -> ",
     L"Закрыть",
-    L"Совет: перетащите WACUP_Preview_*.exe в это окно для безопасного обновления.",
+    L"Перетащите WACUP_Preview_*.exe сюда для обновления.",
     L"Не найдено (папка отсутствует или нет подпапки Plugins)",
     L"WACUP сейчас запущен. Закрыть WACUP автоматически и продолжить?",
     L"WACUP запущен",
@@ -174,7 +199,13 @@ const UiStrings kStrRu = {
     L"Выберите установщик WACUP (.exe)",
     L"Выберите папку установки WACUP",
     L"Операция успешно завершена.",
-    L"Завершено с предупреждениями или ошибками — см. журнал выше."
+    L"Завершено с предупреждениями или ошибками — см. журнал выше.",
+    L"Обновление установщика",
+    L"У вас уже установлена последняя версия установщика WACUP Plugins Pack.",
+    L"Доступна новая версия (%ls) (текущая: %ls).\n\nСкачать с GitHub Releases, проверить SHA-256, заменить установщик и перезапустить?",
+    L"Ошибка проверки обновлений: ",
+    L"Доступно обновление: %ls (текущая: %ls) — нажмите \"Обновить -> %ls\" для установки.",
+    L"Проверка обновлений установщика на GitHub Releases..."
 };
 
 // ---- In-memory DLGTEMPLATEEX builder (supports Segoe UI 9pt cleanly) ----
@@ -275,7 +306,13 @@ struct GuiState {
     PayloadBundle* bundle = nullptr;
     SetupOptions opt;
     bool use_ru = false;
+    bool no_update_check = false;
+    bool no_elevate = false;
+    std::wstring self_exe;
+    std::wstring current_tag = SETUP_VER_TAG_W;
     std::wstring autostart_safeupdate_exe;
+    ReleaseUpdateInfo update_info;
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     HFONT bold_font = nullptr;
     HICON icon_big = nullptr;
     HICON icon_small = nullptr;
@@ -311,7 +348,8 @@ void SetControlsEnabled(HWND hdlg, bool enabled) {
         IDC_CHK_X64, IDC_EDT_X64, IDC_BTN_BROWSE64,
         IDC_CHK_CUE, IDC_CHK_NDE, IDC_CHK_LOADER, IDC_CHK_MIDI, IDC_CHK_TAK, IDC_CHK_WMA,
         IDC_CHK_LOCK, IDC_CHK_LEGACY,
-        IDC_BTN_INSTALL, IDC_BTN_RESTORE, IDC_BTN_SAFEUPD, IDC_BTN_UNLOCK, IDC_BTN_UNINSTALL, IDCANCEL
+        IDC_BTN_INSTALL, IDC_BTN_RESTORE, IDC_BTN_SAFEUPD, IDC_BTN_UNLOCK, IDC_BTN_UNINSTALL,
+        IDC_BTN_UPDATE, IDCANCEL
     };
     for (int id : kIds) {
         EnableWindow(GetDlgItem(hdlg, id), enabled);
@@ -347,6 +385,16 @@ void RefreshStatuses(HWND hdlg, GuiState* gs) {
     SetDlgItemTextW(hdlg, IDC_LBL_STAT64, FormatStatusSummary(s64, gs->use_ru, true).c_str());
 }
 
+void UpdateButtonLabel(HWND hdlg, GuiState* gs) {
+    const UiStrings& s = gs->S();
+    if (gs->update_info.has_update && !gs->update_info.remote_tag.empty()) {
+        std::wstring lbl = std::wstring(s.btn_update_avail_prefix) + gs->update_info.remote_tag;
+        SetDlgItemTextW(hdlg, IDC_BTN_UPDATE, lbl.c_str());
+    } else {
+        SetDlgItemTextW(hdlg, IDC_BTN_UPDATE, s.btn_update);
+    }
+}
+
 void ApplyLanguage(HWND hdlg, GuiState* gs) {
     const UiStrings& s = gs->S();
     SetWindowTextW(hdlg, s.win_title);
@@ -373,6 +421,7 @@ void ApplyLanguage(HWND hdlg, GuiState* gs) {
     SetDlgItemTextW(hdlg, IDC_BTN_SAFEUPD, s.btn_safeupd);
     SetDlgItemTextW(hdlg, IDC_BTN_UNLOCK, s.btn_unlock);
     SetDlgItemTextW(hdlg, IDC_BTN_UNINSTALL, s.btn_uninstall);
+    UpdateButtonLabel(hdlg, gs);
     SetDlgItemTextW(hdlg, IDCANCEL, s.btn_close);
     SetDlgItemTextW(hdlg, IDC_LBL_FOOTER, s.footer_hint);
     RefreshStatuses(hdlg, gs);
@@ -460,6 +509,48 @@ bool EnsureWacupClosedInteractive(HWND hdlg, GuiState* gs) {
     return true;
 }
 
+void StartSelfUpdateDownload(HWND hdlg, GuiState* gs, const ReleaseUpdateInfo& info) {
+    if (gs->busy.exchange(true)) return;
+    if (gs->worker.joinable()) gs->worker.join();
+    SetControlsEnabled(hdlg, false);
+    SendDlgItemMessageW(hdlg, IDC_PROGRESS, PBM_SETPOS, 0, 0);
+
+    std::wstring self_exe = gs->self_exe;
+    std::wstring extra_args = gs->use_ru ? L"--lang ru" : L"--lang en";
+    if (gs->no_elevate) extra_args += L" --no-elevate";
+
+    gs->worker = std::thread([hdlg, info, self_exe, extra_args]() {
+        auto log_fn = [hdlg](const std::wstring& msg) {
+            auto* copy = new std::wstring(msg);
+            PostMessageW(hdlg, WM_APP_LOG, 0, reinterpret_cast<LPARAM>(copy));
+        };
+        auto prog_fn = [hdlg](int pct) {
+            PostMessageW(hdlg, WM_APP_PROGRESS, static_cast<WPARAM>(pct), 0);
+        };
+        std::wstring tmp_path = ChooseUpdateTempPath(self_exe, info.remote_tag);
+        bool ok = DownloadAndVerifyUpdate(info, tmp_path, log_fn, prog_fn);
+        if (ok) {
+            ok = SwapSelfAndRelaunch(self_exe, tmp_path, extra_args, true, log_fn);
+        }
+        if (ok) {
+            PostMessageW(hdlg, WM_APP_SELF_UPDATED, 0, 0);
+        } else {
+            PostMessageW(hdlg, WM_APP_PROGRESS, 0, 0);
+            PostMessageW(hdlg, WM_APP_DONE, 0, 0);
+        }
+    });
+}
+
+void PromptAndApplyUpdate(HWND hdlg, GuiState* gs) {
+    const ReleaseUpdateInfo& info = gs->update_info;
+    wchar_t prompt[512];
+    _snwprintf_s(prompt, _countof(prompt), _TRUNCATE, gs->S().upd_prompt_fmt,
+                 info.remote_tag.c_str(), info.current_tag.c_str());
+    if (MessageBoxW(hdlg, prompt, gs->S().upd_title, MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        StartSelfUpdateDownload(hdlg, gs, info);
+    }
+}
+
 void LaunchWorker(HWND hdlg, GuiState* gs, std::function<bool(const LogCallback&, const ProgressCallback&)> task) {
     if (gs->busy.exchange(true)) return;
     if (gs->worker.joinable()) gs->worker.join();
@@ -535,8 +626,22 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
 
             ApplyLanguage(hdlg, gs);
             AppendLogEdit(hdlg, gs->use_ru
-                ? L"Готово. Встроено " + std::to_wstring(gs->bundle->entries.size()) + L" модулей (x86/x64)."
-                : L"Ready. Embedded " + std::to_wstring(gs->bundle->entries.size()) + L" binaries (x86/x64).");
+                ? L"Готово (" + gs->current_tag + L"). Встроено " + std::to_wstring(gs->bundle->entries.size()) + L" модулей (x86/x64)."
+                : L"Ready (" + gs->current_tag + L"). Embedded " + std::to_wstring(gs->bundle->entries.size()) + L" binaries (x86/x64).");
+
+            if (!gs->no_update_check) {
+                auto alive = gs->alive;
+                std::wstring tag = gs->current_tag;
+                std::thread([hdlg, alive, tag]() {
+                    ReleaseUpdateInfo res = CheckGitHubLatestRelease(tag);
+                    if (alive->load()) {
+                        auto* heap_res = new ReleaseUpdateInfo(std::move(res));
+                        if (!PostMessageW(hdlg, WM_APP_UPDATE_INFO, 0, reinterpret_cast<LPARAM>(heap_res))) {
+                            delete heap_res;
+                        }
+                    }
+                }).detach();
+            }
 
             if (!gs->autostart_safeupdate_exe.empty()) {
                 PostMessageW(hdlg, WM_APP_AUTOSTART, 0, 0);
@@ -604,6 +709,65 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
                 RefreshStatuses(hdlg, gs);
                 AppendLogEdit(hdlg, wParam ? gs->S().done_ok : gs->S().done_err);
             }
+            return TRUE;
+        }
+
+        case WM_APP_UPDATE_INFO: {
+            std::unique_ptr<ReleaseUpdateInfo> info(reinterpret_cast<ReleaseUpdateInfo*>(lParam));
+            if (gs && info && info->checked) {
+                gs->update_info = *info;
+                UpdateButtonLabel(hdlg, gs);
+                if (info->has_update) {
+                    wchar_t line[320];
+                    _snwprintf_s(line, _countof(line), _TRUNCATE, gs->S().upd_found_log_fmt,
+                                 info->remote_tag.c_str(), info->current_tag.c_str(),
+                                 info->remote_tag.c_str());
+                    AppendLogEdit(hdlg, line);
+                }
+            }
+            return TRUE;
+        }
+
+        case WM_APP_MANUAL_CHECK_DONE: {
+            std::unique_ptr<ReleaseUpdateInfo> info(reinterpret_cast<ReleaseUpdateInfo*>(lParam));
+            if (gs) {
+                if (gs->worker.joinable()) gs->worker.join();
+                gs->busy.store(false);
+                SetControlsEnabled(hdlg, true);
+                SendDlgItemMessageW(hdlg, IDC_PROGRESS, PBM_SETPOS, 0, 0);
+                if (info) {
+                    if (!info->error.empty()) {
+                        std::wstring msg = std::wstring(gs->S().upd_err_prefix) + info->error;
+                        AppendLogEdit(hdlg, msg);
+                        MessageBoxW(hdlg, msg.c_str(), gs->S().upd_title, MB_OK | MB_ICONWARNING);
+                    } else {
+                        gs->update_info = *info;
+                        UpdateButtonLabel(hdlg, gs);
+                        if (info->has_update) {
+                            wchar_t line[320];
+                            _snwprintf_s(line, _countof(line), _TRUNCATE, gs->S().upd_found_log_fmt,
+                                         info->remote_tag.c_str(), info->current_tag.c_str(),
+                                         info->remote_tag.c_str());
+                            AppendLogEdit(hdlg, line);
+                            PromptAndApplyUpdate(hdlg, gs);
+                        } else {
+                            std::wstring msg = std::wstring(gs->S().upd_up_to_date) +
+                                               L" (" + info->current_tag + L", GitHub: " + info->remote_tag + L")";
+                            AppendLogEdit(hdlg, msg);
+                            MessageBoxW(hdlg, msg.c_str(), gs->S().upd_title, MB_OK | MB_ICONINFORMATION);
+                        }
+                    }
+                }
+            }
+            return TRUE;
+        }
+
+        case WM_APP_SELF_UPDATED: {
+            if (gs) {
+                if (gs->worker.joinable()) gs->worker.join();
+                gs->busy.store(false);
+            }
+            EndDialog(hdlg, 0);
             return TRUE;
         }
 
@@ -700,6 +864,26 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
                 });
                 return TRUE;
             }
+            if (id == IDC_BTN_UPDATE) {
+                if (gs->update_info.checked && gs->update_info.has_update) {
+                    PromptAndApplyUpdate(hdlg, gs);
+                    return TRUE;
+                }
+                if (gs->busy.exchange(true)) return TRUE;
+                if (gs->worker.joinable()) gs->worker.join();
+                SetControlsEnabled(hdlg, false);
+                SendDlgItemMessageW(hdlg, IDC_PROGRESS, PBM_SETPOS, 20, 0);
+                AppendLogEdit(hdlg, gs->S().upd_checking_log);
+                std::wstring tag = gs->current_tag;
+                gs->worker = std::thread([hdlg, tag]() {
+                    ReleaseUpdateInfo res = CheckGitHubLatestRelease(tag);
+                    auto* heap_res = new ReleaseUpdateInfo(std::move(res));
+                    if (!PostMessageW(hdlg, WM_APP_MANUAL_CHECK_DONE, 0, reinterpret_cast<LPARAM>(heap_res))) {
+                        delete heap_res;
+                    }
+                });
+                return TRUE;
+            }
             if (id == IDCANCEL) {
                 if (gs->busy.load()) return TRUE;
                 EndDialog(hdlg, 0);
@@ -710,6 +894,7 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
 
         case WM_DESTROY: {
             if (gs) {
+                if (gs->alive) gs->alive->store(false);
                 if (gs->worker.joinable()) gs->worker.join();
                 if (gs->bold_font) DeleteObject(gs->bold_font);
                 if (gs->icon_big) DestroyIcon(gs->icon_big);
@@ -721,7 +906,9 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
     return FALSE;
 }
 
-int RunGui(PayloadBundle& bundle, SetupOptions opt, bool use_ru, const std::wstring& autostart_exe) {
+int RunGui(PayloadBundle& bundle, SetupOptions opt, bool use_ru, bool no_update_check,
+           bool no_elevate, const std::wstring& self_exe, const std::wstring& current_tag,
+           const std::wstring& autostart_exe) {
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&icc);
 
@@ -772,13 +959,18 @@ int RunGui(PayloadBundle& bundle, SetupOptions opt, bool use_ru, const std::wstr
                ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, L"", WS_EX_CLIENTEDGE);
 
     // Footer
-    db.AddAtom(0x0082, IDC_LBL_FOOTER, 8, 365, 342, 11, SS_LEFT | SS_NOPREFIX, L"");
+    db.AddAtom(0x0082, IDC_LBL_FOOTER, 8, 365, 248, 11, SS_LEFT | SS_NOPREFIX, L"");
+    db.AddAtom(0x0080, IDC_BTN_UPDATE, 260, 362, 90, 16, BS_PUSHBUTTON | WS_TABSTOP, L"");
     db.AddAtom(0x0080, IDCANCEL, 354, 362, 54, 16, BS_PUSHBUTTON | WS_TABSTOP, L"");
 
     GuiState gs;
     gs.bundle = &bundle;
     gs.opt = std::move(opt);
     gs.use_ru = use_ru;
+    gs.no_update_check = no_update_check;
+    gs.no_elevate = no_elevate;
+    gs.self_exe = self_exe;
+    gs.current_tag = current_tag;
     gs.autostart_safeupdate_exe = autostart_exe;
 
     DialogBoxIndirectParamW(GetModuleHandleW(nullptr), db.Data(), nullptr,
@@ -877,13 +1069,20 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR lpCmdLine, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 
-    enum class Action { Gui, Install, Uninstall, Restore, Lock, Unlock, Status, SafeUpdate };
+    enum class Action { Gui, Install, Uninstall, Restore, Lock, Unlock, Status, SafeUpdate, CheckUpdate, SelfUpdate };
     Action action = Action::Gui;
     bool no_elevate = false;
+    bool no_update_check = false;
     bool silent = false;
     bool lang_set = false;
     bool use_ru = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN);
     std::wstring safeupdate_exe;
+    std::wstring cleanup_old_path;
+    std::wstring current_tag = SETUP_VER_TAG_W;
+
+    wchar_t self_buf[MAX_PATH * 2] = {};
+    GetModuleFileNameW(hinst, self_buf, _countof(self_buf));
+    std::wstring self_exe(self_buf);
 
     SetupOptions opt;
     opt.dir_x86 = DetectWacupDir(TargetArch::X86);
@@ -899,6 +1098,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR lpCmdLine, int) {
         else if (low == L"--lock" || low == L"-lock") action = Action::Lock;
         else if (low == L"--unlock" || low == L"-unlock") action = Action::Unlock;
         else if (low == L"--status" || low == L"-status") action = Action::Status;
+        else if (low == L"--check-update" || low == L"-checkupdate") action = Action::CheckUpdate;
+        else if (low == L"--self-update" || low == L"-selfupdate") action = Action::SelfUpdate;
+        else if (low == L"--no-update-check") no_update_check = true;
+        else if (low == L"--cleanup-old" && i + 1 < argc) cleanup_old_path = argv[++i];
+        else if (low == L"--current-tag" && i + 1 < argc) current_tag = argv[++i];
         else if ((low == L"--safe-update" || low == L"-safeupdate") && i + 1 < argc) {
             action = Action::SafeUpdate;
             safeupdate_exe = argv[++i];
@@ -938,11 +1142,31 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR lpCmdLine, int) {
     (void)lang_set;
     if (argv) LocalFree(argv);
 
-    // Self-elevate via UAC unless --no-elevate or read-only --status
-    if (!no_elevate && action != Action::Status && !IsProcessElevated()) {
-        wchar_t self_path[MAX_PATH * 2] = {};
-        if (GetModuleFileNameW(hinst, self_path, _countof(self_path)) > 0) {
-            HINSTANCE res = ShellExecuteW(nullptr, L"runas", self_path,
+    // Clean up any leftover `.old` executable from a previous self-update
+    if (!cleanup_old_path.empty()) {
+        CleanupOldExecutable(cleanup_old_path);
+    } else if (!self_exe.empty() && FileExistsW(self_exe + L".old")) {
+        CleanupOldExecutable(self_exe + L".old");
+    }
+
+    // Check if CLI action can run without UAC elevation
+    bool needs_elevation = (action != Action::Status && action != Action::CheckUpdate);
+    if (action == Action::SelfUpdate) {
+        // Only elevate for --self-update if our executable folder is not writable without admin
+        std::wstring probe = self_exe + L".new";
+        HANDLE hp = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hp != INVALID_HANDLE_VALUE) {
+            CloseHandle(hp);
+            DeleteFileW(probe.c_str());
+            needs_elevation = false;
+        }
+    }
+
+    // Self-elevate via UAC unless --no-elevate or non-privileged CLI action
+    if (!no_elevate && needs_elevation && !IsProcessElevated()) {
+        if (!self_exe.empty()) {
+            HINSTANCE res = ShellExecuteW(nullptr, L"runas", self_exe.c_str(),
                                           (lpCmdLine && lpCmdLine[0]) ? lpCmdLine : nullptr,
                                           nullptr, SW_SHOWNORMAL);
             if (reinterpret_cast<INT_PTR>(res) > 32) {
@@ -950,6 +1174,41 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR lpCmdLine, int) {
             }
             return 1;
         }
+    }
+
+    // Handle update-only CLI actions without needing to load embedded payload
+    if (action == Action::CheckUpdate || action == Action::SelfUpdate) {
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!hOut || hOut == INVALID_HANDLE_VALUE) {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+        auto cli_log = [&](const std::wstring& msg) {
+            if (!silent) WriteStdoutLine(msg);
+        };
+        ReleaseUpdateInfo info = CheckGitHubLatestRelease(current_tag);
+        if (!info.error.empty()) {
+            cli_log(L"CURRENT=" + info.current_tag);
+            cli_log(L"STATUS=ERROR");
+            cli_log(L"ERROR=" + info.error);
+            return 1;
+        }
+        cli_log(L"CURRENT=" + info.current_tag);
+        cli_log(L"LATEST=" + info.remote_tag);
+        cli_log(std::wstring(L"STATUS=") + (info.has_update ? L"UPDATE_AVAILABLE" : L"UP_TO_DATE"));
+        if (!info.download_url.empty()) cli_log(L"URL=" + info.download_url);
+        if (!info.expected_sha256.empty()) cli_log(L"SHA256=" + info.expected_sha256);
+        if (action == Action::CheckUpdate || !info.has_update) {
+            return 0;
+        }
+        std::wstring tmp_path = ChooseUpdateTempPath(self_exe, info.remote_tag);
+        if (!DownloadAndVerifyUpdate(info, tmp_path, cli_log, nullptr)) {
+            return 1;
+        }
+        if (!SwapSelfAndRelaunch(self_exe, tmp_path, L"", false, cli_log)) {
+            return 1;
+        }
+        cli_log(L"UPDATED=OK");
+        return 0;
     }
 
     PayloadBundle bundle;
@@ -962,7 +1221,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
 
     if (action == Action::Gui) {
-        return RunGui(bundle, opt, use_ru, safeupdate_exe);
+        return RunGui(bundle, opt, use_ru, no_update_check, no_elevate, self_exe, current_tag, safeupdate_exe);
     }
 
     // CLI mode: attach parent console if stdout is not redirected
@@ -999,6 +1258,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR lpCmdLine, int) {
         case Action::SafeUpdate:
             ok = RunSafeWacupUpdate(bundle, opt, safeupdate_exe, cli_log, nullptr);
             break;
+        case Action::CheckUpdate:
+        case Action::SelfUpdate:
         case Action::Gui:
             break;
     }
