@@ -42,7 +42,7 @@ function Find-Compiler([string]$TargetArch, [string]$OverridePath) {
     }
 }
 
-function Build-MidiArch([string]$TargetArch, [string]$GxxPath) {
+function Invoke-MidiArchBuild([string]$TargetArch, [string]$GxxPath) {
     $ToolchainBin = Split-Path -Parent $GxxPath
     $WindresPath = Join-Path $ToolchainBin "windres.exe"
     $origPath = $env:PATH
@@ -127,9 +127,9 @@ function Build-MidiArch([string]$TargetArch, [string]$GxxPath) {
 
 if ($Arch -eq "x86" -or $Arch -eq "all") {
     $g86 = Find-Compiler "x86" $GxxX86Path
-    Build-MidiArch "x86" $g86
+    Invoke-MidiArchBuild "x86" $g86
 }
 if ($Arch -eq "x64" -or $Arch -eq "all") {
     $g64 = Find-Compiler "x64" $GxxX64Path
-    Build-MidiArch "x64" $g64
+    Invoke-MidiArchBuild "x64" $g64
 }

@@ -43,7 +43,7 @@ function Find-Compiler([string]$TargetArch, [string]$OverridePath) {
     }
 }
 
-function Build-TakArch([string]$TargetArch, [string]$GxxPath) {
+function Invoke-TakArchBuild([string]$TargetArch, [string]$GxxPath) {
     $ToolchainBin = Split-Path -Parent $GxxPath
     $WindresPath = Join-Path $ToolchainBin "windres.exe"
     $origPath = $env:PATH
@@ -137,9 +137,9 @@ function Build-TakArch([string]$TargetArch, [string]$GxxPath) {
 
 if ($Arch -eq "x86" -or $Arch -eq "all") {
     $g86 = Find-Compiler "x86" $GxxX86Path
-    Build-TakArch "x86" $g86
+    Invoke-TakArchBuild "x86" $g86
 }
 if ($Arch -eq "x64" -or $Arch -eq "all") {
     $g64 = Find-Compiler "x64" $GxxX64Path
-    Build-TakArch "x64" $g64
+    Invoke-TakArchBuild "x64" $g64
 }
