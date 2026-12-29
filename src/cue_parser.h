@@ -68,6 +68,11 @@ bool ParseCueText(const std::wstring& text, const std::wstring& cue_path, CueShe
 std::shared_ptr<const CueSheet> GetCachedCueSheet(const std::wstring& cue_path);
 void ClearCueCache();
 
+// Optional explicit Windows codepage override for legacy non-UTF-8 .cue sheets.
+// 0 = Auto-detect (BOM -> strict UTF-8 -> FILE filesystem match -> statistical CP1251/CP866/KOI8-R/CP1252/CJK).
+void SetPreferredCueCodepage(uint32_t cp);
+uint32_t GetPreferredCueCodepage();
+
 // Virtual URI helpers.
 // Primary format: "C:\path\to\album.cue#01.cue"
 //   - Absolute local path (no "://") so WACUP Local Library (ml_ll) accepts it as local audio

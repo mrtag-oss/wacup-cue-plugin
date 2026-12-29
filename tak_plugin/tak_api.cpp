@@ -1,4 +1,5 @@
 #include "tak_api.h"
+#include "../src/text_encoding.h"
 
 #include <cstdio>
 #include <cstring>
@@ -264,17 +265,7 @@ std::wstring FormatMd5Hex(const uint8_t md5[16]) {
 }
 
 std::wstring Utf8ToWide(const char* data, size_t len) {
-    if (!data || len == 0) return {};
-    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, static_cast<int>(len), nullptr, 0);
-    UINT cp = CP_UTF8;
-    if (wlen <= 0) {
-        cp = CP_ACP;
-        wlen = MultiByteToWideChar(CP_ACP, 0, data, static_cast<int>(len), nullptr, 0);
-    }
-    if (wlen <= 0) return {};
-    std::wstring out(static_cast<size_t>(wlen), L'\0');
-    MultiByteToWideChar(cp, (cp == CP_UTF8) ? MB_ERR_INVALID_CHARS : 0, data, static_cast<int>(len), &out[0], wlen);
-    return out;
+    return wacup_text::DecodeTextSmart(data, len);
 }
 
 std::string WideToUtf8(const std::wstring& ws) {

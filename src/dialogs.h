@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <cstdint>
 #include <string>
 
 namespace cuesheet {
@@ -13,6 +14,7 @@ struct PluginSettings {
     bool ml_add_to_local_lib = true;
     bool dedup_album_tracks = true;
     bool sync_album_playlist = true;
+    uint32_t cue_codepage = 0;  // 0 = Auto-detect, 1 = System ANSI, or explicit CP (1251, 1252, 866, 20866, 932, 936...)
 };
 
 PluginSettings& GetSettings();

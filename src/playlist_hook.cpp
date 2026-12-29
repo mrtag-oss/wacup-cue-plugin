@@ -507,7 +507,7 @@ LRESULT CALLBACK WinampSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
     } else if (msg == WM_WA_IPC && lParam == IPC_PLAYING_FILE && wParam) {
         const char* playing_a = reinterpret_cast<const char*>(wParam);
-        if (playing_a && playing_a[0]) {
+        if (playing_a && playing_a[0] && std::strchr(playing_a, '?') == nullptr) {
             int wlen = MultiByteToWideChar(CP_ACP, 0, playing_a, -1, nullptr, 0);
             if (wlen > 1) {
                 std::wstring playing_w(static_cast<size_t>(wlen - 1), L'\0');

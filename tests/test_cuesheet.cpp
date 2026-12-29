@@ -915,6 +915,104 @@ void TestAlbumDedupAndSync() {
     }
 }
 
+void TestLegacyCodepageDetection() {
+    std::printf("[Test 1b] Legacy CUE codepage auto-detection (CP1251, KOI8-R, CP866, CP1252, UTF-8, UTF-16)...\n");
+
+    auto encode_cp = [](UINT cp, const std::wstring& w) -> std::vector<uint8_t> {
+        int n = WideCharToMultiByte(cp, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        if (n <= 0) return {};
+        std::vector<uint8_t> out(static_cast<size_t>(n));
+        WideCharToMultiByte(cp, 0, w.data(), static_cast<int>(w.size()),
+                            reinterpret_cast<char*>(out.data()), n, nullptr, nullptr);
+        return out;
+    };
+    auto write_file = [](const std::wstring& path, const std::vector<uint8_t>& b) -> bool {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        DWORD wr = 0;
+        BOOL ok = WriteFile(h, b.data(), static_cast<DWORD>(b.size()), &wr, nullptr);
+        CloseHandle(h);
+        return ok && wr == b.size();
+    };
+
+    wchar_t tmp_dir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp_dir);
+    std::wstring base = std::wstring(tmp_dir) + L"wacup_enc_test_";
+
+    // 1. CP1251 CUE with pure-ASCII FILE name and pure-ASCII CUE path (tests pure statistical detection!)
+    const std::wstring ru_cue_text =
+        L"REM GENRE Pop\r\n"
+        L"REM DATE 2011\r\n"
+        L"PERFORMER \"\u0414\u0435\u043D\u0438\u0441 \u041C\u0430\u0439\u0434\u0430\u043D\u043E\u0432\"\r\n"
+        L"TITLE \"\u0410\u0440\u0435\u043D\u0434\u043E\u0432\u0430\u043D\u043D\u044B\u0439 \u043C\u0438\u0440\"\r\n"
+        L"FILE \"CDImage.flac\" WAVE\r\n"
+        L"  TRACK 01 AUDIO\r\n"
+        L"    TITLE \"\u041F\u0443\u043B\u044F\"\r\n"
+        L"    PERFORMER \"\u0414\u0435\u043D\u0438\u0441 \u041C\u0430\u0439\u0434\u0430\u043D\u043E\u0432\"\r\n"
+        L"    INDEX 01 00:00:00\r\n"
+        L"  TRACK 02 AUDIO\r\n"
+        L"    TITLE \"\u041D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0436\u0430\u043B\u044C\"\r\n"
+        L"    INDEX 01 04:24:62\r\n";
+
+    SetPreferredCueCodepage(0);
+    std::wstring p1251 = base + L"cp1251.cue";
+    CHECK(write_file(p1251, encode_cp(1251, ru_cue_text)), "Write CP1251 test CUE");
+    CueSheet s1251;
+    CHECK(ParseCueFile(p1251, s1251), "ParseCueFile(CP1251)");
+    CHECK(s1251.performer == L"\u0414\u0435\u043D\u0438\u0441 \u041C\u0430\u0439\u0434\u0430\u043D\u043E\u0432",
+          "CP1251 performer decoded as Cyrillic");
+    CHECK(s1251.title == L"\u0410\u0440\u0435\u043D\u0434\u043E\u0432\u0430\u043D\u043D\u044B\u0439 \u043C\u0438\u0440",
+          "CP1251 album title decoded as Cyrillic");
+    CHECK(s1251.tracks.size() == 2 && s1251.tracks[0].title == L"\u041F\u0443\u043B\u044F",
+          "CP1251 track 1 decoded as Cyrillic");
+    DeleteFileW(p1251.c_str());
+
+    // 2. KOI8-R CUE
+    std::wstring pkoi = base + L"koi8r.cue";
+    CHECK(write_file(pkoi, encode_cp(20866, ru_cue_text)), "Write KOI8-R test CUE");
+    CueSheet skoi;
+    CHECK(ParseCueFile(pkoi, skoi), "ParseCueFile(KOI8-R)");
+    CHECK(skoi.performer == L"\u0414\u0435\u043D\u0438\u0441 \u041C\u0430\u0439\u0434\u0430\u043D\u043E\u0432",
+          "KOI8-R performer decoded cleanly");
+    DeleteFileW(pkoi.c_str());
+
+    // 3. CP866 (DOS Cyrillic) CUE
+    std::wstring p866 = base + L"cp866.cue";
+    CHECK(write_file(p866, encode_cp(866, ru_cue_text)), "Write CP866 test CUE");
+    CueSheet s866;
+    CHECK(ParseCueFile(p866, s866), "ParseCueFile(CP866)");
+    CHECK(s866.performer == L"\u0414\u0435\u043D\u0438\u0441 \u041C\u0430\u0439\u0434\u0430\u043D\u043E\u0432",
+          "CP866 performer decoded cleanly");
+    DeleteFileW(p866.c_str());
+
+    // 4. CP1252 Western European CUE (must NOT false-positive as Cyrillic!)
+    const std::wstring w1252_text =
+        L"PERFORMER \"Bj\u00F6rk & \u00C9dith Piaf\"\r\n"
+        L"TITLE \"Mot\u00F6rhead Caf\u00E9 \u2014 Se\u00F1or\"\r\n"
+        L"FILE \"image.flac\" WAVE\r\n"
+        L"  TRACK 01 AUDIO\r\n"
+        L"    TITLE \"\u00DCber Gr\u00F6\u00DFe Na\u00EFve\"\r\n"
+        L"    INDEX 01 00:00:00\r\n";
+    std::wstring p1252 = base + L"cp1252.cue";
+    CHECK(write_file(p1252, encode_cp(1252, w1252_text)), "Write CP1252 test CUE");
+    CueSheet s1252;
+    CHECK(ParseCueFile(p1252, s1252), "ParseCueFile(CP1252)");
+    CHECK(s1252.performer == L"Bj\u00F6rk & \u00C9dith Piaf",
+          "CP1252 Western European performer preserved accurately");
+    CHECK(s1252.title == L"Mot\u00F6rhead Caf\u00E9 \u2014 Se\u00F1or",
+          "CP1252 Western European title preserved accurately");
+    DeleteFileW(p1252.c_str());
+
+    // 5. UTF-8 without BOM
+    std::wstring pu8 = base + L"utf8.cue";
+    CHECK(write_file(pu8, encode_cp(CP_UTF8, ru_cue_text)), "Write UTF-8 test CUE");
+    CueSheet su8;
+    CHECK(ParseCueFile(pu8, su8), "ParseCueFile(UTF-8)");
+    CHECK(su8.performer == L"\u0414\u0435\u043D\u0438\u0441 \u041C\u0430\u0439\u0434\u0430\u043D\u043E\u0432",
+          "UTF-8 without BOM decoded cleanly");
+    DeleteFileW(pu8.c_str());
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -936,6 +1034,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 4) wacup_dir = argv[3];
 
     TestUnitParserAndUri();
+    TestLegacyCodepageDetection();
     TestAlbumDedupAndSync();
     if (FileExistsW(cue_path)) {
         TestRealAlbumAndPlugin(cue_path, dll_path, wacup_dir);

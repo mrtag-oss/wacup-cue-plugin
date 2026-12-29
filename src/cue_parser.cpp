@@ -1,7 +1,9 @@
 #include "cue_parser.h"
+#include "text_encoding.h"
 
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cwctype>
 #include <mutex>
 #include <unordered_map>
@@ -195,7 +197,112 @@ std::wstring ResolveAudioFilePath(const std::wstring& cue_path, const std::wstri
     return candidate;
 }
 
-bool DecodeBytesToWide(const std::vector<uint8_t>& bytes, std::wstring& out) {
+std::atomic<uint32_t> g_preferred_cue_cp{0};
+
+// Extracts raw (un-decoded) FILE "..." arguments that contain non-ASCII bytes (>= 0x80).
+std::vector<std::string> ExtractNonAsciiRawFileTokens(const char* data, size_t len) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t nl = pos;
+        while (nl < len && data[nl] != '\n') ++nl;
+        size_t ls = pos;
+        while (ls < nl && (data[ls] == ' ' || data[ls] == '\t' || data[ls] == '\r')) ++ls;
+        if (nl - ls >= 5 &&
+            (data[ls] == 'F' || data[ls] == 'f') &&
+            (data[ls + 1] == 'I' || data[ls + 1] == 'i') &&
+            (data[ls + 2] == 'L' || data[ls + 2] == 'l') &&
+            (data[ls + 3] == 'E' || data[ls + 3] == 'e') &&
+            (data[ls + 4] == ' ' || data[ls + 4] == '\t')) {
+            size_t p = ls + 5;
+            while (p < nl && (data[p] == ' ' || data[p] == '\t')) ++p;
+            std::string tok;
+            if (p < nl && data[p] == '"') {
+                ++p;
+                size_t ts = p;
+                while (p < nl && data[p] != '"') ++p;
+                tok.assign(data + ts, p - ts);
+            } else {
+                size_t ts = p;
+                while (p < nl && data[p] != ' ' && data[p] != '\t' && data[p] != '\r') ++p;
+                tok.assign(data + ts, p - ts);
+            }
+            bool has_high = false;
+            for (unsigned char ch : tok) {
+                if (ch >= 0x80u) { has_high = true; break; }
+            }
+            if (has_high) {
+                out.push_back(std::move(tok));
+                if (out.size() >= 4) break;
+            }
+        }
+        pos = nl + 1;
+    }
+    return out;
+}
+
+bool DoesDecodedFileTokenExistOnDisk(const std::wstring& cue_path, const std::wstring& decoded_raw) {
+    if (decoded_raw.empty()) return false;
+    std::wstring cue_dir = GetDirectoryOfPath(cue_path);
+    std::wstring candidate = IsAbsolutePath(decoded_raw) ? decoded_raw : JoinPath(cue_dir, decoded_raw);
+    std::replace(candidate.begin(), candidate.end(), L'/', L'\\');
+    if (FileExistsW(candidate)) return true;
+
+    std::wstring base_name = GetFileNameOfPath(decoded_raw);
+    std::wstring local_cand = JoinPath(cue_dir, base_name);
+    if (FileExistsW(local_cand)) return true;
+
+    static const wchar_t* kAudioExts[] = {
+        L".flac", L".wv", L".ape", L".wav", L".mp3", L".tta",
+        L".m4a",  L".ogg", L".opus", L".mpc", L".aiff", L".aif",
+        L".shn",  L".dsf", L".dff", L".wma", L".tak"
+    };
+    std::wstring stem = StripExtension(local_cand);
+    for (const wchar_t* ext : kAudioExts) {
+        if (FileExistsW(stem + ext)) return true;
+    }
+
+    // Also check exact match against the .cue file's own Unicode stem
+    if (!cue_path.empty()) {
+        std::wstring cue_stem = StripExtension(GetFileNameOfPath(cue_path));
+        std::wstring dec_stem = StripExtension(base_name);
+        if (!cue_stem.empty() && ToLowerUnicodeW(cue_stem) == ToLowerUnicodeW(dec_stem)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Ground-truth oracle: if FILE "..." contains non-ASCII bytes, test which candidate codepage
+// resolves directly to an existing audio file in cue_path's folder (or matches the .cue stem).
+UINT DetectCueCodePageByFilesystem(const char* data, size_t len, const std::wstring& cue_path) {
+    if (cue_path.empty()) return 0;
+    auto tokens = ExtractNonAsciiRawFileTokens(data, len);
+    if (tokens.empty()) return 0;
+
+    const UINT acp = GetACP();
+    const UINT candidates[] = {
+        1251u, 1252u, 866u, 20866u, 932u, 936u, 949u, 950u,
+        1250u, 1253u, 1254u, 1257u, 1258u, acp
+    };
+    for (UINT cp : candidates) {
+        if (cp == 0 || cp == CP_UTF8 || !IsValidCodePage(cp)) continue;
+        bool matched = false;
+        for (const auto& tok : tokens) {
+            std::wstring dec;
+            if (wacup_text::detail::DecodeWithCodePage(cp, 0, tok.data(), static_cast<int>(tok.size()), dec)) {
+                if (DoesDecodedFileTokenExistOnDisk(cue_path, dec)) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (matched) return cp;
+    }
+    return 0;
+}
+
+bool DecodeBytesToWide(const std::vector<uint8_t>& bytes, const std::wstring& cue_path, std::wstring& out) {
     out.clear();
     if (bytes.empty()) {
         return true;
@@ -234,21 +341,33 @@ bool DecodeBytesToWide(const std::vector<uint8_t>& bytes, std::wstring& out) {
     }
 
     // Try strict UTF-8 first
-    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, len, nullptr, 0);
-    if (wlen > 0) {
-        out.resize(static_cast<size_t>(wlen));
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, len, &out[0], wlen);
+    if (wacup_text::detail::DecodeWithCodePage(CP_UTF8, MB_ERR_INVALID_CHARS, data, len, out)) {
         return true;
     }
 
-    // Fall back to system ANSI code page (e.g. Windows-1251 / Windows-1252)
-    wlen = MultiByteToWideChar(CP_ACP, 0, data, len, nullptr, 0);
-    if (wlen <= 0) {
-        return false;
+    // Optional explicit legacy codepage override from plugin settings
+    uint32_t forced_cp = g_preferred_cue_cp.load(std::memory_order_acquire);
+    if (forced_cp != 0) {
+        UINT cp = (forced_cp == 1u) ? CP_ACP : static_cast<UINT>(forced_cp);
+        if (wacup_text::detail::DecodeWithCodePage(cp, 0, data, len, out)) {
+            return true;
+        }
     }
-    out.resize(static_cast<size_t>(wlen));
-    MultiByteToWideChar(CP_ACP, 0, data, len, &out[0], wlen);
-    return true;
+
+    // Signal A: Exact filesystem match on FILE "..." directive (handles CP1251/etc. on English Windows 100% accurately)
+    UINT fs_cp = DetectCueCodePageByFilesystem(data, static_cast<size_t>(len), cue_path);
+    if (fs_cp != 0 && wacup_text::detail::DecodeWithCodePage(fs_cp, 0, data, len, out)) {
+        return true;
+    }
+
+    // Signal B: Smart statistical & Unicode path-script codepage detection (CP1251 / KOI8-R / CP866 / CP1252 / CJK)
+    UINT det_cp = wacup_text::DetectLegacyCodePage(data, len, cue_path);
+    if (wacup_text::detail::DecodeWithCodePage(det_cp, 0, data, len, out)) {
+        return true;
+    }
+
+    // Ultimate fallback to system ANSI code page
+    return wacup_text::detail::DecodeWithCodePage(CP_ACP, 0, data, len, out);
 }
 
 bool GetFileStatW(const std::wstring& path, uint64_t& out_mtime, uint64_t& out_size) {
@@ -604,7 +723,7 @@ bool ParseCueFile(const std::wstring& cue_path, CueSheet& out_sheet) {
     bytes.resize(read);
 
     std::wstring text;
-    if (!DecodeBytesToWide(bytes, text)) {
+    if (!DecodeBytesToWide(bytes, cue_path, text)) {
         return false;
     }
 
@@ -659,6 +778,17 @@ std::shared_ptr<const CueSheet> GetCachedCueSheet(const std::wstring& cue_path) 
 void ClearCueCache() {
     std::lock_guard<std::mutex> lock(g_cache_mutex);
     g_cue_cache.clear();
+}
+
+void SetPreferredCueCodepage(uint32_t cp) {
+    uint32_t prev = g_preferred_cue_cp.exchange(cp, std::memory_order_acq_rel);
+    if (prev != cp) {
+        ClearCueCache();
+    }
+}
+
+uint32_t GetPreferredCueCodepage() {
+    return g_preferred_cue_cp.load(std::memory_order_acquire);
 }
 
 namespace {

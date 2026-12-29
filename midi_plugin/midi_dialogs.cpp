@@ -2,6 +2,7 @@
 #include "dls_loader.h"
 #include "synth_engine.h"
 #include "winmm_midi.h"
+#include "../src/text_encoding.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -117,21 +118,7 @@ struct ConfigDialogState {
 };
 
 std::wstring BankStrToWide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(),
-                                static_cast<int>(s.size()), nullptr, 0);
-    if (n > 0) {
-        std::wstring w(static_cast<size_t>(n), L'\0');
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(),
-                            static_cast<int>(s.size()), &w[0], n);
-        return w;
-    }
-    // Many .sf2 / .dls INAM chunks use legacy ANSI (Windows-1251/1252) encoding.
-    n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), &w[0], n);
-    return w;
+    return wacup_text::DecodeTextSmart(s.data(), s.size());
 }
 
 void UpdateBankStatusLabel(HWND hdlg, ConfigDialogState* state, const std::wstring& path) {

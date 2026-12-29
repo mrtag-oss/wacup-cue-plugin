@@ -1,4 +1,5 @@
 #include "midi_parser.h"
+#include "../src/text_encoding.h"
 
 #include <windows.h>
 
@@ -59,22 +60,7 @@ std::wstring DecodeTextBytes(const uint8_t* data, size_t len) {
     }
     if (len == 0) return {};
 
-    // Check UTF-8 validity first
-    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                   reinterpret_cast<const char*>(data), static_cast<int>(len),
-                                   nullptr, 0);
-    UINT cp = CP_UTF8;
-    if (wlen <= 0) {
-        cp = CP_ACP;
-        wlen = MultiByteToWideChar(CP_ACP, 0,
-                                   reinterpret_cast<const char*>(data), static_cast<int>(len),
-                                   nullptr, 0);
-    }
-    if (wlen <= 0) return {};
-    std::wstring out(static_cast<size_t>(wlen), L'\0');
-    MultiByteToWideChar(cp, (cp == CP_UTF8) ? MB_ERR_INVALID_CHARS : 0,
-                        reinterpret_cast<const char*>(data), static_cast<int>(len),
-                        &out[0], wlen);
+    std::wstring out = wacup_text::DecodeTextSmart(reinterpret_cast<const char*>(data), len);
     // Clean embedded control chars except newline/tab
     for (wchar_t& ch : out) {
         if (ch < 0x20 && ch != L'\n' && ch != L'\t') ch = L' ';

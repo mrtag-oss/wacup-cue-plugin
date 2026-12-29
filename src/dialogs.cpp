@@ -23,7 +23,24 @@ constexpr int kCtrlMlAddLocalLib = 1005;
 constexpr int kCtrlImportNow = 1006;
 constexpr int kCtrlDedupAlbumTracks = 1007;
 constexpr int kCtrlSyncAlbumPlaylist = 1008;
+constexpr int kCtrlCueCodepage = 1009;
 constexpr int kCtrlInfoEdit = 2001;
+
+struct CodepageChoice {
+    uint32_t cp;
+    const wchar_t* label;
+};
+
+constexpr CodepageChoice kCodepageChoices[] = {
+    {0,     L"Auto-detect (UTF-8 / CP1251 / ANSI)"},
+    {1251,  L"Windows-1251 (Cyrillic)"},
+    {1252,  L"Windows-1252 (Western European)"},
+    {866,   L"CP866 (DOS Cyrillic)"},
+    {20866, L"KOI8-R (Cyrillic)"},
+    {932,   L"Shift-JIS (Japanese)"},
+    {936,   L"GBK (Simplified Chinese)"},
+    {1,     L"System ANSI (CP_ACP)"},
+};
 
 std::wstring GetIniPath(HWND hwnd_winamp) {
     if (!g_ini_path.empty()) return g_ini_path;
@@ -128,6 +145,14 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             CheckDlgButton(hwnd, kCtrlMlAddLocalLib, s.ml_add_to_local_lib ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hwnd, kCtrlDedupAlbumTracks, s.dedup_album_tracks ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hwnd, kCtrlSyncAlbumPlaylist, s.sync_album_playlist ? BST_CHECKED : BST_UNCHECKED);
+
+            HWND hCp = GetDlgItem(hwnd, kCtrlCueCodepage);
+            int cp_sel = 0;
+            for (int i = 0; i < static_cast<int>(_countof(kCodepageChoices)); ++i) {
+                SendMessageW(hCp, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kCodepageChoices[i].label));
+                if (kCodepageChoices[i].cp == s.cue_codepage) cp_sel = i;
+            }
+            SendMessageW(hCp, CB_SETCURSEL, cp_sel, 0);
             return TRUE;
         }
         case WM_COMMAND: {
@@ -147,6 +172,13 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 s.ml_add_to_local_lib = (IsDlgButtonChecked(hwnd, kCtrlMlAddLocalLib) == BST_CHECKED);
                 s.dedup_album_tracks = (IsDlgButtonChecked(hwnd, kCtrlDedupAlbumTracks) == BST_CHECKED);
                 s.sync_album_playlist = (IsDlgButtonChecked(hwnd, kCtrlSyncAlbumPlaylist) == BST_CHECKED);
+                int cp_i = static_cast<int>(SendDlgItemMessageW(hwnd, kCtrlCueCodepage, CB_GETCURSEL, 0, 0));
+                if (cp_i >= 0 && cp_i < static_cast<int>(_countof(kCodepageChoices))) {
+                    s.cue_codepage = kCodepageChoices[cp_i].cp;
+                } else {
+                    s.cue_codepage = 0;
+                }
+                SetPreferredCueCodepage(s.cue_codepage);
                 auto* ctx = reinterpret_cast<ConfigDlgCtx*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
                 if (ctx) {
                     SaveSettings(ctx->hwnd_winamp);
@@ -228,6 +260,8 @@ void LoadSettings(HWND hwnd_winamp) {
     g_settings.ml_add_to_local_lib = GetPrivateProfileIntW(L"in_cuesheet", L"ml_add_to_local_lib", 1, ini.c_str()) != 0;
     g_settings.dedup_album_tracks = GetPrivateProfileIntW(L"in_cuesheet", L"dedup_album_tracks", 1, ini.c_str()) != 0;
     g_settings.sync_album_playlist = GetPrivateProfileIntW(L"in_cuesheet", L"sync_album_playlist", 1, ini.c_str()) != 0;
+    g_settings.cue_codepage = static_cast<uint32_t>(GetPrivateProfileIntW(L"in_cuesheet", L"cue_codepage", 0, ini.c_str()));
+    SetPreferredCueCodepage(g_settings.cue_codepage);
 }
 
 void SaveSettings(HWND hwnd_winamp) {
@@ -240,40 +274,45 @@ void SaveSettings(HWND hwnd_winamp) {
     WritePrivateProfileStringW(L"in_cuesheet", L"ml_add_to_local_lib", g_settings.ml_add_to_local_lib ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"in_cuesheet", L"dedup_album_tracks", g_settings.dedup_album_tracks ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"in_cuesheet", L"sync_album_playlist", g_settings.sync_album_playlist ? L"1" : L"0", ini.c_str());
+    wchar_t cp_buf[16];
+    wsprintfW(cp_buf, L"%u", static_cast<unsigned>(g_settings.cue_codepage));
+    WritePrivateProfileStringW(L"in_cuesheet", L"cue_codepage", cp_buf, ini.c_str());
 }
 
 void ShowConfigDialog(HWND hwnd_parent, HWND hwnd_winamp) {
     MemoryDialogBuilder dlg;
-    dlg.Begin(L"CUE Sheet Input Plug-in Settings", 0, 0, 276, 206, 0);
+    dlg.Begin(L"CUE Sheet Input Plug-in Settings", 0, 0, 286, 228, 0);
     dlg.AddControl(0x0080, kCtrlAutoExpand,
                    L"Automatically expand .cue files into playlist tracks",
-                   10, 10, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+                   10, 10, 266, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
     dlg.AddControl(0x0080, kCtrlRemoveDup,
                    L"Remove duplicate source audio image when expanding .cue",
-                   10, 28, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+                   10, 28, 266, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
     dlg.AddControl(0x0080, kCtrlStopPregap,
                    L"Stop tracks at next track's INDEX 00 (exclude pregap)",
-                   10, 46, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+                   10, 46, 266, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
     dlg.AddControl(0x0080, kCtrlMlAutoAdd,
                    L"Automatically add opened .cue to Media Library Playlists",
-                   10, 68, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+                   10, 68, 266, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
     dlg.AddControl(0x0080, kCtrlMlAddLocalLib,
                    L"Also add CUE tracks to Local Library when importing playlist",
-                   10, 86, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+                   10, 86, 266, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
     dlg.AddControl(0x0080, kCtrlDedupAlbumTracks,
                    L"Replace older-format duplicate tracks in the same album",
-                   10, 104, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+                   10, 104, 266, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
     dlg.AddControl(0x0080, kCtrlSyncAlbumPlaylist,
                    L"Auto-sync Playlist Editor with album tracks from Media Library",
-                   10, 122, 256, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+                   10, 122, 266, 14, BS_AUTOCHECKBOX | WS_TABSTOP);
+    dlg.AddControl(0x0082, 0, L"Legacy .cue encoding:", 10, 145, 80, 10, SS_LEFT);
+    dlg.AddControl(0x0085, kCtrlCueCodepage, L"", 94, 143, 182, 110, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP);
     dlg.AddControl(0x0080, kCtrlImportNow,
                    L"Import CUE Playlist to Media Library...",
-                   10, 144, 160, 18, BS_PUSHBUTTON | WS_TABSTOP);
+                   10, 166, 160, 18, BS_PUSHBUTTON | WS_TABSTOP);
     dlg.AddControl(0x0082, 0,
                    L"Native FLAC/MP3/OGG/Opus/WAV/TTA/TAK + WACUP in_*.dll decoders.",
-                   10, 168, 256, 12, SS_LEFT);
-    dlg.AddControl(0x0080, IDOK, L"OK", 156, 184, 52, 16, BS_DEFPUSHBUTTON | WS_TABSTOP);
-    dlg.AddControl(0x0080, IDCANCEL, L"Cancel", 214, 184, 52, 16, BS_PUSHBUTTON | WS_TABSTOP);
+                   10, 190, 266, 12, SS_LEFT);
+    dlg.AddControl(0x0080, IDOK, L"OK", 166, 206, 52, 16, BS_DEFPUSHBUTTON | WS_TABSTOP);
+    dlg.AddControl(0x0080, IDCANCEL, L"Cancel", 224, 206, 52, 16, BS_PUSHBUTTON | WS_TABSTOP);
 
     ConfigDlgCtx ctx{hwnd_winamp};
     DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dlg.Data(), hwnd_parent, ConfigDlgProc,

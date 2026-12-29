@@ -5,6 +5,7 @@
 #include "debug_log.h"
 #include "dialogs.h"
 #include "playlist_hook.h"
+#include "text_encoding.h"
 
 #include "../sdk/Winamp/wa_ipc.h"
 #include "../sdk/gen_ml/ml.h"
@@ -60,6 +61,20 @@ LRESULT g_ipc_import_cue_ml = 0;
 
 std::vector<HMENU> g_hooked_menus;
 std::vector<std::wstring> g_pending_auto_imports;
+std::unordered_set<std::wstring> g_healed_cue_meta_norms;
+
+// Detects classic CP1251-decoded-as-CP1252 mojibake (3+ consecutive Latin-1 accented letters, e.g. "Äåíèñ").
+bool LooksLikeLegacyMojibake(const std::wstring& s) {
+    int run = 0;
+    for (wchar_t c : s) {
+        if (wacup_text::detail::IsLatin1AccentedLetter(c)) {
+            if (++run >= 3) return true;
+        } else {
+            run = 0;
+        }
+    }
+    return false;
+}
 
 // Unique user32 tokens for ML Send-To items
 constexpr intptr_t kSendToPlaylistToken = 0x43554501;
@@ -181,16 +196,8 @@ bool ExtractCuePathFromManagedPlaylist(const std::wstring& m3u8_path, const std:
         std::string line = (nl == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos);
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (!line.empty() && line[0] != '#') {
-            int wlen = MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
-            if (wlen <= 0) {
-                wlen = MultiByteToWideChar(CP_ACP, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
-            }
-            if (wlen > 0) {
-                std::wstring wline(static_cast<size_t>(wlen), L'\0');
-                int conv = MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), &wline[0], wlen);
-                if (conv <= 0) {
-                    MultiByteToWideChar(CP_ACP, 0, line.data(), static_cast<int>(line.size()), &wline[0], wlen);
-                }
+            std::wstring wline = wacup_text::DecodeTextSmart(line.data(), line.size(), m3u8_path);
+            if (!wline.empty()) {
                 if (wline.size() >= 2 && wline[0] == L'\\' && wline[1] != L'\\' && drive_hint.size() >= 2 && drive_hint[1] == L':') {
                     wline = drive_hint.substr(0, 2) + wline;
                 }
@@ -1365,6 +1372,7 @@ void ReconcileMediaLibraryCueDuplicates() {
                     }
                     size_t present_tracks = 0;
                     bool has_raw_conflict = false;
+                    bool has_stale_metadata = false;
                     for (const auto& r : all_records) {
                         if (IsVirtualCueUri(r.filename.c_str())) {
                             std::wstring rcue;
@@ -1373,20 +1381,66 @@ void ReconcileMediaLibraryCueDuplicates() {
                             if (ParseCueUri(r.filename.c_str(), rcue, rtrk, rvirt) &&
                                 NormalizePathForCompare(rcue) == played_cue_norm) {
                                 ++present_tracks;
+                                if (g_healed_cue_meta_norms.count(played_cue_norm) == 0) {
+                                    const CueTrack* tr = played_sheet->FindTrack(rtrk);
+                                    if (tr &&
+                                        ((!played_sheet->title.empty() && r.album != played_sheet->title) ||
+                                         (!tr->title.empty() && r.title != tr->title) ||
+                                         (!tr->performer.empty() && r.artist != tr->performer))) {
+                                        has_stale_metadata = true;
+                                    }
+                                }
                             }
                         } else if (!IsAnyCueInput(r.filename.c_str()) &&
                                    sheet_audio_norms.count(r.filename_norm) > 0) {
                             has_raw_conflict = true;
                         }
                     }
-                    if (present_tracks < played_sheet->tracks.size() || (remove_dup_audio && has_raw_conflict)) {
-                        DebugLog(L"ReconcileMediaLibraryCueDuplicates: restoring played CUE '%ls' to Local Library (tracks=%zu/%zu, raw_conflict=%d)",
+                    if (present_tracks < played_sheet->tracks.size() || (remove_dup_audio && has_raw_conflict) ||
+                        has_stale_metadata) {
+                        if (has_stale_metadata) g_healed_cue_meta_norms.insert(played_cue_norm);
+                        DebugLog(L"ReconcileMediaLibraryCueDuplicates: restoring/healing played CUE '%ls' in Local Library (tracks=%zu/%zu, raw_conflict=%d, stale_meta=%d)",
                                  played_sheet->cue_path.c_str(), present_tracks, played_sheet->tracks.size(),
-                                 has_raw_conflict ? 1 : 0);
+                                 has_raw_conflict ? 1 : 0, has_stale_metadata ? 1 : 0);
                         AddCueTracksToLocalLibrary(*played_sheet);
                         return;
                     }
                     g_need_cue_reconcile_followups = false;
+                }
+            }
+        }
+
+        // Automatically heal any previously imported CUE albums in Local Library that contain
+        // CP1251-as-CP1252 mojibake metadata (e.g. "Äåíèñ Ìàéäàíîâ") once per session.
+        if (GetSettings().ml_add_to_local_lib && !active_cue_sheets.empty()) {
+            for (const auto& sheet : active_cue_sheets) {
+                std::wstring cnorm = NormalizePathForCompare(sheet->cue_path);
+                if (g_healed_cue_meta_norms.count(cnorm) > 0) continue;
+                bool needs_heal = false;
+                for (const auto& r : all_records) {
+                    if (!IsVirtualCueUri(r.filename.c_str())) continue;
+                    std::wstring rcue;
+                    int rtrk = 0;
+                    bool rvirt = false;
+                    if (ParseCueUri(r.filename.c_str(), rcue, rtrk, rvirt) &&
+                        NormalizePathForCompare(rcue) == cnorm) {
+                        if (LooksLikeLegacyMojibake(r.album) ||
+                            LooksLikeLegacyMojibake(r.title) ||
+                            LooksLikeLegacyMojibake(r.artist)) {
+                            const CueTrack* tr = sheet->FindTrack(rtrk);
+                            if (tr && (r.album != sheet->title || r.title != tr->title || r.artist != tr->performer)) {
+                                needs_heal = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (needs_heal) {
+                    g_healed_cue_meta_norms.insert(cnorm);
+                    DebugLog(L"ReconcileMediaLibraryCueDuplicates: auto-healing mojibake metadata for '%ls'",
+                             sheet->cue_path.c_str());
+                    AddCueTracksToLocalLibrary(*sheet);
+                    return;
                 }
             }
         }
@@ -1725,7 +1779,7 @@ bool ImportCuePlaylistToMediaLibrary(const std::wstring& cue_path,
 
     PlaylistMatchResult match = ResolveMediaLibraryPlaylistAction(hwnd_ml, *sheet);
     if (!match.replace_m3u8_path.empty()) {
-        if (match.exact_same_cue && skip_if_duplicate) {
+        if (match.exact_same_cue && skip_if_duplicate && !LooksLikeLegacyMojibake(match.name)) {
             DebugLog(L"ImportCuePlaylistToMediaLibrary: playlist '%ls' for this .cue already exists, skipping",
                      match.name.c_str());
         } else {
