@@ -8,6 +8,8 @@
 #include "tak_dialogs.h"
 #include "tak_player.h"
 #include "tak_settings.h"
+#include "../src/album_art_core.h"
+#include "../src/wasabi_albumart.h"
 
 #include <windows.h>
 
@@ -110,6 +112,61 @@ extern In_Module g_mod;
 std::mutex g_settings_mtx;
 TakPluginSettings g_settings;
 bool g_settings_loaded = false;
+std::mutex g_art_ini_mtx;
+std::wstring g_art_ini_dir;
+
+std::wstring GetCachedArtIniDir() {
+    std::lock_guard<std::mutex> lock(g_art_ini_mtx);
+    return g_art_ini_dir;
+}
+
+void CacheArtIniDir(HWND hwnd_winamp) {
+    if (!hwnd_winamp || !IsWindow(hwnd_winamp)) return;
+    const wchar_t* ini_dir = reinterpret_cast<const wchar_t*>(
+        SendMessageW(hwnd_winamp, WM_WA_IPC, 0, IPC_GETINIDIRECTORYW));
+    if (ini_dir && ini_dir[0]) {
+        std::wstring s(ini_dir);
+        while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+        std::lock_guard<std::mutex> lock(g_art_ini_mtx);
+        g_art_ini_dir = std::move(s);
+    }
+}
+
+bool TakArtIsMine(const wchar_t* fn) {
+    return fn && fn[0] && IsTakExtension(fn);
+}
+
+bool TakArtGetData(const wchar_t* fn,
+                   const wchar_t* /*type*/,
+                   std::vector<uint8_t>& out_bytes,
+                   std::wstring& out_ext) {
+    std::wstring artist, album_artist, album;
+    TakFileInfo info;
+    if (ProbeTakFileCached(fn, info)) {
+        info.tags.QueryExtendedField("artist", artist);
+        info.tags.QueryExtendedField("albumartist", album_artist);
+        info.tags.QueryExtendedField("album", album);
+    }
+    albumart::ArtImageInfo img_info;
+    if (!albumart::ResolveStandaloneAudioAlbumArt(fn, GetCachedArtIniDir(),
+                                                  artist, album_artist, album,
+                                                  out_bytes, img_info)) {
+        return false;
+    }
+    out_ext = img_info.ext;
+    return true;
+}
+
+// {8A2D4F19-6E3B-4A72-B9C4-1F5E8D204B7A}
+const GUID kTakAlbumArtProviderGuid = {
+    0x8a2d4f19, 0x6e3b, 0x4a72, {0xb9, 0xc4, 0x1f, 0x5e, 0x8d, 0x20, 0x4b, 0x7a}
+};
+
+albumart::WasabiAlbumArtHost g_tak_art_host(
+    kTakAlbumArtProviderGuid,
+    "TAK Audio Album Art Provider",
+    &TakArtIsMine,
+    &TakArtGetData);
 
 std::wstring ComputeIniPath() {
     if (g_mod.hMainWindow && IsWindow(g_mod.hMainWindow)) {
@@ -473,11 +530,15 @@ int __cdecl Init() {
     }
     bool loaded = EnsureTakLibraryLoaded(GetDllDirectory());
     TakLog(L"EnsureTakLibraryLoaded -> %d (%ls)", loaded ? 1 : 0, GetTakApi().dll_path.c_str());
+    CacheArtIniDir(g_mod.hMainWindow);
+    bool art_ok = g_tak_art_host.Register(g_mod.hMainWindow, g_mod.service);
+    TakLog(L"WasabiAlbumArtHost::Register -> %d", art_ok ? 1 : 0);
     return IN_INIT_SUCCESS;
 }
 
 void __cdecl Quit() {
     TakLog(L"Quit()");
+    g_tak_art_host.Shutdown();
     Stop();
     InvalidateTakInfoCache();
 }
@@ -803,6 +864,13 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
     }
     if (_stricmp(data, "family") == 0) {
         takplugin::CopyWideSafe(dest, destlen, L"Tom's lossless Audio Kompressor (TAK)");
+        return 1;
+    }
+    if (_stricmp(data, "hasartwork") == 0) {
+        std::vector<uint8_t> tmp_bytes;
+        std::wstring tmp_ext;
+        bool has_art = takplugin::TakArtGetData(fn, L"cover", tmp_bytes, tmp_ext);
+        takplugin::CopyWideSafe(dest, destlen, has_art ? L"1" : L"0");
         return 1;
     }
 

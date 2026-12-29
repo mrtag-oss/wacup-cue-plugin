@@ -7,6 +7,8 @@
 #include "wma_dialogs.h"
 #include "wma_mf_decoder.h"
 #include "wma_settings.h"
+#include "../src/album_art_core.h"
+#include "../src/wasabi_albumart.h"
 
 #include <windows.h>
 
@@ -109,6 +111,61 @@ extern In_Module g_mod;
 std::mutex g_settings_mtx;
 WmaPluginSettings g_settings;
 bool g_settings_loaded = false;
+std::mutex g_art_ini_mtx;
+std::wstring g_art_ini_dir;
+
+std::wstring GetCachedArtIniDir() {
+    std::lock_guard<std::mutex> lock(g_art_ini_mtx);
+    return g_art_ini_dir;
+}
+
+void CacheArtIniDir(HWND hwnd_winamp) {
+    if (!hwnd_winamp || !IsWindow(hwnd_winamp)) return;
+    const wchar_t* ini_dir = reinterpret_cast<const wchar_t*>(
+        SendMessageW(hwnd_winamp, WM_WA_IPC, 0, IPC_GETINIDIRECTORYW));
+    if (ini_dir && ini_dir[0]) {
+        std::wstring s(ini_dir);
+        while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+        std::lock_guard<std::mutex> lock(g_art_ini_mtx);
+        g_art_ini_dir = std::move(s);
+    }
+}
+
+bool WmaArtIsMine(const wchar_t* fn) {
+    return fn && fn[0] && IsWmaExtension(fn);
+}
+
+bool WmaArtGetData(const wchar_t* fn,
+                   const wchar_t* /*type*/,
+                   std::vector<uint8_t>& out_bytes,
+                   std::wstring& out_ext) {
+    std::wstring artist, album_artist, album;
+    WmaFileInfo info;
+    if (ProbeWmaFileCached(fn, info)) {
+        info.tags.QueryExtendedField("artist", artist);
+        info.tags.QueryExtendedField("albumartist", album_artist);
+        info.tags.QueryExtendedField("album", album);
+    }
+    albumart::ArtImageInfo img_info;
+    if (!albumart::ResolveStandaloneAudioAlbumArt(fn, GetCachedArtIniDir(),
+                                                  artist, album_artist, album,
+                                                  out_bytes, img_info)) {
+        return false;
+    }
+    out_ext = img_info.ext;
+    return true;
+}
+
+// {C41E7B82-9D40-4F15-82A6-3E9D7B14C52F}
+const GUID kWmaAlbumArtProviderGuid = {
+    0xc41e7b82, 0x9d40, 0x4f15, {0x82, 0xa6, 0x3e, 0x9d, 0x7b, 0x14, 0xc5, 0x2f}
+};
+
+albumart::WasabiAlbumArtHost g_wma_art_host(
+    kWmaAlbumArtProviderGuid,
+    "WMA Media Foundation Album Art Provider",
+    &WmaArtIsMine,
+    &WmaArtGetData);
 
 std::wstring ComputeIniPath() {
     if (g_mod.hMainWindow && IsWindow(g_mod.hMainWindow)) {
@@ -551,12 +608,16 @@ void __cdecl About(HWND hwndParent) {
 
 int __cdecl Init() {
     GetPluginSettings();
-    WmaLog(L"Init() hMainWindow=0x%p mf_ready=%d", g_mod.hMainWindow, EnsureMfLoaded() ? 1 : 0);
+    CacheArtIniDir(g_mod.hMainWindow);
+    bool art_ok = g_wma_art_host.Register(g_mod.hMainWindow, g_mod.service);
+    WmaLog(L"Init() hMainWindow=0x%p mf_ready=%d art_provider=%d",
+           g_mod.hMainWindow, EnsureMfLoaded() ? 1 : 0, art_ok ? 1 : 0);
     return IN_INIT_SUCCESS;
 }
 
 void __cdecl Quit() {
     WmaLog(L"Quit()");
+    g_wma_art_host.Shutdown();
     Stop();
     InvalidateWmaInfoCache();
     ShutdownMf();

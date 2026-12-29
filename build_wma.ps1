@@ -86,6 +86,7 @@ function Build-WmaArch([string]$TargetArch, [string]$GxxPath) {
             (Join-Path $WmaDir "wma_mf_decoder.cpp")
         )
         $DllSources = $CoreSources + @(
+            (Join-Path $Root "src\album_art_core.cpp"),
             (Join-Path $WmaDir "wma_dialogs.cpp"),
             (Join-Path $WmaDir "in_mfwma.cpp")
         )

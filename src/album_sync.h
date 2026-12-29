@@ -27,6 +27,7 @@ struct LibraryTrackMeta {
     int disc = -1;
     int length = -1;
     int type = 0;
+    int hasartwork = -1;
     int64_t lastplay = 0;
     int64_t lastupd = 0;
     int64_t filetime = 0;

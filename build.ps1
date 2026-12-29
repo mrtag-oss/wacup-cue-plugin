@@ -68,6 +68,8 @@ function Invoke-ArchBuild([string]$TargetArch, [string]$GxxPath) {
             (Join-Path $Root "src\wv_decoder.cpp"),
             (Join-Path $Root "src\wacup_decoder.cpp"),
             (Join-Path $Root "src\audio_source.cpp"),
+            (Join-Path $Root "src\album_art_core.cpp"),
+            (Join-Path $Root "src\cue_album_art.cpp"),
             (Join-Path $Root "src\dialogs.cpp"),
             (Join-Path $Root "src\ml_integration.cpp"),
             (Join-Path $Root "src\playlist_hook.cpp"),
@@ -181,6 +183,8 @@ function Invoke-ArchBuild([string]$TargetArch, [string]$GxxPath) {
                 (Join-Path $Root "src\wv_decoder.cpp"),
                 (Join-Path $Root "src\wacup_decoder.cpp"),
                 (Join-Path $Root "src\audio_source.cpp"),
+                (Join-Path $Root "src\album_art_core.cpp"),
+                (Join-Path $Root "src\cue_album_art.cpp"),
                 (Join-Path $Root "tests\test_cuesheet.cpp")
             )
             $OutTest = Join-Path $BuildDir "test_cuesheet.exe"

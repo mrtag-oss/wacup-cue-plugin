@@ -2,9 +2,12 @@
 #include "../sdk/Winamp/in2.h"
 #include "../sdk/Winamp/wa_ipc.h"
 
+#include "../src/album_art_core.h"
 #include "../src/album_sync.h"
 #include "../src/audio_source.h"
+#include "../src/cue_album_art.h"
 #include "../src/cue_parser.h"
+#include "../src/wasabi_albumart.h"
 #include "../src/flac_decoder.h"
 #include "../src/mp3_decoder.h"
 #include "../src/ogg_decoder.h"
@@ -1013,6 +1016,488 @@ void TestLegacyCodepageDetection() {
     DeleteFileW(pu8.c_str());
 }
 
+std::vector<uint8_t> MakeTinyPng(uint32_t w, uint32_t h) {
+    std::vector<uint8_t> p = {
+        0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+        static_cast<uint8_t>((w >> 24) & 0xFF), static_cast<uint8_t>((w >> 16) & 0xFF),
+        static_cast<uint8_t>((w >> 8) & 0xFF), static_cast<uint8_t>(w & 0xFF),
+        static_cast<uint8_t>((h >> 24) & 0xFF), static_cast<uint8_t>((h >> 16) & 0xFF),
+        static_cast<uint8_t>((h >> 8) & 0xFF), static_cast<uint8_t>(h & 0xFF),
+        8, 2, 0, 0, 0, 0, 0, 0, 0
+    };
+    return p;
+}
+
+std::vector<uint8_t> MakeTinyJpeg(uint16_t w, uint16_t h) {
+    return {
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+        0xFF, 0xC0, 0x00, 0x0B, 0x08,
+        static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h & 0xFF),
+        static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w & 0xFF),
+        0x03, 0x01, 0x11, 0x00,
+        0xFF, 0xD9
+    };
+}
+
+std::string Base64EncodeTest(const std::vector<uint8_t>& in) {
+    static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < in.size(); i += 3) {
+        uint32_t v = static_cast<uint32_t>(in[i]) << 16;
+        if (i + 1 < in.size()) v |= static_cast<uint32_t>(in[i + 1]) << 8;
+        if (i + 2 < in.size()) v |= static_cast<uint32_t>(in[i + 2]);
+        out.push_back(kB64[(v >> 18) & 63]);
+        out.push_back(kB64[(v >> 12) & 63]);
+        out.push_back((i + 1 < in.size()) ? kB64[(v >> 6) & 63] : '=');
+        out.push_back((i + 2 < in.size()) ? kB64[v & 63] : '=');
+    }
+    return out;
+}
+
+bool WriteBinaryFileTest(const std::wstring& path, const std::vector<uint8_t>& bytes) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    BOOL ok = bytes.empty() ? TRUE : WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &wr, nullptr);
+    CloseHandle(h);
+    return ok && wr == bytes.size();
+}
+
+void AppendBE32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>((x >> 24) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 16) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+}
+
+void AppendLE16(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+}
+
+void AppendLE32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 16) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 24) & 0xFF));
+}
+
+void AppendLE64(std::vector<uint8_t>& v, uint64_t x) {
+    AppendLE32(v, static_cast<uint32_t>(x & 0xFFFFFFFFu));
+    AppendLE32(v, static_cast<uint32_t>((x >> 32) & 0xFFFFFFFFu));
+}
+
+std::vector<uint8_t> BuildFlacPicturePayload(uint32_t pic_type, const std::string& mime,
+                                             const std::vector<uint8_t>& img) {
+    std::vector<uint8_t> p;
+    AppendBE32(p, pic_type);
+    AppendBE32(p, static_cast<uint32_t>(mime.size()));
+    p.insert(p.end(), mime.begin(), mime.end());
+    AppendBE32(p, 0); // desc len
+    AppendBE32(p, 0); AppendBE32(p, 0); AppendBE32(p, 0); AppendBE32(p, 0);
+    AppendBE32(p, static_cast<uint32_t>(img.size()));
+    p.insert(p.end(), img.begin(), img.end());
+    return p;
+}
+
+void TestAlbumArtAndWasabiAbi() {
+    std::printf("\n[Test 5] Album art extraction, ranking, artcache SHA-1 & Wasabi ABI\n");
+
+    // 1. Image format & dimension detection
+    auto png_sq = MakeTinyPng(600, 600);
+    auto jpg_sq = MakeTinyJpeg(1636, 1465);
+    auto png_spread = MakeTinyPng(1446, 2869);
+    albumart::ArtImageInfo info;
+    CHECK(albumart::DetectImageFormatAndSize(png_sq.data(), png_sq.size(), info) &&
+              info.ext == L"png" && info.width == 600 && info.height == 600 && info.IsNearSquare(),
+          "PNG header & dimensions parsed");
+    CHECK(albumart::DetectImageFormatAndSize(jpg_sq.data(), jpg_sq.size(), info) &&
+              info.ext == L"jpg" && info.width == 1636 && info.height == 1465 && info.IsNearSquare(),
+          "JPEG SOF0 header & dimensions parsed");
+    CHECK(albumart::DetectImageFormatAndSize(png_spread.data(), png_spread.size(), info) &&
+              info.ext == L"png" && info.width == 1446 && info.height == 2869 && !info.IsNearSquare(),
+          "Booklet spread detected as non-square");
+
+    // 2. Exact WACUP Plugins\artcache SHA-1 hash verification against live WACUP cache key
+    const std::wstring ru_artist = L"\u0414\u0435\u043D\u0438\u0441 \u041C\u0430\u0439\u0434\u0430\u043D\u043E\u0432";
+    const std::wstring ru_album = L"\u0410\u0440\u0435\u043D\u0434\u043E\u0432\u0430\u043D\u043D\u044B\u0439 \u043C\u0438\u0440";
+    std::wstring hash = albumart::ComputeWacupArtCacheHash(ru_artist, ru_album);
+    CHECK(hash == L"84b8c86f539602ea55d2ba494a93a1fbbbfd64fd",
+          "WACUP artcache SHA-1(UTF16LE(artist+album)) matches live WACUP cache hash");
+
+    // Setup temporary directory for synthetic tests
+    wchar_t tmp_dir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp_dir);
+    std::wstring root = std::wstring(tmp_dir) + L"wacup_art_unit_test_" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(root.c_str(), nullptr);
+
+    // 3a. Embedded FLAC PICTURE (back cover first, front cover second -> must pick front!)
+    {
+        std::vector<uint8_t> flac = {'f', 'L', 'a', 'C'};
+        auto back_blk = BuildFlacPicturePayload(4, "image/png", png_spread);
+        auto front_blk = BuildFlacPicturePayload(3, "image/jpeg", jpg_sq);
+        flac.push_back(6); // non-last PICTURE
+        flac.push_back(static_cast<uint8_t>((back_blk.size() >> 16) & 0xFF));
+        flac.push_back(static_cast<uint8_t>((back_blk.size() >> 8) & 0xFF));
+        flac.push_back(static_cast<uint8_t>(back_blk.size() & 0xFF));
+        flac.insert(flac.end(), back_blk.begin(), back_blk.end());
+        flac.push_back(0x80 | 6); // last PICTURE
+        flac.push_back(static_cast<uint8_t>((front_blk.size() >> 16) & 0xFF));
+        flac.push_back(static_cast<uint8_t>((front_blk.size() >> 8) & 0xFF));
+        flac.push_back(static_cast<uint8_t>(front_blk.size() & 0xFF));
+        flac.insert(flac.end(), front_blk.begin(), front_blk.end());
+        std::wstring p = root + L"\\emb.flac";
+        CHECK(WriteBinaryFileTest(p, flac), "Write synthetic FLAC");
+        std::vector<uint8_t> out;
+        albumart::ArtImageInfo oi;
+        CHECK(albumart::ExtractEmbeddedArtwork(p, out, oi) && oi.ext == L"jpg" && out == jpg_sq,
+              "FLAC embedded front cover extracted over back cover");
+        DeleteFileW(p.c_str());
+    }
+
+    // 3b. Embedded ID3v2.3 APIC
+    {
+        std::vector<uint8_t> apic;
+        apic.push_back(0); // ISO-8859-1
+        const char* mime = "image/png";
+        apic.insert(apic.end(), mime, mime + strlen(mime) + 1);
+        apic.push_back(3); // Front cover
+        apic.push_back(0); // empty description
+        apic.insert(apic.end(), png_sq.begin(), png_sq.end());
+
+        uint32_t tag_sz = 10u + static_cast<uint32_t>(apic.size());
+        std::vector<uint8_t> mp3 = {'I', 'D', '3', 3, 0, 0,
+            static_cast<uint8_t>((tag_sz >> 21) & 0x7F),
+            static_cast<uint8_t>((tag_sz >> 14) & 0x7F),
+            static_cast<uint8_t>((tag_sz >> 7) & 0x7F),
+            static_cast<uint8_t>(tag_sz & 0x7F),
+            'A', 'P', 'I', 'C'};
+        AppendBE32(mp3, static_cast<uint32_t>(apic.size()));
+        mp3.push_back(0); mp3.push_back(0);
+        mp3.insert(mp3.end(), apic.begin(), apic.end());
+        std::wstring p = root + L"\\emb.mp3";
+        CHECK(WriteBinaryFileTest(p, mp3), "Write synthetic MP3");
+        std::vector<uint8_t> out;
+        albumart::ArtImageInfo oi;
+        CHECK(albumart::ExtractEmbeddedArtwork(p, out, oi) && oi.ext == L"png" && out == png_sq,
+              "ID3v2.3 APIC embedded artwork extracted");
+        DeleteFileW(p.c_str());
+    }
+
+    // 3c. Embedded APEv2 Cover Art (Front) on .tak
+    {
+        std::vector<uint8_t> item_val;
+        const char* desc = "cover.jpg";
+        item_val.insert(item_val.end(), desc, desc + strlen(desc) + 1);
+        item_val.insert(item_val.end(), jpg_sq.begin(), jpg_sq.end());
+
+        std::vector<uint8_t> items;
+        AppendLE32(items, static_cast<uint32_t>(item_val.size()));
+        AppendLE32(items, 2u); // binary flag
+        const char* key = "Cover Art (Front)";
+        items.insert(items.end(), key, key + strlen(key) + 1);
+        items.insert(items.end(), item_val.begin(), item_val.end());
+
+        std::vector<uint8_t> tak = {'t', 'B', 'a', 'K', 0, 0, 0, 0};
+        tak.insert(tak.end(), items.begin(), items.end());
+        const char* sig = "APETAGEX";
+        tak.insert(tak.end(), sig, sig + 8);
+        AppendLE32(tak, 2000);
+        AppendLE32(tak, static_cast<uint32_t>(items.size() + 32));
+        AppendLE32(tak, 1);
+        AppendLE32(tak, 0);
+        AppendLE64(tak, 0);
+
+        std::wstring p = root + L"\\emb.tak";
+        CHECK(WriteBinaryFileTest(p, tak), "Write synthetic TAK");
+        std::vector<uint8_t> out;
+        albumart::ArtImageInfo oi;
+        CHECK(albumart::ExtractEmbeddedArtwork(p, out, oi) && oi.ext == L"jpg" && out == jpg_sq,
+              "APEv2 TAK embedded Cover Art (Front) extracted");
+        DeleteFileW(p.c_str());
+    }
+
+    // 3d. Embedded Ogg Opus METADATA_BLOCK_PICTURE
+    {
+        auto pic_raw = BuildFlacPicturePayload(3, "image/png", png_sq);
+        std::string comment = "METADATA_BLOCK_PICTURE=" + Base64EncodeTest(pic_raw);
+        std::vector<uint8_t> pkt2 = {'O', 'p', 'u', 's', 'T', 'a', 'g', 's'};
+        AppendLE32(pkt2, 4);
+        pkt2.insert(pkt2.end(), {'t', 'e', 's', 't'});
+        AppendLE32(pkt2, 1);
+        AppendLE32(pkt2, static_cast<uint32_t>(comment.size()));
+        pkt2.insert(pkt2.end(), comment.begin(), comment.end());
+
+        std::vector<uint8_t> ogg;
+        auto push_page = [&](const std::vector<uint8_t>& pkt) {
+            ogg.insert(ogg.end(), {'O', 'g', 'g', 'S', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                   1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+            std::vector<uint8_t> segs;
+            size_t rem = pkt.size();
+            while (rem >= 255) { segs.push_back(255); rem -= 255; }
+            segs.push_back(static_cast<uint8_t>(rem));
+            ogg.push_back(static_cast<uint8_t>(segs.size()));
+            ogg.insert(ogg.end(), segs.begin(), segs.end());
+            ogg.insert(ogg.end(), pkt.begin(), pkt.end());
+        };
+        push_page({'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2});
+        push_page(pkt2);
+
+        std::wstring p = root + L"\\emb.opus";
+        CHECK(WriteBinaryFileTest(p, ogg), "Write synthetic Opus");
+        std::vector<uint8_t> out;
+        albumart::ArtImageInfo oi;
+        CHECK(albumart::ExtractEmbeddedArtwork(p, out, oi) && oi.ext == L"png" && out == png_sq,
+              "Ogg Opus METADATA_BLOCK_PICTURE extracted");
+        DeleteFileW(p.c_str());
+    }
+
+    // 3e. Embedded MP4 covr atom
+    {
+        auto wrap_atom = [](const char id[4], const std::vector<uint8_t>& payload) {
+            std::vector<uint8_t> a;
+            AppendBE32(a, static_cast<uint32_t>(8 + payload.size()));
+            a.insert(a.end(), id, id + 4);
+            a.insert(a.end(), payload.begin(), payload.end());
+            return a;
+        };
+        std::vector<uint8_t> data_pay(8, 0);
+        data_pay[3] = 13; // JPEG
+        data_pay.insert(data_pay.end(), jpg_sq.begin(), jpg_sq.end());
+        auto covr = wrap_atom("covr", wrap_atom("data", data_pay));
+        auto ilst = wrap_atom("ilst", covr);
+        std::vector<uint8_t> meta_pay(4, 0);
+        meta_pay.insert(meta_pay.end(), ilst.begin(), ilst.end());
+        auto mp4 = wrap_atom("moov", wrap_atom("udta", wrap_atom("meta", meta_pay)));
+
+        std::wstring p = root + L"\\emb.m4a";
+        CHECK(WriteBinaryFileTest(p, mp4), "Write synthetic M4A");
+        std::vector<uint8_t> out;
+        albumart::ArtImageInfo oi;
+        CHECK(albumart::ExtractEmbeddedArtwork(p, out, oi) && oi.ext == L"jpg" && out == jpg_sq,
+              "MP4/M4A covr atom extracted");
+        DeleteFileW(p.c_str());
+    }
+
+    // 3f. Embedded ASF/WMA WM/Picture
+    {
+        std::vector<uint8_t> pic;
+        pic.push_back(3); // Front cover
+        AppendLE32(pic, static_cast<uint32_t>(png_sq.size()));
+        const wchar_t* mime = L"image/png";
+        for (size_t i = 0; i <= wcslen(mime); ++i) AppendLE16(pic, static_cast<uint16_t>(mime[i]));
+        AppendLE16(pic, 0); // empty desc
+        pic.insert(pic.end(), png_sq.begin(), png_sq.end());
+
+        std::vector<uint8_t> ext_body;
+        AppendLE16(ext_body, 1); // count
+        const wchar_t* wname = L"WM/Picture";
+        uint16_t name_bytes = static_cast<uint16_t>((wcslen(wname) + 1) * 2);
+        AppendLE16(ext_body, name_bytes);
+        for (size_t i = 0; i <= wcslen(wname); ++i) AppendLE16(ext_body, static_cast<uint16_t>(wname[i]));
+        AppendLE16(ext_body, 1); // BYTE array
+        AppendLE16(ext_body, static_cast<uint16_t>(pic.size()));
+        ext_body.insert(ext_body.end(), pic.begin(), pic.end());
+
+        static const uint8_t kGuidHdr[16] = {
+            0x30,0x26,0xB2,0x75,0x8E,0x66,0xCF,0x11,0xA6,0xD9,0x00,0xAA,0x00,0x62,0xCE,0x6C};
+        static const uint8_t kGuidExt[16] = {
+            0x40,0xA4,0xD0,0xD2,0x07,0xE3,0xD2,0x11,0x97,0xF0,0x00,0xA0,0xC9,0x5E,0xA8,0x50};
+
+        std::vector<uint8_t> wma;
+        wma.insert(wma.end(), kGuidHdr, kGuidHdr + 16);
+        AppendLE64(wma, 30 + 24 + ext_body.size());
+        AppendLE32(wma, 1);
+        wma.push_back(1); wma.push_back(2);
+        wma.insert(wma.end(), kGuidExt, kGuidExt + 16);
+        AppendLE64(wma, 24 + ext_body.size());
+        wma.insert(wma.end(), ext_body.begin(), ext_body.end());
+
+        std::wstring p = root + L"\\emb.wma";
+        CHECK(WriteBinaryFileTest(p, wma), "Write synthetic WMA");
+        std::vector<uint8_t> out;
+        albumart::ArtImageInfo oi;
+        CHECK(albumart::ExtractEmbeddedArtwork(p, out, oi) && oi.ext == L"png" && out == png_sq,
+              "ASF/WMA WM/Picture extracted");
+        DeleteFileW(p.c_str());
+    }
+
+    // 4. Subfolder + artcache priority (Tier A Cover\image01.jpg > Tier B artcache > Tier C Covers\booklet 1-40.png)
+    {
+        std::wstring ini_dir = root + L"\\ini";
+        std::wstring artcache = ini_dir + L"\\Plugins\\artcache";
+        CreateDirectoryW(ini_dir.c_str(), nullptr);
+        CreateDirectoryW((ini_dir + L"\\Plugins").c_str(), nullptr);
+        CreateDirectoryW(artcache.c_str(), nullptr);
+
+        // Album A: Cover\image01.jpg (Tier A) vs artcache (Tier B) -> must pick Cover\image01.jpg!
+        std::wstring alb_a = root + L"\\album_a";
+        CreateDirectoryW(alb_a.c_str(), nullptr);
+        CreateDirectoryW((alb_a + L"\\Cover").c_str(), nullptr);
+        CHECK(WriteBinaryFileTest(alb_a + L"\\Cover\\image01.jpg", jpg_sq), "Write Cover\\image01.jpg");
+        CHECK(WriteBinaryFileTest(artcache + L"\\" + hash + L".png", png_sq), "Write artcache entry");
+
+        CueSheet sa;
+        sa.cue_path = alb_a + L"\\album.cue";
+        sa.performer = ru_artist;
+        sa.album_artist = ru_artist;
+        sa.title = ru_album;
+        CueTrack ta; ta.number = 1; ta.performer = ru_artist; ta.audio_file = alb_a + L"\\missing.flac";
+        sa.tracks.push_back(ta);
+
+        ClearCueAlbumArtCache();
+        std::vector<uint8_t> out;
+        albumart::ArtImageInfo oi;
+        CHECK(ResolveCueAlbumArt(sa, &sa.tracks[0], ini_dir, out, oi) && oi.ext == L"jpg" && out == jpg_sq,
+              "Tier A Cover\\image01.jpg selected ahead of artcache");
+
+        // Album B: Covers\booklet 1-40.png + CD.png + back.png + 0-byte negative artcache -> must pick booklet 1-40.png!
+        std::wstring alb_b = root + L"\\album_b";
+        CreateDirectoryW(alb_b.c_str(), nullptr);
+        CreateDirectoryW((alb_b + L"\\Covers").c_str(), nullptr);
+        CHECK(WriteBinaryFileTest(alb_b + L"\\Covers\\back.png", png_sq), "Write Covers\\back.png");
+        CHECK(WriteBinaryFileTest(alb_b + L"\\Covers\\CD.png", png_sq), "Write Covers\\CD.png");
+        CHECK(WriteBinaryFileTest(alb_b + L"\\Covers\\booklet 1-40.png", png_spread), "Write Covers\\booklet 1-40.png");
+        std::wstring neg_hash = albumart::ComputeWacupArtCacheHash(L"Various", L"Big Brazos");
+        CHECK(WriteBinaryFileTest(artcache + L"\\" + neg_hash + L".jpg", {}), "Write 0-byte negative artcache file");
+
+        CueSheet sb;
+        sb.cue_path = alb_b + L"\\album.cue";
+        sb.performer = L"Various";
+        sb.album_artist = L"Various";
+        sb.title = L"Big Brazos";
+        CueTrack tb; tb.number = 1; tb.performer = L"Various"; tb.audio_file = alb_b + L"\\missing.flac";
+        sb.tracks.push_back(tb);
+
+        ClearCueAlbumArtCache();
+        CHECK(ResolveCueAlbumArt(sb, &sb.tracks[0], ini_dir, out, oi) && out == png_spread,
+              "Tier C Covers\\booklet 1-40.png selected over CD/back and skips 0-byte artcache");
+
+        // Now populate valid artcache for Album B -> Tier B artcache beats Tier C non-square spread!
+        CHECK(WriteBinaryFileTest(artcache + L"\\" + neg_hash + L".jpg", jpg_sq), "Populate valid artcache");
+        ClearCueAlbumArtCache();
+        CHECK(ResolveCueAlbumArt(sb, &sb.tracks[0], ini_dir, out, oi) && out == jpg_sq,
+              "Tier B artcache selected ahead of Tier C booklet spread");
+
+        DeleteFileW((alb_a + L"\\Cover\\image01.jpg").c_str());
+        RemoveDirectoryW((alb_a + L"\\Cover").c_str());
+        RemoveDirectoryW(alb_a.c_str());
+        DeleteFileW((alb_b + L"\\Covers\\back.png").c_str());
+        DeleteFileW((alb_b + L"\\Covers\\CD.png").c_str());
+        DeleteFileW((alb_b + L"\\Covers\\booklet 1-40.png").c_str());
+        RemoveDirectoryW((alb_b + L"\\Covers").c_str());
+        RemoveDirectoryW(alb_b.c_str());
+        DeleteFileW((artcache + L"\\" + hash + L".png").c_str());
+        DeleteFileW((artcache + L"\\" + neg_hash + L".jpg").c_str());
+        RemoveDirectoryW(artcache.c_str());
+        RemoveDirectoryW((ini_dir + L"\\Plugins").c_str());
+        RemoveDirectoryW(ini_dir.c_str());
+    }
+
+    // 5. Raw Wasabi Dispatchable ABI verification (x86 __thiscall & x64)
+    {
+        struct MockMemMgr final : public albumart::WasabiApiMemMgr {
+            int allocs = 0;
+            int frees = 0;
+            int WASABI_THISCALL _dispatch(int msg, void* retval, void** params, int nparam) override {
+                if (msg == 0 && retval && nparam >= 1 && params && params[0]) {
+                    size_t sz = *reinterpret_cast<size_t*>(params[0]);
+                    *reinterpret_cast<void**>(retval) = std::malloc(sz);
+                    ++allocs;
+                    return 1;
+                }
+                if (msg == 10 && nparam >= 1 && params && params[0]) {
+                    void* ptr = *reinterpret_cast<void**>(params[0]);
+                    std::free(ptr);
+                    ++frees;
+                    return 1;
+                }
+                return 0;
+            }
+        } mock_mm;
+
+        static const GUID kTestGuid = {0x11223344, 0x5566, 0x7788, {1, 2, 3, 4, 5, 6, 7, 8}};
+        auto is_mine = [](const wchar_t* fn) -> bool { return fn && IsAnyCueInput(fn); };
+        auto get_art = [](const wchar_t*, const wchar_t*, std::vector<uint8_t>& bytes, std::wstring& ext) -> bool {
+            bytes = MakeTinyJpeg(500, 500);
+            ext = L"jpg";
+            return true;
+        };
+
+        albumart::WasabiAlbumArtHost host(kTestGuid, "Test CUE Art", is_mine, get_art);
+        host.SetMemMgrForTest(&mock_mm);
+        auto* fac = host.GetFactoryForTest();
+
+        uint32_t svc_type = 0;
+        CHECK(fac->_dispatch(100, &svc_type, nullptr, 0) == 1 && svc_type == albumart::kWaSvcAlbumArtProvider,
+              "waServiceFactory::getServiceType == WaSvc::ALBUMARTPROVIDER (0x00616170)");
+        GUID got_guid = {};
+        CHECK(fac->_dispatch(210, &got_guid, nullptr, 0) == 1 &&
+                  std::memcmp(&got_guid, &kTestGuid, sizeof(GUID)) == 0,
+              "waServiceFactory::getGuid returns exact GUID");
+        albumart::WasabiDispatchable* prov = nullptr;
+        CHECK(fac->_dispatch(300, &prov, nullptr, 0) == 1 && prov != nullptr,
+              "waServiceFactory::getInterface(nparam=0) returns provider");
+
+        int ptype = -1;
+        CHECK(prov->_dispatch(0, &ptype, nullptr, 0) == 1 && ptype == 0,
+              "svc_albumArtProvider::ProviderType() == 0 (EMBEDDED)");
+
+        const wchar_t* cue_fn = L"C:\\Music\\album.cue#01.cue";
+        const wchar_t* flac_fn = L"C:\\Music\\track.flac";
+        void* p_cue[1] = {&cue_fn};
+        void* p_flac[1] = {&flac_fn};
+        uint8_t mine_cue = 0, mine_flac = 1;
+        CHECK(prov->_dispatch(20, &mine_cue, p_cue, 1) == 1 && mine_cue == 1,
+              "svc_albumArtProvider::IsMine accepts .cue#01.cue");
+        CHECK(prov->_dispatch(20, &mine_flac, p_flac, 1) == 1 && mine_flac == 0,
+              "svc_albumArtProvider::IsMine rejects .flac");
+
+        // Call GetAlbumArtData with non-null mimeType (like api_albumart::GetAlbumArtData)
+        const wchar_t* art_type = L"cover";
+        void* out_bits = nullptr;
+        size_t out_len = 0;
+        wchar_t* out_mime = nullptr;
+        void** p_bits = &out_bits;
+        size_t* p_len = &out_len;
+        wchar_t** p_mime = &out_mime;
+        void* art_params[5] = {&cue_fn, &art_type, &p_bits, &p_len, &p_mime};
+        int res = 1;
+        CHECK(prov->_dispatch(10, &res, art_params, 5) == 1 && res == 0 &&
+                  out_bits != nullptr && out_len == MakeTinyJpeg(500, 500).size() &&
+                  out_mime != nullptr && wcscmp(out_mime, L"jpg") == 0,
+              "GetAlbumArtData returns sysMalloc bits + mimeType");
+        mock_mm.SysFree(out_bits);
+        mock_mm.SysFree(out_mime);
+
+        // Call GetAlbumArtData with NULL mimeType (exact ml_ll.dll Album Art view path!)
+        out_bits = nullptr;
+        out_len = 0;
+        wchar_t** null_mime = nullptr;
+        void* ml_params[5] = {&cue_fn, &art_type, &p_bits, &p_len, &null_mime};
+        res = 1;
+        CHECK(prov->_dispatch(10, &res, ml_params, 5) == 1 && res == 0 &&
+                  out_bits != nullptr && out_len > 0,
+              "GetAlbumArtData handles NULL mimeType (ml_ll Album Art view)");
+        mock_mm.SysFree(out_bits);
+
+        // Non-cover type (e.g. L"back") must return failure (1)
+        const wchar_t* back_type = L"back";
+        out_bits = nullptr;
+        out_len = 0;
+        void* back_params[5] = {&cue_fn, &back_type, &p_bits, &p_len, &null_mime};
+        res = 0;
+        CHECK(prov->_dispatch(10, &res, back_params, 5) == 1 && res == 1 && out_bits == nullptr,
+              "GetAlbumArtData ignores non-cover types");
+
+        CHECK(mock_mm.allocs == mock_mm.frees && mock_mm.allocs == 3,
+              "All sysMalloc allocations balanced with sysFree");
+    }
+
+    RemoveDirectoryW(root.c_str());
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1036,6 +1521,7 @@ int wmain(int argc, wchar_t** argv) {
     TestUnitParserAndUri();
     TestLegacyCodepageDetection();
     TestAlbumDedupAndSync();
+    TestAlbumArtAndWasabiAbi();
     if (FileExistsW(cue_path)) {
         TestRealAlbumAndPlugin(cue_path, dll_path, wacup_dir);
     } else {

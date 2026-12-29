@@ -98,6 +98,7 @@ function Build-TakArch([string]$TargetArch, [string]$GxxPath) {
             (Join-Path $TakDir "tak_player.cpp")
         )
         $DllSources = $CoreSources + @(
+            (Join-Path $Root "src\album_art_core.cpp"),
             (Join-Path $TakDir "tak_dialogs.cpp"),
             (Join-Path $TakDir "in_takdeco.cpp")
         )

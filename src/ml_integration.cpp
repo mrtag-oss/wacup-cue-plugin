@@ -1,6 +1,7 @@
 #include "ml_integration.h"
 #include "album_sync.h"
 #include "audio_source.h"
+#include "cue_album_art.h"
 #include "cue_parser.h"
 #include "debug_log.h"
 #include "dialogs.h"
@@ -62,6 +63,7 @@ LRESULT g_ipc_import_cue_ml = 0;
 std::vector<HMENU> g_hooked_menus;
 std::vector<std::wstring> g_pending_auto_imports;
 std::unordered_set<std::wstring> g_healed_cue_meta_norms;
+std::unordered_set<std::wstring> g_healed_cue_art_norms;
 
 // Detects classic CP1251-decoded-as-CP1252 mojibake (3+ consecutive Latin-1 accented letters, e.g. "Äåíèñ").
 bool LooksLikeLegacyMojibake(const std::wstring& s) {
@@ -855,6 +857,8 @@ void QueueAutoImportCueToMediaLibrary(const std::wstring& cue_path) {
 
 void ShutdownMediaLibraryIntegration() {
     g_pending_auto_imports.clear();
+    g_healed_cue_meta_norms.clear();
+    g_healed_cue_art_norms.clear();
     if (g_hwnd_winamp && IsWindow(g_hwnd_winamp)) {
         KillTimer(g_hwnd_winamp, kTimerMlReconcile);
     }
@@ -1153,6 +1157,11 @@ bool AddCueTracksToLocalLibrary(const CueSheet& sheet) {
                  removed_old, resolved_album.c_str());
     }
 
+#ifdef _WIN64
+    const bool has_album_art = HasCueAlbumArt(sheet, GetWacupIniDirectoryForArt(g_hwnd_winamp));
+    g_healed_cue_art_norms.insert(our_cue_norm);
+#endif
+
     int added = 0;
     for (const auto& tr : sheet.tracks) {
         std::wstring uri = MakeCueTrackUri(sheet.cue_path, tr.number);
@@ -1220,7 +1229,7 @@ bool AddCueTracksToLocalLibrary(const CueSheet& sheet) {
                                ? 1
                                : 0;
         }
-        rec.hasartwork = 0;
+        rec.hasartwork = has_album_art ? 1 : 0;
         rec.dateadded = -1;
 #endif
         rec.extended_info = nullptr;
@@ -1307,6 +1316,9 @@ void ReconcileMediaLibraryCueDuplicates() {
                     meta.disc = it.disc;
                     meta.length = it.length;
                     meta.type = it.type;
+#ifdef _WIN64
+                    meta.hasartwork = it.hasartwork;
+#endif
                     meta.lastplay = static_cast<int64_t>(it.lastplay);
                     meta.lastupd = static_cast<int64_t>(it.lastupd);
                     meta.filetime = static_cast<int64_t>(it.filetime);
@@ -1444,6 +1456,41 @@ void ReconcileMediaLibraryCueDuplicates() {
                 }
             }
         }
+
+        // Ensure the Wasabi album art provider is registered (idempotent if already registered in Init()).
+        InitCueAlbumArtProvider(g_hwnd_winamp, nullptr);
+
+#ifdef _WIN64
+        // Backfill hasartwork=1 on existing Local Library CUE records whose artwork is now resolvable.
+        if (GetSettings().ml_add_to_local_lib && !active_cue_sheets.empty()) {
+            const std::wstring art_ini_dir = GetWacupIniDirectoryForArt(g_hwnd_winamp);
+            for (const auto& sheet : active_cue_sheets) {
+                std::wstring cnorm = NormalizePathForCompare(sheet->cue_path);
+                if (g_healed_cue_art_norms.count(cnorm) > 0) continue;
+                bool missing_art_flag = false;
+                for (const auto& r : all_records) {
+                    if (!IsVirtualCueUri(r.filename.c_str())) continue;
+                    std::wstring rcue;
+                    int rtrk = 0;
+                    bool rvirt = false;
+                    if (ParseCueUri(r.filename.c_str(), rcue, rtrk, rvirt) &&
+                        NormalizePathForCompare(rcue) == cnorm) {
+                        if (r.hasartwork <= 0) {
+                            missing_art_flag = true;
+                            break;
+                        }
+                    }
+                }
+                g_healed_cue_art_norms.insert(cnorm);
+                if (missing_art_flag && HasCueAlbumArt(*sheet, art_ini_dir)) {
+                    DebugLog(L"ReconcileMediaLibraryCueDuplicates: backfilling hasartwork=1 for '%ls'",
+                             sheet->cue_path.c_str());
+                    AddCueTracksToLocalLibrary(*sheet);
+                    return;
+                }
+            }
+        }
+#endif
 
         // Detect when the user explicitly opened/played a standalone non-CUE file (e.g. .tak / .flac)
         // with NO matching .cue entry in the Playlist Editor. In that case the standalone file must NOT

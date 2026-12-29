@@ -3,6 +3,7 @@
 #include "../sdk/Winamp/wa_ipc.h"
 
 #include "audio_source.h"
+#include "cue_album_art.h"
 #include "cue_parser.h"
 #include "debug_log.h"
 #include "dialogs.h"
@@ -381,6 +382,7 @@ int __cdecl Init() {
     EnsureLibFlacLoaded();
     LoadSettings(g_mod.hMainWindow);
     InstallPlaylistHook(g_mod.hMainWindow);
+    InitCueAlbumArtProvider(g_mod.hMainWindow, g_mod.service);
     InitMediaLibraryIntegration(g_mod.hMainWindow, g_mod.hDllInstance);
     return IN_INIT_SUCCESS;
 }
@@ -482,6 +484,7 @@ void __cdecl Quit() {
     FinalizeDeferredStop(false);
     Stop();
     ShutdownMediaLibraryIntegration();
+    ShutdownCueAlbumArtProvider();
     UninstallPlaylistHook();
     ClearCueCache();
 }
@@ -903,6 +906,7 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
 
     if (_stricmp(data, "resetcache") == 0) {
         ClearCueCache();
+        ClearCueAlbumArtCache();
         return 1;
     }
 
@@ -965,6 +969,11 @@ __declspec(dllexport) int __cdecl winampGetExtendedFileInfoW(
     }
     if (_stricmp(data, "isrc") == 0) {
         return set_nonempty(track->isrc);
+    }
+    if (_stricmp(data, "hasartwork") == 0) {
+        const bool has_art = HasCueAlbumArt(*sheet, GetWacupIniDirectoryForArt());
+        CopyWideSafe(dest, destlen, has_art ? L"1" : L"0");
+        return 1;
     }
     if (_stricmp(data, "track") == 0 || _stricmp(data, "tracknumber") == 0) {
         if (!is_virtual) return 0;
