@@ -3,6 +3,8 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstring>
 
 namespace cuesheet {
@@ -36,18 +38,17 @@ bool ReadExactBytes(HANDLE h, void* buf, DWORD len) {
 }
 
 uint32_t ComputeCrc32(const uint8_t* data, size_t len) {
-    static uint32_t table[256] = {};
-    static bool init = false;
-    if (!init) {
+    static const std::array<uint32_t, 256> table = []() {
+        std::array<uint32_t, 256> t{};
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
             for (int b = 0; b < 8; ++b) {
                 c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
             }
-            table[i] = c;
+            t[i] = c;
         }
-        init = true;
-    }
+        return t;
+    }();
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i) {
         crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
@@ -123,10 +124,12 @@ bool ParseTtaHeader(HANDLE h, TtaHeader& out) {
     if (out.format != 1) return false; // Standard uncompressed PCM TTA1
     if (out.channels == 0 || out.channels > 8) return false;
     if (out.bps != 8 && out.bps != 16 && out.bps != 24) return false;
-    if (out.sample_rate == 0 || out.total_samples == 0) return false;
+    if (out.sample_rate == 0 || out.sample_rate > 6553600u || out.total_samples == 0) return false;
 
-    out.frame_len = static_cast<uint32_t>(kTtaFrameTime * static_cast<double>(out.sample_rate));
-    if (out.frame_len == 0) return false;
+    double raw_frame_len = kTtaFrameTime * static_cast<double>(out.sample_rate);
+    if (raw_frame_len < 1.0 || raw_frame_len > static_cast<double>(8u * 1024u * 1024u)) return false;
+    out.frame_len = static_cast<uint32_t>(raw_frame_len);
+    if (out.frame_len == 0 || out.frame_len > 8u * 1024u * 1024u) return false;
 
     uint32_t last_len = out.total_samples % out.frame_len;
     out.total_frames = (out.total_samples / out.frame_len) + (last_len ? 1u : 0u);
@@ -251,9 +254,9 @@ inline void HybridFilterDecode(TtaFilter& f, int32_t& in) {
     pM[2] = pM[3];
     pM[3] = pM[4];
     pM[4] = ((pA[4] >> 30) | 1);
-    pM[5] = ((pA[5] >> 30) | 1) << 1;
-    pM[6] = ((pA[6] >> 30) | 1) << 1;
-    pM[7] = ((pA[7] >> 30) | 1) << 2;
+    pM[5] = static_cast<int32_t>(static_cast<uint32_t>((pA[5] >> 30) | 1) << 1);
+    pM[6] = static_cast<int32_t>(static_cast<uint32_t>((pA[6] >> 30) | 1) << 1);
+    pM[7] = static_cast<int32_t>(static_cast<uint32_t>((pA[7] >> 30) | 1) << 2);
 
     f.error = in;
     in += (sum >> f.shift);
@@ -270,16 +273,16 @@ inline void HybridFilterDecode(TtaFilter& f, int32_t& in) {
     pA[4] += pA[5];
 }
 
-inline int16_t Clamp16(int32_t v) {
+inline int16_t Clamp16(int64_t v) {
     if (v > 32767) return 32767;
     if (v < -32768) return -32768;
     return static_cast<int16_t>(v);
 }
 
-inline int32_t Clamp24(int32_t v) {
+inline int32_t Clamp24(int64_t v) {
     if (v > 8388607) return 8388607;
     if (v < -8388608) return -8388608;
-    return v;
+    return static_cast<int32_t>(v);
 }
 
 } // namespace
@@ -353,7 +356,14 @@ bool TtaTrackDecoder::Open(const std::wstring& path, int64_t start_sample, int64
     }
 
     // Read seek table (total_frames * 4 bytes) + 4-byte seek table CRC32
-    size_t st_bytes = static_cast<size_t>(hdr.total_frames) * 4;
+    const uint64_t st_bytes_u64 = static_cast<uint64_t>(hdr.total_frames) * 4ULL;
+    if (hdr.seek_table_offset > fsize ||
+        st_bytes_u64 + 4ULL > fsize - hdr.seek_table_offset ||
+        st_bytes_u64 + 4ULL > static_cast<uint64_t>(0xFFFFFFFFu)) {
+        CloseHandle(h);
+        return false;
+    }
+    const size_t st_bytes = static_cast<size_t>(st_bytes_u64);
     std::vector<uint8_t> st_buf(st_bytes + 4);
     if (!ReadExactBytes(h, st_buf.data(), static_cast<DWORD>(st_buf.size()))) {
         CloseHandle(h);
@@ -412,7 +422,11 @@ bool TtaTrackDecoder::Open(const std::wstring& path, int64_t start_sample, int64
     cur_frame_pos_ = 0;
     delivered_samples_ = 0;
     eof_ = (start_sample_ >= end_sample_);
-    return SeekToTrackSample(0);
+    if (!SeekToTrackSample(0)) {
+        Close();
+        return false;
+    }
+    return true;
 }
 
 void TtaTrackDecoder::Close() {
@@ -494,6 +508,11 @@ bool TtaTrackDecoder::DecodeFrame(uint32_t frame_index) {
 
     const size_t out_sample_bytes = output_bps_ / 8;
     const size_t out_frame_bytes = static_cast<size_t>(channels_) * out_sample_bytes;
+    if (out_frame_bytes == 0 || static_cast<size_t>(nsamp) > SIZE_MAX / out_frame_bytes) {
+        return false;
+    }
+    cur_frame_index_ = UINT32_MAX;
+    cur_frame_samples_ = 0;
     cur_frame_pcm_.resize(static_cast<size_t>(nsamp) * out_frame_bytes);
     uint8_t* out = cur_frame_pcm_.data();
 
@@ -540,7 +559,8 @@ bool TtaTrackDecoder::DecodeFrame(uint32_t frame_index) {
             HybridFilterDecode(st.flt, val);
 
             // Fixed first-order predictor: val += ((last << k) - last) >> k
-            val += ((st.last << pred_shift) - st.last) >> pred_shift;
+            int64_t pred = (static_cast<int64_t>(st.last) * ((1LL << pred_shift) - 1LL)) >> pred_shift;
+            val = static_cast<int32_t>(static_cast<uint32_t>(val) + static_cast<uint32_t>(static_cast<int32_t>(pred)));
             st.last = val;
             sample_buf[c] = val;
         }
@@ -559,27 +579,29 @@ bool TtaTrackDecoder::DecodeFrame(uint32_t frame_index) {
             if (output_bps_ == 16) {
                 int16_t s16 = 0;
                 if (src_bps_ == 8) {
-                    s16 = Clamp16(v << 8);
+                    s16 = Clamp16(static_cast<int64_t>(v) * 256LL);
                 } else if (src_bps_ == 16) {
                     s16 = Clamp16(v);
                 } else {
                     s16 = Clamp16(v >> 8);
                 }
-                out[0] = static_cast<uint8_t>(s16 & 0xFF);
-                out[1] = static_cast<uint8_t>((static_cast<uint16_t>(s16) >> 8) & 0xFF);
+                uint16_t u16 = static_cast<uint16_t>(s16);
+                out[0] = static_cast<uint8_t>(u16 & 0xFFu);
+                out[1] = static_cast<uint8_t>((u16 >> 8) & 0xFFu);
                 out += 2;
             } else {
                 int32_t s24 = 0;
                 if (src_bps_ == 8) {
-                    s24 = Clamp24(v << 16);
+                    s24 = Clamp24(static_cast<int64_t>(v) * 65536LL);
                 } else if (src_bps_ == 16) {
-                    s24 = Clamp24(v << 8);
+                    s24 = Clamp24(static_cast<int64_t>(v) * 256LL);
                 } else {
                     s24 = Clamp24(v);
                 }
-                out[0] = static_cast<uint8_t>(s24 & 0xFF);
-                out[1] = static_cast<uint8_t>((s24 >> 8) & 0xFF);
-                out[2] = static_cast<uint8_t>((s24 >> 16) & 0xFF);
+                uint32_t u24 = static_cast<uint32_t>(s24);
+                out[0] = static_cast<uint8_t>(u24 & 0xFFu);
+                out[1] = static_cast<uint8_t>((u24 >> 8) & 0xFFu);
+                out[2] = static_cast<uint8_t>((u24 >> 16) & 0xFFu);
                 out += 3;
             }
         }
@@ -618,14 +640,14 @@ bool TtaTrackDecoder::ContinueToRange(int64_t new_start_sample, int64_t new_end_
 
 bool TtaTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
     if (!file_handle_ || frame_len_ == 0) return false;
-    stream_eof_ = false;
     int64_t track_len = end_sample_ - start_sample_;
     if (rel_sample < 0) rel_sample = 0;
     if (rel_sample > track_len) rel_sample = track_len;
 
-    delivered_samples_ = rel_sample;
     int64_t abs_sample = start_sample_ + rel_sample;
     if (abs_sample >= end_sample_) {
+        stream_eof_ = false;
+        delivered_samples_ = rel_sample;
         eof_ = true;
         return true;
     }
@@ -635,6 +657,8 @@ bool TtaTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
     if (!DecodeFrame(frame_idx)) {
         return false;
     }
+    stream_eof_ = false;
+    delivered_samples_ = rel_sample;
     cur_frame_pos_ = in_frame;
     eof_ = false;
     return true;
@@ -643,6 +667,10 @@ bool TtaTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
 int TtaTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
     if (!file_handle_ || !dst || max_bytes == 0 || eof_) {
         return 0;
+    }
+    constexpr size_t kMaxReadBytes = 16u * 1024u * 1024u;
+    if (max_bytes > kMaxReadBytes) {
+        max_bytes = kMaxReadBytes;
     }
 
     const size_t frame_bytes = static_cast<size_t>(channels_) * (output_bps_ / 8);

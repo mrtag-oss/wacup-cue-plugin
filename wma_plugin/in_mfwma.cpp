@@ -224,11 +224,12 @@ struct StartHandshake {
 struct PlaybackState {
     std::wstring current_file;
     std::wstring current_title;
-    int duration_ms = 0;
+    std::atomic<int> duration_ms{0};
     int sample_rate = 44100;
     int channels = 2;
     int out_bps = 16;
     bool out_opened = false;
+    bool savsa_inited = false;
 
     std::atomic<bool> paused{false};
     std::atomic<bool> kill_thread{false};
@@ -550,8 +551,8 @@ void DecodeThreadMain(std::wstring path, int want_bps, bool downmix_stereo,
     decoder.Close();
 }
 
-bool StartDecodeThreadAndOpenOutMod(const std::wstring& path, int want_bps, bool downmix_stereo,
-                                    int& out_maxlatency, StartHandshake& out_info) {
+std::shared_ptr<StartHandshake> StartDecodeThreadAndOpenOutMod(
+    const std::wstring& path, int want_bps, bool downmix_stereo, int& out_maxlatency) {
     auto hs = std::make_shared<StartHandshake>();
     g_play.kill_thread.store(false, std::memory_order_release);
     g_play.paused.store(false, std::memory_order_release);
@@ -566,7 +567,7 @@ bool StartDecodeThreadAndOpenOutMod(const std::wstring& path, int want_bps, bool
     }
     if (!hs->open_ok) {
         if (g_play.decode_thread.joinable()) g_play.decode_thread.join();
-        return false;
+        return nullptr;
     }
 
     int maxlat = g_mod.outMod->Open(hs->sample_rate, hs->channels, hs->out_bps, -1, -1);
@@ -578,24 +579,11 @@ bool StartDecodeThreadAndOpenOutMod(const std::wstring& path, int want_bps, bool
         }
         hs->cv.notify_all();
         if (g_play.decode_thread.joinable()) g_play.decode_thread.join();
-        return false;
+        return nullptr;
     }
 
     out_maxlatency = maxlat;
-    out_info.sample_rate = hs->sample_rate;
-    out_info.channels = hs->channels;
-    out_info.source_bps = hs->source_bps;
-    out_info.out_bps = hs->out_bps;
-    out_info.duration_ms = hs->duration_ms;
-    out_info.bitrate_kbps = hs->bitrate_kbps;
-
-    {
-        std::lock_guard<std::mutex> lock(hs->mtx);
-        hs->proceed_go = true;
-        hs->proceed_ready = true;
-    }
-    hs->cv.notify_all();
-    return true;
+    return hs;
 }
 
 void __cdecl Config(HWND hwndParent) {
@@ -626,7 +614,7 @@ void __cdecl Quit() {
 void __cdecl GetFileInfo(const in_char* file, in_char* title, int* length_in_ms) {
     if (!file || !file[0]) {
         std::lock_guard<std::mutex> lock(g_meta_mtx);
-        if (length_in_ms) *length_in_ms = g_play.duration_ms;
+        if (length_in_ms) *length_in_ms = g_play.duration_ms.load(std::memory_order_acquire);
         if (title) CopyWideSafe(title, GETFILEINFO_TITLE_LENGTH, g_play.current_title);
         return;
     }
@@ -683,14 +671,13 @@ int __cdecl Play(const in_char* fn) {
 
     int want_bps = DecideOutputBps(probe.bits_per_sample > 0 ? probe.bits_per_sample : 16, settings.output_bps);
     int maxlatency = -1;
-    StartHandshake hs_info;
 
-    bool started = StartDecodeThreadAndOpenOutMod(path, want_bps, settings.downmix_to_stereo, maxlatency, hs_info);
-    if (!started && (want_bps == 24 || (!settings.downmix_to_stereo && probe.channels > 2))) {
+    auto hs = StartDecodeThreadAndOpenOutMod(path, want_bps, settings.downmix_to_stereo, maxlatency);
+    if (!hs && (want_bps == 24 || (!settings.downmix_to_stereo && probe.channels > 2))) {
         WmaLog(L"Primary outMod->Open failed; falling back to 16-bit stereo");
-        started = StartDecodeThreadAndOpenOutMod(path, 16, true, maxlatency, hs_info);
+        hs = StartDecodeThreadAndOpenOutMod(path, 16, true, maxlatency);
     }
-    if (!started) {
+    if (!hs) {
         WmaLog(L"Failed to start WMA playback for %ls", fn);
         return 1;
     }
@@ -700,21 +687,24 @@ int __cdecl Play(const in_char* fn) {
         g_play.current_file = path;
         g_play.current_title = FormatDisplayTitle(path, probe);
     }
-    g_play.duration_ms = (hs_info.duration_ms > 0) ? hs_info.duration_ms : probe.duration_ms;
-    g_play.sample_rate = hs_info.sample_rate;
-    g_play.channels = hs_info.channels;
-    g_play.out_bps = hs_info.out_bps;
+    const int dur_ms = (hs->duration_ms > 0) ? hs->duration_ms : probe.duration_ms;
+    const int src_bps = hs->source_bps;
+    g_play.duration_ms.store(dur_ms, std::memory_order_release);
+    g_play.sample_rate = hs->sample_rate;
+    g_play.channels = hs->channels;
+    g_play.out_bps = hs->out_bps;
     g_play.out_opened = true;
 
     g_mod.outMod->SetVolume(g_play.last_volume.load(std::memory_order_acquire));
     g_mod.outMod->SetPan(g_play.last_pan.load(std::memory_order_acquire));
 
-    int br = (hs_info.bitrate_kbps > 0) ? hs_info.bitrate_kbps : probe.avg_bitrate_kbps;
+    int br = (hs->bitrate_kbps > 0) ? hs->bitrate_kbps : probe.avg_bitrate_kbps;
     if (g_mod.SetInfo) {
         g_mod.SetInfo(br, g_play.sample_rate / 1000, g_play.channels, 1);
     }
     if (g_mod.SAVSAInit) {
         g_mod.SAVSAInit(maxlatency, g_play.sample_rate);
+        g_play.savsa_inited = true;
     }
 #ifndef _WIN64
     if (g_mod.VSASetInfo) {
@@ -722,8 +712,16 @@ int __cdecl Play(const in_char* fn) {
     }
 #endif
 
+    // Signal decode thread only after all output/visualization/state setup has completed
+    {
+        std::lock_guard<std::mutex> lock(hs->mtx);
+        hs->proceed_go = true;
+        hs->proceed_ready = true;
+    }
+    hs->cv.notify_all();
+
     WmaLog(L"Started WMA playback: %d Hz, %d-bit (out %d-bit), %d ch, dur=%dms, br=%d kbps",
-           g_play.sample_rate, hs_info.source_bps, g_play.out_bps, g_play.channels, g_play.duration_ms, br);
+           g_play.sample_rate, src_bps, g_play.out_bps, g_play.channels, dur_ms, br);
     return 0;
 }
 
@@ -763,14 +761,17 @@ void __cdecl Stop() {
         g_mod.outMod->Close();
         g_play.out_opened = false;
     }
-    if (g_mod.SAVSADeInit) {
-        g_mod.SAVSADeInit();
+    if (g_play.savsa_inited) {
+        if (g_mod.SAVSADeInit) {
+            g_mod.SAVSADeInit();
+        }
+        g_play.savsa_inited = false;
     }
     g_play.seek_needed.store(-1, std::memory_order_release);
 }
 
 int __cdecl GetLength() {
-    return g_play.duration_ms;
+    return g_play.duration_ms.load(std::memory_order_acquire);
 }
 
 int __cdecl GetOutputTime() {
@@ -779,7 +780,8 @@ int __cdecl GetOutputTime() {
     if (g_mod.outMod && g_play.out_opened) {
         int t = g_mod.outMod->GetOutputTime();
         if (t < 0) t = 0;
-        if (g_play.duration_ms > 0 && t > g_play.duration_ms) t = g_play.duration_ms;
+        int dur = g_play.duration_ms.load(std::memory_order_acquire);
+        if (dur > 0 && t > dur) t = dur;
         return t;
     }
     return g_play.decode_pos_ms.load(std::memory_order_acquire);
@@ -787,8 +789,9 @@ int __cdecl GetOutputTime() {
 
 void __cdecl SetOutputTime(int time_in_ms) {
     if (time_in_ms < 0) time_in_ms = 0;
-    if (g_play.duration_ms > 0 && time_in_ms > g_play.duration_ms) {
-        time_in_ms = g_play.duration_ms;
+    int dur = g_play.duration_ms.load(std::memory_order_acquire);
+    if (dur > 0 && time_in_ms > dur) {
+        time_in_ms = dur;
     }
     g_play.seek_needed.store(time_in_ms, std::memory_order_release);
 }
@@ -875,7 +878,6 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
         wmaplugin::g_hinst = hinstDLL;
-        wmaplugin::WmaLog(L"DllMain DLL_PROCESS_ATTACH hinst=0x%p", hinstDLL);
     }
     return TRUE;
 }

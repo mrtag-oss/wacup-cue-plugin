@@ -2,6 +2,8 @@
 #include "nde_abi.h"
 
 #include <windows.h>
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -16,42 +18,44 @@ typedef void  (__cdecl *WinampSafeFreeFn)(void*);
 typedef void* (__cdecl *WinampMallocFn)(size_t);
 
 struct WinampHeapApi {
-    bool resolved = false;
     WinampSafeCallocFn safe_calloc = nullptr;
     WinampSafeFreeFn   safe_free   = nullptr;
     WinampMallocFn     raw_malloc  = nullptr;
 };
 
-std::mutex g_heap_mutex;
+std::once_flag g_heap_once;
 WinampHeapApi g_heap_api;
 
 void EnsureWinampHeapResolved() {
-    if (g_heap_api.resolved) return;
-    std::lock_guard<std::mutex> lock(g_heap_mutex);
-    if (g_heap_api.resolved) return;
-
-    HMODULE hWinamp = GetModuleHandleW(L"winamp.dll");
-    if (!hWinamp) {
-        hWinamp = GetModuleHandleW(L"Winamp.dll");
-    }
-    if (hWinamp) {
-        auto fn_calloc = reinterpret_cast<WinampSafeCallocFn>(
-            GetProcAddress(hWinamp, MAKEINTRESOURCEA(727)));
-        auto fn_free = reinterpret_cast<WinampSafeFreeFn>(
-            GetProcAddress(hWinamp, MAKEINTRESOURCEA(729)));
-        auto fn_malloc = reinterpret_cast<WinampMallocFn>(
-            GetProcAddress(hWinamp, MAKEINTRESOURCEA(1092)));
-        if (fn_calloc && fn_free && fn_malloc) {
-            g_heap_api.safe_calloc = fn_calloc;
-            g_heap_api.safe_free = fn_free;
-            g_heap_api.raw_malloc = fn_malloc;
+    std::call_once(g_heap_once, []() {
+        HMODULE hWinamp = GetModuleHandleW(L"winamp.dll");
+        if (!hWinamp) {
+            hWinamp = GetModuleHandleW(L"Winamp.dll");
         }
-    }
-    g_heap_api.resolved = true;
+        if (hWinamp) {
+            auto fn_calloc = reinterpret_cast<WinampSafeCallocFn>(
+                GetProcAddress(hWinamp, MAKEINTRESOURCEA(727)));
+            auto fn_free = reinterpret_cast<WinampSafeFreeFn>(
+                GetProcAddress(hWinamp, MAKEINTRESOURCEA(729)));
+            auto fn_malloc = reinterpret_cast<WinampMallocFn>(
+                GetProcAddress(hWinamp, MAKEINTRESOURCEA(1092)));
+            if (fn_calloc && fn_free && fn_malloc) {
+                g_heap_api.safe_calloc = fn_calloc;
+                g_heap_api.safe_free = fn_free;
+                g_heap_api.raw_malloc = fn_malloc;
+            }
+        }
+    });
 }
 
 NdeStringHeader* AllocNdeStringRaw(size_t char_count) {
     // Matches WACUP nde.dll 0x10004ce0: allocates (char_count * 2 + 10) bytes
+    const size_t max_chars = std::min<size_t>(
+        static_cast<size_t>(UINT32_MAX),
+        (SIZE_MAX - sizeof(NdeStringHeader)) / sizeof(wchar_t) - 1);
+    if (char_count > max_chars) {
+        return nullptr;
+    }
     const size_t total_bytes = sizeof(NdeStringHeader) + (char_count + 1) * sizeof(wchar_t);
     auto* hdr = static_cast<NdeStringHeader*>(WinampHeapMalloc(total_bytes));
     if (!hdr) return nullptr;
@@ -77,10 +81,12 @@ struct ExtendedInfoPair {
 #ifdef _WIN64
 constexpr size_t kItemRecordWSize = 0xC0;         // 192 bytes on x64 WACUP
 constexpr size_t kItemRecordWExtInfoOff = 0xA0;   // extended_info offset on x64
+constexpr size_t kItemRecordWCategoryOff = 0xA8;  // category offset on x64
 constexpr size_t kExtInfoAllocBytes = 0x100;      // 16 pairs * 16 bytes
 #else
 constexpr size_t kItemRecordWSize = 0x80;         // 128 bytes on x86 WACUP
 constexpr size_t kItemRecordWExtInfoOff = 0x78;   // extended_info offset on x86
+constexpr size_t kItemRecordWCategoryOff = 0x7C;  // category offset on x86
 constexpr size_t kExtInfoAllocBytes = 0x80;       // 16 pairs * 8 bytes
 #endif
 
@@ -122,16 +128,18 @@ extern "C" {
 
 // @1: ndestring_wcsndup
 wchar_t* __cdecl NDE_String_WcsnDup(const wchar_t* src, size_t len) {
-    if (!IsValidPointer(src) || src[0] == L'\0') {
+    if (!IsValidPointer(src) || len == 0 || src[0] == L'\0') {
         return nullptr;
     }
-    NdeStringHeader* hdr = AllocNdeStringRaw(len);
+    size_t actual_len = wcsnlen(src, len);
+    if (actual_len == 0) {
+        return nullptr;
+    }
+    NdeStringHeader* hdr = AllocNdeStringRaw(actual_len);
     if (!hdr) return nullptr;
     wchar_t* dst = reinterpret_cast<wchar_t*>(hdr + 1);
-    if (len > 0) {
-        std::memcpy(dst, src, len * sizeof(wchar_t));
-    }
-    dst[len] = L'\0';
+    std::memcpy(dst, src, actual_len * sizeof(wchar_t));
+    dst[actual_len] = L'\0';
     return dst;
 }
 
@@ -211,18 +219,23 @@ const wchar_t* __cdecl NDE_SetRecordExtendedItem(void* item_rec,
                                                  int len,
                                                  unsigned char release_src,
                                                  unsigned char retain_src) {
-    if (item_rec && name && name[0] != L'\0') {
+    const bool valid_val = IsValidPointer(value);
+    wchar_t* stored = nullptr;
+    bool released_value = false;
+
+    if (IsValidPointer(item_rec) && IsValidPointer(name) && name[0] != L'\0') {
         auto** ext_slot = reinterpret_cast<ExtendedInfoPair**>(
             static_cast<uint8_t*>(item_rec) + kItemRecordWExtInfoOff);
         ExtendedInfoPair* arr = *ext_slot;
 
         size_t idx = 0;
         bool found = false;
-        if (arr) {
+        if (!arr) {
+            arr = static_cast<ExtendedInfoPair*>(WinampHeapCalloc(kExtInfoAllocBytes));
+            *ext_slot = arr;
+        } else if (IsValidPointer(arr)) {
             while (arr[idx].key != nullptr) {
                 if (arr[idx].key == name) {
-                    NDE_String_Release(arr[idx].value);
-                    arr[idx].value = nullptr;
                     found = true;
                     break;
                 }
@@ -230,36 +243,53 @@ const wchar_t* __cdecl NDE_SetRecordExtendedItem(void* item_rec,
                 if (idx >= kMaxExtInfoPairs) break;
             }
         } else {
-            arr = static_cast<ExtendedInfoPair*>(WinampHeapCalloc(kExtInfoAllocBytes));
-            *ext_slot = arr;
+            arr = nullptr;
         }
 
         if (arr && idx < kMaxExtInfoPairs) {
+            // Compute stored value BEFORE releasing old arr[idx].value to avoid UAF on self-update
+            if (valid_val && value[0] != L'\0') {
+                if (retain_src) {
+                    stored = NDE_String_Retain(const_cast<wchar_t*>(value));
+                } else if (len < 0) {
+                    stored = NDE_String_WcsDup(value);
+                } else if (len > 0) {
+                    stored = NDE_String_WcsnDup(value, static_cast<size_t>(len));
+                }
+                // len == 0 -> stored remains nullptr (empty)
+            }
+
+            wchar_t* old_val = found ? arr[idx].value : nullptr;
             if (!found) {
                 arr[idx].key = name;
             }
-            wchar_t* stored = nullptr;
-            if (value && value[0] != L'\0') {
-                if (retain_src) {
-                    stored = NDE_String_Retain(const_cast<wchar_t*>(value));
-                } else if (len != -1) {
-                    stored = NDE_String_WcsnDup(value, static_cast<size_t>(len));
-                } else {
-                    stored = NDE_String_WcsDup(value);
-                }
-            }
             arr[idx].value = stored;
+            if (old_val) {
+                if (old_val == value) {
+                    released_value = true;
+                }
+                NDE_String_Release(old_val);
+            }
         }
     }
 
     if (release_src) {
-        NDE_String_Release(const_cast<wchar_t*>(value));
+        if (valid_val) {
+            NDE_String_Release(const_cast<wchar_t*>(value));
+        }
+        return stored;
     }
-    return value;
+    if (released_value) {
+        return stored;
+    }
+    return valid_val ? value : nullptr;
 }
 
 // @182: allocItemRecords
 void* __cdecl NDE_AllocItemRecords(size_t count) {
+    if (count == 0 || count > SIZE_MAX / kItemRecordWSize) {
+        return nullptr;
+    }
     return WinampHeapCalloc(count * kItemRecordWSize);
 }
 
@@ -285,6 +315,9 @@ void __cdecl NDE_FreeItemRecord(void* item_rec) {
         }
         WinampHeapFree(arr);
     }
+
+    NDE_String_Release(*reinterpret_cast<wchar_t**>(
+        static_cast<uint8_t*>(item_rec) + kItemRecordWCategoryOff));
 
     std::memset(item_rec, 0, kItemRecordWSize);
 }

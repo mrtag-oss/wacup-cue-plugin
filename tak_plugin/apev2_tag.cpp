@@ -168,6 +168,7 @@ bool WriteExactAt(HANDLE h, int64_t offset, const void* buf, DWORD len) {
 
 struct DiskApeLocation {
     bool found = false;
+    bool unsupported_or_malformed = false;
     bool has_id3v1 = false;
     uint8_t id3v1[128] = {};
     int64_t file_size = 0;
@@ -214,11 +215,15 @@ bool LocateApeV2OnHandle(HANDLE h, DiskApeLocation& loc) {
 
     if ((ver != 1000 && ver != 2000) || tag_sz < 32 || tag_sz > (16u * 1024u * 1024u) ||
         item_cnt > 1024 || (flags & kApeFlagIsHeader) != 0) {
-        return true;  // Malformed footer; do not overwrite unknown data
+        loc.unsupported_or_malformed = true;
+        return true;  // Oversized or malformed APEv2 footer; do not silently append duplicate tag
     }
 
     int64_t items_off = search_end - static_cast<int64_t>(tag_sz);
-    if (items_off < 4) return true;  // Would collide with "tBaK" magic
+    if (items_off < 4) {
+        loc.unsupported_or_malformed = true;
+        return true;  // Would collide with "tBaK" magic
+    }
 
     int64_t start_off = items_off;
     if ((flags & kApeFlagHasHeader) != 0 && items_off >= 36) {
@@ -582,7 +587,7 @@ bool WriteApeV2UpdatesToFile(const std::wstring& path,
     }
 
     DiskApeLocation loc;
-    if (!LocateApeV2OnHandle(h, loc)) {
+    if (!LocateApeV2OnHandle(h, loc) || loc.unsupported_or_malformed) {
         CloseHandle(h);
         return false;
     }
@@ -638,27 +643,66 @@ bool WriteApeV2UpdatesToFile(const std::wstring& path,
     }
 
     std::vector<uint8_t> serialized = SerializeApeV2Tag(items);
+    if (serialized.size() > (32u * 1024u * 1024u)) {
+        CloseHandle(h);
+        return false;
+    }
+
+    // Preserve original tail bytes so we can restore the file cleanly if a write or truncate fails
+    const int64_t orig_tail_len = loc.file_size - loc.tag_start;
+    std::vector<uint8_t> orig_tail;
+    if (orig_tail_len < 0 || orig_tail_len > (16LL * 1024 * 1024 + 256)) {
+        CloseHandle(h);
+        return false;
+    }
+    if (orig_tail_len > 0) {
+        orig_tail.resize(static_cast<size_t>(orig_tail_len));
+        if (!ReadExactAt(h, loc.tag_start, orig_tail.data(), static_cast<DWORD>(orig_tail.size()))) {
+            CloseHandle(h);
+            return false;
+        }
+    }
+
+    auto restore_original_tail = [&]() {
+        if (!orig_tail.empty()) {
+            WriteExactAt(h, loc.tag_start, orig_tail.data(), static_cast<DWORD>(orig_tail.size()));
+        }
+        LARGE_INTEGER orig_eof = {};
+        orig_eof.QuadPart = loc.file_size;
+        if (SetFilePointerEx(h, orig_eof, nullptr, FILE_BEGIN)) {
+            SetEndOfFile(h);
+        }
+        FlushFileBuffers(h);
+    };
 
     int64_t write_pos = loc.tag_start;
+    bool ok = true;
     if (!serialized.empty()) {
         if (!WriteExactAt(h, write_pos, serialized.data(), static_cast<DWORD>(serialized.size()))) {
-            CloseHandle(h);
-            return false;
+            ok = false;
+        } else {
+            write_pos += static_cast<int64_t>(serialized.size());
         }
-        write_pos += static_cast<int64_t>(serialized.size());
     }
-    if (loc.has_id3v1) {
+    if (ok && loc.has_id3v1) {
         if (!WriteExactAt(h, write_pos, loc.id3v1, 128)) {
-            CloseHandle(h);
-            return false;
+            ok = false;
+        } else {
+            write_pos += 128;
         }
-        write_pos += 128;
+    }
+    if (ok) {
+        LARGE_INTEGER eof_li = {};
+        eof_li.QuadPart = write_pos;
+        ok = (SetFilePointerEx(h, eof_li, nullptr, FILE_BEGIN) != FALSE) &&
+             (SetEndOfFile(h) != FALSE);
     }
 
-    LARGE_INTEGER eof_li = {};
-    eof_li.QuadPart = write_pos;
-    bool ok = SetFilePointerEx(h, eof_li, nullptr, FILE_BEGIN) && SetEndOfFile(h);
-    FlushFileBuffers(h);
+    if (!ok) {
+        restore_original_tail();
+    } else {
+        FlushFileBuffers(h);
+    }
     CloseHandle(h);
     return ok;
 }

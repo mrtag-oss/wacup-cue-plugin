@@ -105,7 +105,7 @@ struct TempoPoint {
 
 void ParseRiffInfoList(const uint8_t* data, size_t start, size_t end, MidiSongInfo& info) {
     size_t pos = start;
-    while (pos + 8 <= end) {
+    while (pos <= end && end - pos >= 8) {
         const char* id = reinterpret_cast<const char*>(data + pos);
         uint32_t sz = ReadLE32(data + pos + 4);
         size_t ds = pos + 8;
@@ -120,7 +120,10 @@ void ParseRiffInfoList(const uint8_t* data, size_t start, size_t end, MidiSongIn
             else if (std::memcmp(id, "IGNR", 4) == 0 && info.genre.empty()) info.genre = val;
             else if (std::memcmp(id, "ICRD", 4) == 0 && info.year.empty()) info.year = val;
         }
-        pos = ds + sz + (sz & 1u);
+        if (sz >= end - ds) break;
+        size_t pad = sz & 1u;
+        if (pad > end - de) break;
+        pos = de + pad;
     }
 }
 
@@ -153,7 +156,7 @@ bool ParseSmfCore(const uint8_t* data, size_t size, MidiFileContainer container,
         return false;
     }
     uint32_t hdr_len = ReadBE32(data + 4);
-    if (hdr_len < 6 || 8 + hdr_len > size) {
+    if (hdr_len < 6 || hdr_len > size - 8) {
         if (err) *err = "Truncated MThd header";
         return false;
     }
@@ -193,7 +196,7 @@ bool ParseSmfCore(const uint8_t* data, size_t size, MidiFileContainer container,
     std::wstring karaoke_title;
     std::wstring lyrics_acc;
 
-    while (pos + 8 <= size) {
+    while (pos <= size && size - pos >= 8) {
         if (std::memcmp(data + pos, "MTrk", 4) != 0) {
             // Skip unknown chunk safely
             uint32_t skip_len = ReadBE32(data + pos + 4);
@@ -472,7 +475,7 @@ bool ParseAnyMemory(const uint8_t* data, size_t size, MidiSong& out_song, bool k
         const uint8_t* smf_ptr = nullptr;
         size_t smf_len = 0;
 
-        while (pos + 8 <= size) {
+        while (pos <= size && size - pos >= 8) {
             const char* id = reinterpret_cast<const char*>(data + pos);
             uint32_t sz = ReadLE32(data + pos + 4);
             size_t ds = pos + 8;
@@ -484,7 +487,10 @@ bool ParseAnyMemory(const uint8_t* data, size_t size, MidiSong& out_song, bool k
                        std::memcmp(data + ds, "INFO", 4) == 0) {
                 ParseRiffInfoList(data, ds + 4, de, out_song.info);
             }
-            pos = ds + sz + (sz & 1u);
+            if (sz >= size - ds) break;
+            size_t pad = sz & 1u;
+            if (pad > size - de) break;
+            pos = de + pad;
         }
         if (!smf_ptr || smf_len < 14) {
             if (err) *err = "RIFF RMID missing embedded SMF data chunk";

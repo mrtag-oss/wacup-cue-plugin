@@ -147,6 +147,8 @@ struct WvStreamState {
 
             size_t need = static_cast<size_t>(bcount - total);
             if (need >= kBufSize) {
+                buf_pos = 0;
+                buf_len = 0;
                 DWORD req = static_cast<DWORD>(std::min<size_t>(need, 16u * 1024u * 1024u));
                 DWORD got = 0;
                 if (!ReadFile(h, dst + total, req, &got, nullptr) || got == 0) {
@@ -536,16 +538,24 @@ bool WvTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
     if (max_rel > 0 && rel_sample > max_rel) rel_sample = max_rel;
 
     int64_t abs_target = start_sample_ + rel_sample;
-    delivered_samples_ = rel_sample;
-    stream_eof_ = false;
-    eof_ = (end_sample_ > 0 && abs_target >= end_sample_) ||
-           (total_file_samples_ > 0 && abs_target >= total_file_samples_);
+    bool at_eof = (end_sample_ > 0 && abs_target >= end_sample_) ||
+                  (total_file_samples_ > 0 && abs_target >= total_file_samples_);
 
-    if (eof_) {
+    if (at_eof) {
+        delivered_samples_ = rel_sample;
+        stream_eof_ = false;
+        eof_ = true;
         return true;
     }
 
-    return WavpackSeekSample64(static_cast<WavpackContext*>(wpc_), abs_target) != 0;
+    if (WavpackSeekSample64(static_cast<WavpackContext*>(wpc_), abs_target) == 0) {
+        return false;
+    }
+
+    delivered_samples_ = rel_sample;
+    stream_eof_ = false;
+    eof_ = false;
+    return true;
 }
 
 int WvTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
@@ -645,9 +655,9 @@ int WvTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
                 int32_t s = unpack_buf_[i];
                 if (s > 127) s = 127;
                 if (s < -128) s = -128;
-                s <<= 8;
-                out[0] = static_cast<uint8_t>(s & 0xFF);
-                out[1] = static_cast<uint8_t>((s >> 8) & 0xFF);
+                uint32_t u = static_cast<uint32_t>(s) << 8;
+                out[0] = static_cast<uint8_t>(u & 0xFFu);
+                out[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
                 out += 2;
             }
         } else if (bytes_per_sample_ == 3) {
@@ -687,10 +697,10 @@ int WvTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
                 int32_t s = unpack_buf_[i];
                 if (s > 32767) s = 32767;
                 if (s < -32768) s = -32768;
-                s <<= 8;
-                out[0] = static_cast<uint8_t>(s & 0xFF);
-                out[1] = static_cast<uint8_t>((s >> 8) & 0xFF);
-                out[2] = static_cast<uint8_t>((s >> 16) & 0xFF);
+                uint32_t u = static_cast<uint32_t>(s) << 8;
+                out[0] = static_cast<uint8_t>(u & 0xFFu);
+                out[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+                out[2] = static_cast<uint8_t>((u >> 16) & 0xFFu);
                 out += 3;
             }
         } else if (bytes_per_sample_ == 1) {
@@ -698,10 +708,10 @@ int WvTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
                 int32_t s = unpack_buf_[i];
                 if (s > 127) s = 127;
                 if (s < -128) s = -128;
-                s <<= 16;
-                out[0] = static_cast<uint8_t>(s & 0xFF);
-                out[1] = static_cast<uint8_t>((s >> 8) & 0xFF);
-                out[2] = static_cast<uint8_t>((s >> 16) & 0xFF);
+                uint32_t u = static_cast<uint32_t>(s) << 16;
+                out[0] = static_cast<uint8_t>(u & 0xFFu);
+                out[1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+                out[2] = static_cast<uint8_t>((u >> 16) & 0xFFu);
                 out += 3;
             }
         } else {

@@ -265,6 +265,21 @@ void ConvertPcmToFloat32(const uint8_t* src, int src_bps, size_t sample_count, f
     }
 }
 
+void ReleaseMfLibrariesLocked() {
+    if (g_mf.h_mfrw) {
+        FreeLibrary(g_mf.h_mfrw);
+        g_mf.h_mfrw = nullptr;
+    }
+    if (g_mf.h_mfplat) {
+        FreeLibrary(g_mf.h_mfplat);
+        g_mf.h_mfplat = nullptr;
+    }
+    g_mf.startup = nullptr;
+    g_mf.shutdown = nullptr;
+    g_mf.create_media_type = nullptr;
+    g_mf.create_reader = nullptr;
+}
+
 }  // namespace
 
 bool IsWmaExtension(const wchar_t* path) {
@@ -287,6 +302,7 @@ bool EnsureMfLoaded() {
     g_mf.h_mfrw = LoadLibraryW(L"mfreadwrite.dll");
     if (!g_mf.h_mfplat || !g_mf.h_mfrw) {
         g_mf.last_hr = E_FAIL;
+        ReleaseMfLibrariesLocked();
         return false;
     }
 
@@ -298,6 +314,7 @@ bool EnsureMfLoaded() {
 
     if (!g_mf.startup || !g_mf.create_media_type || !g_mf.create_reader) {
         g_mf.last_hr = E_NOINTERFACE;
+        ReleaseMfLibrariesLocked();
         return false;
     }
 
@@ -308,6 +325,9 @@ bool EnsureMfLoaded() {
     g_mf.last_hr = hr;
     g_mf.started = SUCCEEDED(hr);
     g_mf.ready = g_mf.started;
+    if (!g_mf.ready) {
+        ReleaseMfLibrariesLocked();
+    }
     return g_mf.ready;
 }
 
@@ -315,10 +335,11 @@ void ShutdownMf() {
     std::lock_guard<std::mutex> lock(g_mf_mtx);
     if (g_mf.started && g_mf.shutdown) {
         g_mf.shutdown();
-        g_mf.started = false;
-        g_mf.ready = false;
-        g_mf.attempted = false;
     }
+    g_mf.started = false;
+    g_mf.ready = false;
+    g_mf.attempted = false;
+    ReleaseMfLibrariesLocked();
 }
 
 bool IsMfReady() {
@@ -329,10 +350,15 @@ std::wstring GetMfStatusText() {
     if (EnsureMfLoaded()) {
         return L"Windows Media Foundation (mfplat.dll + mfreadwrite.dll): Ready";
     }
+    HRESULT hr = E_FAIL;
+    {
+        std::lock_guard<std::mutex> lock(g_mf_mtx);
+        hr = g_mf.last_hr;
+    }
     wchar_t buf[160];
     _snwprintf_s(buf, _countof(buf), _TRUNCATE,
                  L"Windows Media Foundation: UNAVAILABLE (hr=0x%08lX)",
-                 static_cast<unsigned long>(g_mf.last_hr));
+                 static_cast<unsigned long>(hr));
     return buf;
 }
 
@@ -578,7 +604,7 @@ bool WmaStreamDecoder::SeekToSample(int64_t target_sample) {
             LONGLONG ts = 0;
             IMFSample* sample = nullptr;
             hr = reader_->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, &ts, &sample);
-            if (FAILED(hr)) {
+            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
                 if (sample) sample->Release();
                 return false;
             }
@@ -593,13 +619,14 @@ bool WmaStreamDecoder::SeekToSample(int64_t target_sample) {
             IMFMediaBuffer* buf = nullptr;
             BYTE* data = nullptr;
             DWORD len = 0;
-            bool got = false;
+            bool locked = false;
             if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
-                if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data && len >= reader_frame_bytes) {
-                    got = true;
+                if (SUCCEEDED(buf->Lock(&data, nullptr, &len))) {
+                    locked = true;
                 }
             }
-            if (!got) {
+            if (!locked || !data || len < reader_frame_bytes) {
+                if (locked) buf->Unlock();
                 if (buf) buf->Release();
                 sample->Release();
                 continue;
@@ -678,7 +705,7 @@ bool WmaStreamDecoder::RefillBuffer() {
         LONGLONG ts = 0;
         IMFSample* sample = nullptr;
         HRESULT hr = reader_->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, &ts, &sample);
-        if (FAILED(hr)) {
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
             if (sample) sample->Release();
             stream_eof_ = true;
             return false;
@@ -694,24 +721,31 @@ bool WmaStreamDecoder::RefillBuffer() {
         if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
             BYTE* data = nullptr;
             DWORD len = 0;
-            if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data && len >= reader_frame_bytes) {
-                size_t frames = static_cast<size_t>(len) / reader_frame_bytes;
-                if (output_float_ && !reader_is_float_) {
-                    size_t smp_cnt = frames * static_cast<size_t>(channels_);
-                    pcm_buf_.resize(smp_cnt * sizeof(float));
-                    ConvertPcmToFloat32(data, reader_bps_, smp_cnt,
-                                        reinterpret_cast<float*>(pcm_buf_.data()));
-                } else {
-                    size_t aligned = frames * reader_frame_bytes;
-                    pcm_buf_.assign(data, data + aligned);
+            if (SUCCEEDED(buf->Lock(&data, nullptr, &len))) {
+                bool got_frames = false;
+                if (data && len >= reader_frame_bytes) {
+                    size_t frames = static_cast<size_t>(len) / reader_frame_bytes;
+                    if (output_float_ && !reader_is_float_) {
+                        size_t smp_cnt = frames * static_cast<size_t>(channels_);
+                        pcm_buf_.resize(smp_cnt * sizeof(float));
+                        ConvertPcmToFloat32(data, reader_bps_, smp_cnt,
+                                            reinterpret_cast<float*>(pcm_buf_.data()));
+                    } else {
+                        size_t aligned = frames * reader_frame_bytes;
+                        pcm_buf_.assign(data, data + aligned);
+                    }
+                    pcm_read_pos_ = 0;
+                    got_frames = true;
                 }
-                pcm_read_pos_ = 0;
                 buf->Unlock();
                 buf->Release();
-                sample->Release();
-                return true;
+                if (got_frames) {
+                    sample->Release();
+                    return true;
+                }
+            } else {
+                buf->Release();
             }
-            buf->Release();
         }
         sample->Release();
     }

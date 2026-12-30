@@ -57,6 +57,8 @@ void NotifyMediaLibraryBareCueQueried(const wchar_t* cue_path);
 void ClearPendingStandaloneAlbumSync();
 
 // Opens a multi-select file dialog for .cue file(s) and imports them to Media Library.
-void PromptImportCuePlaylistToMediaLibrary(HWND hwnd_parent, bool playlist_and_maybe_db, bool db_only);
+// If add_to_local_lib_override >= 0, overrides GetSettings().ml_add_to_local_lib (0=false, non-zero=true).
+void PromptImportCuePlaylistToMediaLibrary(HWND hwnd_parent, bool playlist_and_maybe_db, bool db_only,
+                                           int add_to_local_lib_override = -1);
 
 } // namespace cuesheet

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 namespace midisynth {
 
@@ -33,18 +34,50 @@ void WinMmMidiPlayer::SendShortLocked(uint32_t msg) {
 }
 
 void WinMmMidiPlayer::SendSysExLocked(const std::vector<uint8_t>& sx) {
-    if (!hmo_ || sx.empty()) return;
-    std::vector<uint8_t> buf = sx;
-    MIDIHDR hdr = {};
-    hdr.lpData = reinterpret_cast<LPSTR>(buf.data());
-    hdr.dwBufferLength = static_cast<DWORD>(buf.size());
-    if (midiOutPrepareHeader(hmo_, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
-        midiOutLongMsg(hmo_, &hdr, sizeof(hdr));
-        // Wait briefly for driver completion (usually synchronous on software synths)
-        for (int i = 0; i < 50 && (hdr.dwFlags & MHDR_DONE) == 0; ++i) {
+    if (!hmo_ || sx.empty() || sx.size() > 0x7FFFFFFFu) return;
+    struct SysExPacket {
+        MIDIHDR hdr = {};
+        std::vector<uint8_t> buf;
+    };
+    auto pkt = std::make_unique<SysExPacket>();
+    pkt->buf = sx;
+    pkt->hdr.lpData = reinterpret_cast<LPSTR>(pkt->buf.data());
+    pkt->hdr.dwBufferLength = static_cast<DWORD>(pkt->buf.size());
+    if (midiOutPrepareHeader(hmo_, &pkt->hdr, sizeof(MIDIHDR)) != MMSYSERR_NOERROR) {
+        return;
+    }
+
+    MMRESULT send_res = midiOutLongMsg(hmo_, &pkt->hdr, sizeof(MIDIHDR));
+    if (send_res == MMSYSERR_NOERROR) {
+        // Wait in bounded slices for driver completion (scale with payload size, min 500ms, max 5000ms).
+        const int wait_ms = std::min(5000, std::max(500, static_cast<int>(pkt->buf.size()) / 2 + 200));
+        for (int elapsed = 0; elapsed < wait_ms; ++elapsed) {
+            if ((static_cast<const volatile DWORD&>(pkt->hdr.dwFlags) & MHDR_DONE) != 0) {
+                break;
+            }
+            if (stop_req_.load(std::memory_order_acquire)) {
+                break;
+            }
             Sleep(1);
         }
-        midiOutUnprepareHeader(hmo_, &hdr, sizeof(hdr));
+    }
+
+    MMRESULT unprep = midiOutUnprepareHeader(hmo_, &pkt->hdr, sizeof(MIDIHDR));
+    if (unprep == MIDIERR_STILLPLAYING) {
+        // Driver still references hdr/buf: cancel pending buffers and retry for a bounded window (~1.5s).
+        midiOutReset(hmo_);
+        for (int retry = 0; retry < 300 && unprep == MIDIERR_STILLPLAYING; ++retry) {
+            Sleep(retry < 20 ? 1 : 5);
+            if (retry == 100 || retry == 200) {
+                midiOutReset(hmo_);
+            }
+            unprep = midiOutUnprepareHeader(hmo_, &pkt->hdr, sizeof(MIDIHDR));
+        }
+        if (unprep == MIDIERR_STILLPLAYING) {
+            // Hung/unplugged driver never released the buffer: intentionally leak heap packet
+            // rather than causing use-after-free or freezing playback teardown forever.
+            pkt.release();
+        }
     }
 }
 

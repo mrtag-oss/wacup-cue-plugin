@@ -109,16 +109,16 @@ inline bool RvaToFileOffset(uint32_t rva,
     for (uint16_t i = 0; i < num_sections; ++i) {
         const auto& sec = sections[i];
         uint32_t span = sec.Misc.VirtualSize ? sec.Misc.VirtualSize : sec.SizeOfRawData;
-        if (rva >= sec.VirtualAddress && rva < sec.VirtualAddress + span) {
+        if (rva >= sec.VirtualAddress && (rva - sec.VirtualAddress) < span) {
             uint32_t delta = rva - sec.VirtualAddress;
             if (delta >= sec.SizeOfRawData) {
                 return false;
             }
-            size_t off = static_cast<size_t>(sec.PointerToRawData) + static_cast<size_t>(delta);
-            if (off >= file_size) {
+            uint64_t off64 = static_cast<uint64_t>(sec.PointerToRawData) + static_cast<uint64_t>(delta);
+            if (off64 >= static_cast<uint64_t>(file_size)) {
                 return false;
             }
-            out_offset = off;
+            out_offset = static_cast<size_t>(off64);
             return true;
         }
     }
@@ -184,7 +184,8 @@ inline PeInspectionResult InspectPluginPeFile(const std::wstring& full_path) {
     }
 
     const size_t nt_off = static_cast<size_t>(dos->e_lfanew);
-    if (nt_off + sizeof(uint32_t) + sizeof(IMAGE_FILE_HEADER) > file_size) {
+    constexpr size_t kNtPrefixBytes = sizeof(uint32_t) + sizeof(IMAGE_FILE_HEADER);
+    if (file_size < kNtPrefixBytes || nt_off > file_size - kNtPrefixBytes) {
         cleanup();
         return res;
     }
@@ -208,15 +209,15 @@ inline PeInspectionResult InspectPluginPeFile(const std::wstring& full_path) {
         res.arch = PeArch::Other;
     }
 
-    const size_t opt_off = nt_off + sizeof(uint32_t) + sizeof(IMAGE_FILE_HEADER);
-    if (opt_off + file_hdr->SizeOfOptionalHeader > file_size) {
+    const size_t opt_off = nt_off + kNtPrefixBytes;
+    if (file_hdr->SizeOfOptionalHeader > file_size - opt_off) {
         cleanup();
         return res;
     }
 
     const size_t sec_off = opt_off + file_hdr->SizeOfOptionalHeader;
     const size_t sec_bytes = static_cast<size_t>(file_hdr->NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
-    if (sec_off + sec_bytes > file_size) {
+    if (sec_bytes > file_size - sec_off) {
         cleanup();
         return res;
     }
@@ -247,13 +248,13 @@ inline PeInspectionResult InspectPluginPeFile(const std::wstring& full_path) {
     if (export_rva != 0 && export_size >= sizeof(IMAGE_EXPORT_DIRECTORY)) {
         size_t exp_off = 0;
         if (detail::RvaToFileOffset(export_rva, sections, file_hdr->NumberOfSections, file_size, exp_off) &&
-            exp_off + sizeof(IMAGE_EXPORT_DIRECTORY) <= file_size) {
+            file_size - exp_off >= sizeof(IMAGE_EXPORT_DIRECTORY)) {
             const auto* exp_dir = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(data + exp_off);
             size_t names_off = 0;
             if (exp_dir->NumberOfNames > 0 && exp_dir->NumberOfNames < 65536 &&
                 detail::RvaToFileOffset(exp_dir->AddressOfNames, sections, file_hdr->NumberOfSections, file_size, names_off)) {
                 size_t names_bytes = static_cast<size_t>(exp_dir->NumberOfNames) * sizeof(uint32_t);
-                if (names_off + names_bytes <= file_size) {
+                if (names_bytes <= file_size - names_off) {
                     const auto* name_rvas = reinterpret_cast<const uint32_t*>(data + names_off);
                     std::string sym;
                     for (uint32_t i = 0; i < exp_dir->NumberOfNames; ++i) {
@@ -339,7 +340,7 @@ inline uint32_t LookupFunctionBeginRvaFromPdata(const uint8_t* image_base,
     }
     const auto& exc = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
     if (exc.VirtualAddress == 0 || exc.Size < sizeof(RuntimeFunctionEntry) ||
-        exc.VirtualAddress + exc.Size > image_size) {
+        exc.VirtualAddress > image_size || exc.Size > image_size - exc.VirtualAddress) {
         return 0;
     }
 
@@ -371,11 +372,11 @@ inline uint32_t LookupFunctionBeginRvaFromPdata(const uint8_t* image_base,
         if ((uw_rva & 1u) != 0) {
             // Indirection to another RUNTIME_FUNCTION
             uint32_t ref_rva = uw_rva & ~1u;
-            if (ref_rva + sizeof(RuntimeFunctionEntry) > image_size) break;
+            if (ref_rva > image_size || sizeof(RuntimeFunctionEntry) > image_size - ref_rva) break;
             std::memcpy(&cur, image_base + ref_rva, sizeof(cur));
             continue;
         }
-        if (uw_rva + 4 > image_size) break;
+        if (uw_rva > image_size || 4u > image_size - uw_rva) break;
         const uint8_t* uw = image_base + uw_rva;
         uint8_t flags = static_cast<uint8_t>((uw[0] >> 3) & 0x1Fu);
         if ((flags & 0x04u) == 0) { // UNW_FLAG_CHAININFO == 0x4
@@ -384,7 +385,7 @@ inline uint32_t LookupFunctionBeginRvaFromPdata(const uint8_t* image_base,
         uint8_t code_count = uw[2];
         size_t aligned_codes = (static_cast<size_t>(code_count) + 1u) & ~static_cast<size_t>(1u);
         size_t chain_rva = static_cast<size_t>(uw_rva) + 4u + aligned_codes * 2u;
-        if (chain_rva + sizeof(RuntimeFunctionEntry) > image_size) break;
+        if (chain_rva > image_size || sizeof(RuntimeFunctionEntry) > image_size - chain_rva) break;
         std::memcpy(&cur, image_base + chain_rva, sizeof(cur));
     }
 
@@ -400,7 +401,7 @@ inline bool LookupFunctionRangeFromPdata(const uint8_t* image_base,
     if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION) return false;
     const auto& exc = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
     if (exc.VirtualAddress == 0 || exc.Size < sizeof(RuntimeFunctionEntry) ||
-        exc.VirtualAddress + exc.Size > image_size) return false;
+        exc.VirtualAddress > image_size || exc.Size > image_size - exc.VirtualAddress) return false;
     const auto* entries = reinterpret_cast<const RuntimeFunctionEntry*>(image_base + exc.VirtualAddress);
     const size_t count = exc.Size / sizeof(RuntimeFunctionEntry);
     for (size_t i = 0; i < count; ++i) {
@@ -425,7 +426,7 @@ inline uint32_t FindGetInModulesVectorRva(const uint8_t* image_base,
     }
 
     std::set<uint32_t> candidates;
-    for (uint32_t rva = load_in_begin_rva; rva + 24 < end_rva; ++rva) {
+    for (uint32_t rva = load_in_begin_rva; end_rva > 24 && rva < end_rva - 24; ++rva) {
         // Match `33 C9 E8 <rel32>` (`xor ecx, ecx; call target`)
         if (image_base[rva] != 0x33 || image_base[rva + 1] != 0xC9 || image_base[rva + 2] != 0xE8) {
             continue;
@@ -438,7 +439,7 @@ inline uint32_t FindGetInModulesVectorRva(const uint8_t* image_base,
         // Verify std::vector {begin, end(+8), cap(+16)} reads right after the call
         bool reads_off8 = false;
         bool reads_off10 = false;
-        for (uint32_t k = rva + 7; k + 4 <= end_rva && k < rva + 28; ++k) {
+        for (uint32_t k = rva + 7; k <= end_rva - 4 && (k - rva) < 28; ++k) {
             // `48/4C 8B <mod=01, rm=000 (rax)> <disp8>` => (modrm & 0xC7) == 0x40
             if ((image_base[k] == 0x48 || image_base[k] == 0x4C) &&
                 image_base[k + 1] == 0x8B &&
@@ -478,11 +479,13 @@ inline std::vector<uint32_t> FindFunctionBeginRvasReferencingString(const uint8_
 
         uint32_t vsize = sec.Misc.VirtualSize ? sec.Misc.VirtualSize : sec.SizeOfRawData;
         if (sec.VirtualAddress >= image_size) continue;
-        uint32_t end_rva = std::min<uint32_t>(image_size, static_cast<uint32_t>(sec.VirtualAddress) + vsize);
-        if (end_rva <= sec.VirtualAddress + needle_len + 1) continue;
+        uint32_t end_rva = static_cast<uint32_t>(std::min<uint64_t>(
+            static_cast<uint64_t>(image_size),
+            static_cast<uint64_t>(sec.VirtualAddress) + static_cast<uint64_t>(vsize)));
+        const size_t sec_len = static_cast<size_t>(end_rva - sec.VirtualAddress);
+        if (sec_len < needle_len + 1) continue;
 
         const uint8_t* sec_ptr = image_base + sec.VirtualAddress;
-        const size_t sec_len = static_cast<size_t>(end_rva - sec.VirtualAddress);
         for (size_t off = 0; off + needle_len < sec_len; ++off) {
             if (sec_ptr[off] == static_cast<uint8_t>(needle[0]) &&
                 sec_ptr[off + needle_len] == 0 &&
@@ -507,11 +510,13 @@ inline std::vector<uint32_t> FindFunctionBeginRvasReferencingString(const uint8_
 
         uint32_t vsize = sec.Misc.VirtualSize ? sec.Misc.VirtualSize : sec.SizeOfRawData;
         if (sec.VirtualAddress >= image_size) continue;
-        uint32_t end_rva = std::min<uint32_t>(image_size, static_cast<uint32_t>(sec.VirtualAddress) + vsize);
-        if (end_rva <= sec.VirtualAddress + 7) continue;
+        uint32_t end_rva = static_cast<uint32_t>(std::min<uint64_t>(
+            static_cast<uint64_t>(image_size),
+            static_cast<uint64_t>(sec.VirtualAddress) + static_cast<uint64_t>(vsize)));
+        const size_t code_len = static_cast<size_t>(end_rva - sec.VirtualAddress);
+        if (code_len < 7) continue;
 
         const uint8_t* code = image_base + sec.VirtualAddress;
-        const size_t code_len = static_cast<size_t>(end_rva - sec.VirtualAddress);
         for (size_t off = 0; off + 7 <= code_len; ++off) {
             uint8_t b0 = code[off];
             if (b0 != 0x48 && b0 != 0x4C) continue;
@@ -736,7 +741,7 @@ inline bool DetectAndConvertAnsiFileExtensions(const void* raw_ptr, NormalizedEx
     if (!raw_ptr) return false;
 
     const auto* bytes = static_cast<const uint8_t*>(raw_ptr);
-    if (bytes[0] == 0 && bytes[1] == 0) return false;
+    if (bytes[0] == 0) return false;
 
     // Fast check: UTF-16LE ASCII starts with printable byte followed by 0x00.
     // Note: narrow 1-char ext ("A\0Desc\0") also has bytes[1]==0, so ParseUtf16DoubleNullExtList

@@ -5,6 +5,7 @@
 
 #include "../sdk/Winamp/wa_ipc.h"
 
+#include <mutex>
 #include <sstream>
 #include <vector>
 
@@ -12,6 +13,7 @@ namespace cuesheet {
 
 namespace {
 
+std::mutex g_settings_mtx;
 PluginSettings g_settings;
 std::wstring g_ini_path;
 
@@ -43,16 +45,35 @@ constexpr CodepageChoice kCodepageChoices[] = {
 };
 
 std::wstring GetIniPath(HWND hwnd_winamp) {
-    if (!g_ini_path.empty()) return g_ini_path;
+    {
+        std::lock_guard<std::mutex> lock(g_settings_mtx);
+        if (!g_ini_path.empty()) return g_ini_path;
+    }
     if (hwnd_winamp && IsWindow(hwnd_winamp)) {
         const wchar_t* p = reinterpret_cast<const wchar_t*>(
             SendMessageW(hwnd_winamp, WM_WA_IPC, 0, IPC_GETINIFILEW));
         if (p && p[0]) {
-            g_ini_path = p;
+            std::wstring path(p);
+            std::lock_guard<std::mutex> lock(g_settings_mtx);
+            g_ini_path = path;
             return g_ini_path;
         }
     }
     return L"";
+}
+
+void WriteSettingsToIni(const std::wstring& ini, const PluginSettings& s) {
+    if (ini.empty()) return;
+    WritePrivateProfileStringW(L"in_cuesheet", L"auto_expand", s.auto_expand ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"in_cuesheet", L"remove_dup_audio", s.remove_dup_audio ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"in_cuesheet", L"stop_at_pregap", s.stop_at_pregap ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"in_cuesheet", L"ml_auto_add_playlist", s.ml_auto_add_playlist ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"in_cuesheet", L"ml_add_to_local_lib", s.ml_add_to_local_lib ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"in_cuesheet", L"dedup_album_tracks", s.dedup_album_tracks ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"in_cuesheet", L"sync_album_playlist", s.sync_album_playlist ? L"1" : L"0", ini.c_str());
+    wchar_t cp_buf[16];
+    wsprintfW(cp_buf, L"%u", static_cast<unsigned>(s.cue_codepage));
+    WritePrivateProfileStringW(L"in_cuesheet", L"cue_codepage", cp_buf, ini.c_str());
 }
 
 // Helper to build a simple Win32 DLGTEMPLATE in memory (no .rc compiler required).
@@ -137,7 +158,7 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     switch (msg) {
         case WM_INITDIALOG: {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, lParam);
-            const auto& s = GetSettings();
+            const PluginSettings s = GetSettings();
             CheckDlgButton(hwnd, kCtrlAutoExpand, s.auto_expand ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hwnd, kCtrlRemoveDup, s.remove_dup_audio ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hwnd, kCtrlStopPregap, s.stop_at_pregap ? BST_CHECKED : BST_UNCHECKED);
@@ -158,27 +179,30 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case WM_COMMAND: {
             WORD id = LOWORD(wParam);
             if (id == kCtrlImportNow) {
-                auto& s = GetSettings();
-                s.ml_add_to_local_lib = (IsDlgButtonChecked(hwnd, kCtrlMlAddLocalLib) == BST_CHECKED);
-                PromptImportCuePlaylistToMediaLibrary(hwnd, true, false);
+                const bool add_to_local_lib = (IsDlgButtonChecked(hwnd, kCtrlMlAddLocalLib) == BST_CHECKED);
+                PromptImportCuePlaylistToMediaLibrary(hwnd, true, false, add_to_local_lib ? 1 : 0);
                 return TRUE;
             }
             if (id == IDOK) {
-                auto& s = GetSettings();
-                s.auto_expand = (IsDlgButtonChecked(hwnd, kCtrlAutoExpand) == BST_CHECKED);
-                s.remove_dup_audio = (IsDlgButtonChecked(hwnd, kCtrlRemoveDup) == BST_CHECKED);
-                s.stop_at_pregap = (IsDlgButtonChecked(hwnd, kCtrlStopPregap) == BST_CHECKED);
-                s.ml_auto_add_playlist = (IsDlgButtonChecked(hwnd, kCtrlMlAutoAdd) == BST_CHECKED);
-                s.ml_add_to_local_lib = (IsDlgButtonChecked(hwnd, kCtrlMlAddLocalLib) == BST_CHECKED);
-                s.dedup_album_tracks = (IsDlgButtonChecked(hwnd, kCtrlDedupAlbumTracks) == BST_CHECKED);
-                s.sync_album_playlist = (IsDlgButtonChecked(hwnd, kCtrlSyncAlbumPlaylist) == BST_CHECKED);
+                PluginSettings updated;
+                updated.auto_expand = (IsDlgButtonChecked(hwnd, kCtrlAutoExpand) == BST_CHECKED);
+                updated.remove_dup_audio = (IsDlgButtonChecked(hwnd, kCtrlRemoveDup) == BST_CHECKED);
+                updated.stop_at_pregap = (IsDlgButtonChecked(hwnd, kCtrlStopPregap) == BST_CHECKED);
+                updated.ml_auto_add_playlist = (IsDlgButtonChecked(hwnd, kCtrlMlAutoAdd) == BST_CHECKED);
+                updated.ml_add_to_local_lib = (IsDlgButtonChecked(hwnd, kCtrlMlAddLocalLib) == BST_CHECKED);
+                updated.dedup_album_tracks = (IsDlgButtonChecked(hwnd, kCtrlDedupAlbumTracks) == BST_CHECKED);
+                updated.sync_album_playlist = (IsDlgButtonChecked(hwnd, kCtrlSyncAlbumPlaylist) == BST_CHECKED);
                 int cp_i = static_cast<int>(SendDlgItemMessageW(hwnd, kCtrlCueCodepage, CB_GETCURSEL, 0, 0));
                 if (cp_i >= 0 && cp_i < static_cast<int>(_countof(kCodepageChoices))) {
-                    s.cue_codepage = kCodepageChoices[cp_i].cp;
+                    updated.cue_codepage = kCodepageChoices[cp_i].cp;
                 } else {
-                    s.cue_codepage = 0;
+                    updated.cue_codepage = 0;
                 }
-                SetPreferredCueCodepage(s.cue_codepage);
+                {
+                    std::lock_guard<std::mutex> lock(g_settings_mtx);
+                    g_settings = updated;
+                }
+                SetPreferredCueCodepage(updated.cue_codepage);
                 auto* ctx = reinterpret_cast<ConfigDlgCtx*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
                 if (ctx) {
                     SaveSettings(ctx->hwnd_winamp);
@@ -246,37 +270,35 @@ std::wstring FormatCueFrames(int64_t frames) {
 
 } // namespace
 
-PluginSettings& GetSettings() {
+PluginSettings GetSettings() {
+    std::lock_guard<std::mutex> lock(g_settings_mtx);
     return g_settings;
 }
 
 void LoadSettings(HWND hwnd_winamp) {
     std::wstring ini = GetIniPath(hwnd_winamp);
     if (ini.empty()) return;
-    g_settings.auto_expand = GetPrivateProfileIntW(L"in_cuesheet", L"auto_expand", 1, ini.c_str()) != 0;
-    g_settings.remove_dup_audio = GetPrivateProfileIntW(L"in_cuesheet", L"remove_dup_audio", 1, ini.c_str()) != 0;
-    g_settings.stop_at_pregap = GetPrivateProfileIntW(L"in_cuesheet", L"stop_at_pregap", 0, ini.c_str()) != 0;
-    g_settings.ml_auto_add_playlist = GetPrivateProfileIntW(L"in_cuesheet", L"ml_auto_add_playlist", 1, ini.c_str()) != 0;
-    g_settings.ml_add_to_local_lib = GetPrivateProfileIntW(L"in_cuesheet", L"ml_add_to_local_lib", 1, ini.c_str()) != 0;
-    g_settings.dedup_album_tracks = GetPrivateProfileIntW(L"in_cuesheet", L"dedup_album_tracks", 1, ini.c_str()) != 0;
-    g_settings.sync_album_playlist = GetPrivateProfileIntW(L"in_cuesheet", L"sync_album_playlist", 1, ini.c_str()) != 0;
-    g_settings.cue_codepage = static_cast<uint32_t>(GetPrivateProfileIntW(L"in_cuesheet", L"cue_codepage", 0, ini.c_str()));
-    SetPreferredCueCodepage(g_settings.cue_codepage);
+    PluginSettings loaded;
+    loaded.auto_expand = GetPrivateProfileIntW(L"in_cuesheet", L"auto_expand", 1, ini.c_str()) != 0;
+    loaded.remove_dup_audio = GetPrivateProfileIntW(L"in_cuesheet", L"remove_dup_audio", 1, ini.c_str()) != 0;
+    loaded.stop_at_pregap = GetPrivateProfileIntW(L"in_cuesheet", L"stop_at_pregap", 0, ini.c_str()) != 0;
+    loaded.ml_auto_add_playlist = GetPrivateProfileIntW(L"in_cuesheet", L"ml_auto_add_playlist", 1, ini.c_str()) != 0;
+    loaded.ml_add_to_local_lib = GetPrivateProfileIntW(L"in_cuesheet", L"ml_add_to_local_lib", 1, ini.c_str()) != 0;
+    loaded.dedup_album_tracks = GetPrivateProfileIntW(L"in_cuesheet", L"dedup_album_tracks", 1, ini.c_str()) != 0;
+    loaded.sync_album_playlist = GetPrivateProfileIntW(L"in_cuesheet", L"sync_album_playlist", 1, ini.c_str()) != 0;
+    loaded.cue_codepage = static_cast<uint32_t>(GetPrivateProfileIntW(L"in_cuesheet", L"cue_codepage", 0, ini.c_str()));
+    {
+        std::lock_guard<std::mutex> lock(g_settings_mtx);
+        g_settings = loaded;
+    }
+    SetPreferredCueCodepage(loaded.cue_codepage);
 }
 
 void SaveSettings(HWND hwnd_winamp) {
     std::wstring ini = GetIniPath(hwnd_winamp);
     if (ini.empty()) return;
-    WritePrivateProfileStringW(L"in_cuesheet", L"auto_expand", g_settings.auto_expand ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"in_cuesheet", L"remove_dup_audio", g_settings.remove_dup_audio ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"in_cuesheet", L"stop_at_pregap", g_settings.stop_at_pregap ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"in_cuesheet", L"ml_auto_add_playlist", g_settings.ml_auto_add_playlist ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"in_cuesheet", L"ml_add_to_local_lib", g_settings.ml_add_to_local_lib ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"in_cuesheet", L"dedup_album_tracks", g_settings.dedup_album_tracks ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"in_cuesheet", L"sync_album_playlist", g_settings.sync_album_playlist ? L"1" : L"0", ini.c_str());
-    wchar_t cp_buf[16];
-    wsprintfW(cp_buf, L"%u", static_cast<unsigned>(g_settings.cue_codepage));
-    WritePrivateProfileStringW(L"in_cuesheet", L"cue_codepage", cp_buf, ini.c_str());
+    PluginSettings snapshot = GetSettings();
+    WriteSettingsToIni(ini, snapshot);
 }
 
 void ShowConfigDialog(HWND hwnd_parent, HWND hwnd_winamp) {

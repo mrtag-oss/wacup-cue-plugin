@@ -538,7 +538,7 @@ int ShowTrackInfoDialog(HWND hwnd_parent, HINSTANCE hinst, const std::wstring& f
 
     DialogBoxIndirectParamW(hinst, db.Finalize(), hwnd_parent, InfoDlgProc,
                             reinterpret_cast<LPARAM>(&text));
-    return 0;  // INFOBOX_UNCHANGED
+    return 1;  // INFOBOX_UNCHANGED
 }
 
 }  // namespace midisynth

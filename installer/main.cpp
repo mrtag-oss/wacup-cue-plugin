@@ -13,7 +13,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -302,6 +304,19 @@ private:
     size_t count_off_ = 0;
 };
 
+struct ScopedStaCom {
+    bool did_init = false;
+    ScopedStaCom() {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        did_init = (hr == S_OK || hr == S_FALSE);
+    }
+    ~ScopedStaCom() {
+        if (did_init) CoUninitialize();
+    }
+    ScopedStaCom(const ScopedStaCom&) = delete;
+    ScopedStaCom& operator=(const ScopedStaCom&) = delete;
+};
+
 struct GuiState {
     PayloadBundle* bundle = nullptr;
     SetupOptions opt;
@@ -312,15 +327,53 @@ struct GuiState {
     std::wstring current_tag = SETUP_VER_TAG_W;
     std::wstring autostart_safeupdate_exe;
     ReleaseUpdateInfo update_info;
-    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+
+    std::mutex log_mtx;
+    std::deque<std::wstring> log_queue;
+    bool log_msg_posted = false;
+
+    std::mutex update_res_mtx;
+    ReleaseUpdateInfo startup_update_res;
+    ReleaseUpdateInfo manual_update_res;
+    UpdateCancelToken update_cancel;
+    std::thread startup_update_thread;
+
     HFONT bold_font = nullptr;
     HICON icon_big = nullptr;
     HICON icon_small = nullptr;
     std::atomic<bool> busy{false};
     std::thread worker;
 
+    ~GuiState() {
+        update_cancel.Cancel();
+        if (startup_update_thread.joinable()) startup_update_thread.join();
+        if (worker.joinable()) worker.join();
+        if (bold_font) { DeleteObject(bold_font); bold_font = nullptr; }
+        if (icon_big) { DestroyIcon(icon_big); icon_big = nullptr; }
+        if (icon_small) { DestroyIcon(icon_small); icon_small = nullptr; }
+    }
+
     const UiStrings& S() const { return use_ru ? kStrRu : kStrEn; }
 };
+
+void EnqueueGuiLog(HWND hdlg, GuiState* gs, const std::wstring& msg) {
+    if (!gs) return;
+    bool should_post = false;
+    {
+        std::lock_guard<std::mutex> lock(gs->log_mtx);
+        gs->log_queue.push_back(msg);
+        if (!gs->log_msg_posted) {
+            gs->log_msg_posted = true;
+            should_post = true;
+        }
+    }
+    if (should_post) {
+        if (!PostMessageW(hdlg, WM_APP_LOG, 0, 0)) {
+            std::lock_guard<std::mutex> lock(gs->log_mtx);
+            gs->log_msg_posted = false;
+        }
+    }
+}
 
 std::wstring GetDlgTextW(HWND hdlg, int id) {
     HWND hw = GetDlgItem(hdlg, id);
@@ -519,10 +572,10 @@ void StartSelfUpdateDownload(HWND hdlg, GuiState* gs, const ReleaseUpdateInfo& i
     std::wstring extra_args = gs->use_ru ? L"--lang ru" : L"--lang en";
     if (gs->no_elevate) extra_args += L" --no-elevate";
 
-    gs->worker = std::thread([hdlg, info, self_exe, extra_args]() {
-        auto log_fn = [hdlg](const std::wstring& msg) {
-            auto* copy = new std::wstring(msg);
-            PostMessageW(hdlg, WM_APP_LOG, 0, reinterpret_cast<LPARAM>(copy));
+    gs->worker = std::thread([hdlg, gs, info, self_exe, extra_args]() {
+        ScopedStaCom com;
+        auto log_fn = [hdlg, gs](const std::wstring& msg) {
+            EnqueueGuiLog(hdlg, gs, msg);
         };
         auto prog_fn = [hdlg](int pct) {
             PostMessageW(hdlg, WM_APP_PROGRESS, static_cast<WPARAM>(pct), 0);
@@ -559,9 +612,9 @@ void LaunchWorker(HWND hdlg, GuiState* gs, std::function<bool(const LogCallback&
     SetDlgItemTextW(hdlg, IDC_EDT_LOG, L"");
 
     gs->worker = std::thread([hdlg, gs, task = std::move(task)]() {
-        auto log_fn = [hdlg](const std::wstring& msg) {
-            auto* copy = new std::wstring(msg);
-            PostMessageW(hdlg, WM_APP_LOG, 0, reinterpret_cast<LPARAM>(copy));
+        ScopedStaCom com;
+        auto log_fn = [hdlg, gs](const std::wstring& msg) {
+            EnqueueGuiLog(hdlg, gs, msg);
         };
         auto prog_fn = [hdlg](int pct) {
             PostMessageW(hdlg, WM_APP_PROGRESS, static_cast<WPARAM>(pct), 0);
@@ -630,17 +683,17 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
                 : L"Ready (" + gs->current_tag + L"). Embedded " + std::to_wstring(gs->bundle->entries.size()) + L" binaries (x86/x64).");
 
             if (!gs->no_update_check) {
-                auto alive = gs->alive;
                 std::wstring tag = gs->current_tag;
-                std::thread([hdlg, alive, tag]() {
-                    ReleaseUpdateInfo res = CheckGitHubLatestRelease(tag);
-                    if (alive->load()) {
-                        auto* heap_res = new ReleaseUpdateInfo(std::move(res));
-                        if (!PostMessageW(hdlg, WM_APP_UPDATE_INFO, 0, reinterpret_cast<LPARAM>(heap_res))) {
-                            delete heap_res;
+                gs->startup_update_thread = std::thread([hdlg, gs, tag]() {
+                    ReleaseUpdateInfo res = CheckGitHubLatestRelease(tag, &gs->update_cancel);
+                    if (!gs->update_cancel.cancelled.load(std::memory_order_acquire)) {
+                        {
+                            std::lock_guard<std::mutex> lock(gs->update_res_mtx);
+                            gs->startup_update_res = std::move(res);
                         }
+                        PostMessageW(hdlg, WM_APP_UPDATE_INFO, 0, 0);
                     }
-                }).detach();
+                });
             }
 
             if (!gs->autostart_safeupdate_exe.empty()) {
@@ -688,10 +741,16 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
         }
 
         case WM_APP_LOG: {
-            auto* s = reinterpret_cast<std::wstring*>(lParam);
-            if (s) {
-                AppendLogEdit(hdlg, *s);
-                delete s;
+            if (gs) {
+                std::deque<std::wstring> batch;
+                {
+                    std::lock_guard<std::mutex> lock(gs->log_mtx);
+                    batch.swap(gs->log_queue);
+                    gs->log_msg_posted = false;
+                }
+                for (const auto& line : batch) {
+                    AppendLogEdit(hdlg, line);
+                }
             }
             return TRUE;
         }
@@ -713,49 +772,58 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
         }
 
         case WM_APP_UPDATE_INFO: {
-            std::unique_ptr<ReleaseUpdateInfo> info(reinterpret_cast<ReleaseUpdateInfo*>(lParam));
-            if (gs && info && info->checked) {
-                gs->update_info = *info;
-                UpdateButtonLabel(hdlg, gs);
-                if (info->has_update) {
-                    wchar_t line[320];
-                    _snwprintf_s(line, _countof(line), _TRUNCATE, gs->S().upd_found_log_fmt,
-                                 info->remote_tag.c_str(), info->current_tag.c_str(),
-                                 info->remote_tag.c_str());
-                    AppendLogEdit(hdlg, line);
+            if (gs) {
+                if (gs->startup_update_thread.joinable()) gs->startup_update_thread.join();
+                ReleaseUpdateInfo info;
+                {
+                    std::lock_guard<std::mutex> lock(gs->update_res_mtx);
+                    info = gs->startup_update_res;
+                }
+                if (info.checked) {
+                    gs->update_info = info;
+                    UpdateButtonLabel(hdlg, gs);
+                    if (info.has_update) {
+                        wchar_t line[320];
+                        _snwprintf_s(line, _countof(line), _TRUNCATE, gs->S().upd_found_log_fmt,
+                                     info.remote_tag.c_str(), info.current_tag.c_str(),
+                                     info.remote_tag.c_str());
+                        AppendLogEdit(hdlg, line);
+                    }
                 }
             }
             return TRUE;
         }
 
         case WM_APP_MANUAL_CHECK_DONE: {
-            std::unique_ptr<ReleaseUpdateInfo> info(reinterpret_cast<ReleaseUpdateInfo*>(lParam));
             if (gs) {
                 if (gs->worker.joinable()) gs->worker.join();
                 gs->busy.store(false);
                 SetControlsEnabled(hdlg, true);
                 SendDlgItemMessageW(hdlg, IDC_PROGRESS, PBM_SETPOS, 0, 0);
-                if (info) {
-                    if (!info->error.empty()) {
-                        std::wstring msg = std::wstring(gs->S().upd_err_prefix) + info->error;
-                        AppendLogEdit(hdlg, msg);
-                        MessageBoxW(hdlg, msg.c_str(), gs->S().upd_title, MB_OK | MB_ICONWARNING);
+                ReleaseUpdateInfo info;
+                {
+                    std::lock_guard<std::mutex> lock(gs->update_res_mtx);
+                    info = gs->manual_update_res;
+                }
+                if (!info.error.empty()) {
+                    std::wstring err_msg = std::wstring(gs->S().upd_err_prefix) + info.error;
+                    AppendLogEdit(hdlg, err_msg);
+                    MessageBoxW(hdlg, err_msg.c_str(), gs->S().upd_title, MB_OK | MB_ICONWARNING);
+                } else {
+                    gs->update_info = info;
+                    UpdateButtonLabel(hdlg, gs);
+                    if (info.has_update) {
+                        wchar_t line[320];
+                        _snwprintf_s(line, _countof(line), _TRUNCATE, gs->S().upd_found_log_fmt,
+                                     info.remote_tag.c_str(), info.current_tag.c_str(),
+                                     info.remote_tag.c_str());
+                        AppendLogEdit(hdlg, line);
+                        PromptAndApplyUpdate(hdlg, gs);
                     } else {
-                        gs->update_info = *info;
-                        UpdateButtonLabel(hdlg, gs);
-                        if (info->has_update) {
-                            wchar_t line[320];
-                            _snwprintf_s(line, _countof(line), _TRUNCATE, gs->S().upd_found_log_fmt,
-                                         info->remote_tag.c_str(), info->current_tag.c_str(),
-                                         info->remote_tag.c_str());
-                            AppendLogEdit(hdlg, line);
-                            PromptAndApplyUpdate(hdlg, gs);
-                        } else {
-                            std::wstring msg = std::wstring(gs->S().upd_up_to_date) +
-                                               L" (" + info->current_tag + L", GitHub: " + info->remote_tag + L")";
-                            AppendLogEdit(hdlg, msg);
-                            MessageBoxW(hdlg, msg.c_str(), gs->S().upd_title, MB_OK | MB_ICONINFORMATION);
-                        }
+                        std::wstring info_msg = std::wstring(gs->S().upd_up_to_date) +
+                                                L" (" + info.current_tag + L", GitHub: " + info.remote_tag + L")";
+                        AppendLogEdit(hdlg, info_msg);
+                        MessageBoxW(hdlg, info_msg.c_str(), gs->S().upd_title, MB_OK | MB_ICONINFORMATION);
                     }
                 }
             }
@@ -875,11 +943,14 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
                 SendDlgItemMessageW(hdlg, IDC_PROGRESS, PBM_SETPOS, 20, 0);
                 AppendLogEdit(hdlg, gs->S().upd_checking_log);
                 std::wstring tag = gs->current_tag;
-                gs->worker = std::thread([hdlg, tag]() {
-                    ReleaseUpdateInfo res = CheckGitHubLatestRelease(tag);
-                    auto* heap_res = new ReleaseUpdateInfo(std::move(res));
-                    if (!PostMessageW(hdlg, WM_APP_MANUAL_CHECK_DONE, 0, reinterpret_cast<LPARAM>(heap_res))) {
-                        delete heap_res;
+                gs->worker = std::thread([hdlg, gs, tag]() {
+                    ReleaseUpdateInfo res = CheckGitHubLatestRelease(tag, &gs->update_cancel);
+                    if (!gs->update_cancel.cancelled.load(std::memory_order_acquire)) {
+                        {
+                            std::lock_guard<std::mutex> lock(gs->update_res_mtx);
+                            gs->manual_update_res = std::move(res);
+                        }
+                        PostMessageW(hdlg, WM_APP_MANUAL_CHECK_DONE, 0, 0);
                     }
                 });
                 return TRUE;
@@ -894,11 +965,18 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
 
         case WM_DESTROY: {
             if (gs) {
-                if (gs->alive) gs->alive->store(false);
+                gs->update_cancel.Cancel();
+                if (gs->startup_update_thread.joinable()) gs->startup_update_thread.join();
                 if (gs->worker.joinable()) gs->worker.join();
-                if (gs->bold_font) DeleteObject(gs->bold_font);
-                if (gs->icon_big) DestroyIcon(gs->icon_big);
-                if (gs->icon_small) DestroyIcon(gs->icon_small);
+            }
+            break;
+        }
+
+        case WM_NCDESTROY: {
+            if (gs) {
+                if (gs->bold_font) { DeleteObject(gs->bold_font); gs->bold_font = nullptr; }
+                if (gs->icon_big) { DestroyIcon(gs->icon_big); gs->icon_big = nullptr; }
+                if (gs->icon_small) { DestroyIcon(gs->icon_small); gs->icon_small = nullptr; }
             }
             break;
         }
@@ -1065,6 +1143,7 @@ void ApplyComponentFilter(SetupOptions& opt, const std::wstring& csv) {
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR lpCmdLine, int) {
     using namespace wacup_setup;
+    ScopedStaCom main_com;
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -1143,10 +1222,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR lpCmdLine, int) {
     if (argv) LocalFree(argv);
 
     // Clean up any leftover `.old` executable from a previous self-update
-    if (!cleanup_old_path.empty()) {
-        CleanupOldExecutable(cleanup_old_path);
-    } else if (!self_exe.empty() && FileExistsW(self_exe + L".old")) {
-        CleanupOldExecutable(self_exe + L".old");
+    if (!self_exe.empty()) {
+        if (!cleanup_old_path.empty()) {
+            CleanupOldExecutable(self_exe, cleanup_old_path);
+        } else if (FileExistsW(self_exe + L".old")) {
+            CleanupOldExecutable(self_exe);
+        }
     }
 
     // Check if CLI action can run without UAC elevation

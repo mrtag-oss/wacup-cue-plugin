@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -354,7 +355,7 @@ inline UINT DetectLegacyCodePage(const char* data, int len, const std::wstring& 
 inline std::wstring DecodeTextSmart(const char* data, size_t len,
                                     const std::wstring& hint_path = L"",
                                     UINT forced_cp = 0) {
-    if (!data || len == 0) return {};
+    if (!data || len == 0 || len > static_cast<size_t>(INT_MAX)) return {};
     int ilen = static_cast<int>(len);
     std::wstring out;
 

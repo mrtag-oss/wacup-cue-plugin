@@ -3,20 +3,22 @@
 #include <windows.h>
 #include <cstdarg>
 #include <cstdio>
+#include <mutex>
+#include <string>
 
 namespace cuesheet {
 
 inline void DebugLog(const wchar_t* fmt, ...) {
-    static wchar_t log_path[MAX_PATH] = {};
-    static int checked = 0;
-    if (!checked) {
-        checked = 1;
-        DWORD n = GetEnvironmentVariableW(L"WACUP_CUE_LOG", log_path, MAX_PATH);
-        if (n == 0 || n >= MAX_PATH) {
-            log_path[0] = 0;
+    static std::once_flag s_init_flag;
+    static std::wstring s_log_path;
+    std::call_once(s_init_flag, []() {
+        wchar_t buf[MAX_PATH] = {};
+        DWORD n = GetEnvironmentVariableW(L"WACUP_CUE_LOG", buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            s_log_path.assign(buf, n);
         }
-    }
-    if (!log_path[0]) return;
+    });
+    if (s_log_path.empty()) return;
 
     wchar_t buf[2048];
     va_list ap;
@@ -25,7 +27,7 @@ inline void DebugLog(const wchar_t* fmt, ...) {
     va_end(ap);
     buf[2047] = 0;
 
-    HANDLE h = CreateFileW(log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE h = CreateFileW(s_log_path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         char utf8[4096];

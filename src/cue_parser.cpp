@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cwctype>
 #include <mutex>
 #include <unordered_map>
@@ -289,6 +290,7 @@ UINT DetectCueCodePageByFilesystem(const char* data, size_t len, const std::wstr
         if (cp == 0 || cp == CP_UTF8 || !IsValidCodePage(cp)) continue;
         bool matched = false;
         for (const auto& tok : tokens) {
+            if (tok.size() > static_cast<size_t>(INT_MAX)) continue;
             std::wstring dec;
             if (wacup_text::detail::DecodeWithCodePage(cp, 0, tok.data(), static_cast<int>(tok.size()), dec)) {
                 if (DoesDecodedFileTokenExistOnDisk(cue_path, dec)) {
@@ -335,10 +337,14 @@ bool DecodeBytesToWide(const std::vector<uint8_t>& bytes, const std::wstring& cu
     }
 
     const char* data = reinterpret_cast<const char*>(bytes.data() + offset);
-    int len = static_cast<int>(bytes.size() - offset);
-    if (len <= 0) {
+    const size_t raw_len = bytes.size() - offset;
+    if (raw_len == 0) {
         return true;
     }
+    if (raw_len > static_cast<size_t>(INT_MAX)) {
+        return false;
+    }
+    int len = static_cast<int>(raw_len);
 
     // Try strict UTF-8 first
     if (wacup_text::detail::DecodeWithCodePage(CP_UTF8, MB_ERR_INVALID_CHARS, data, len, out)) {
@@ -460,8 +466,12 @@ int64_t CueFramesToMs(int64_t frames) {
 int64_t CueFramesToSamples(int64_t frames, uint32_t sample_rate) {
     if (frames <= 0 || sample_rate == 0) return 0;
     // Exact for 44100 Hz: 44100 / 75 = 588 samples/frame.
-    // Using rounded integer math handles 48000 / 96000 Hz cleanly too.
-    return (frames * static_cast<int64_t>(sample_rate) + (kCueFramesPerSecond / 2)) / kCueFramesPerSecond;
+    // Split into whole seconds + remainder to prevent int64_t multiply overflow,
+    // while preserving rounded integer math for 48000 / 96000 Hz cleanly too.
+    const int64_t sr = static_cast<int64_t>(sample_rate);
+    const int64_t secs = frames / kCueFramesPerSecond;
+    const int64_t rem = frames % kCueFramesPerSecond;
+    return secs * sr + (rem * sr + (kCueFramesPerSecond / 2)) / kCueFramesPerSecond;
 }
 
 int64_t SamplesToMs(int64_t samples, uint32_t sample_rate) {

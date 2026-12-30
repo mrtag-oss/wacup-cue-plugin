@@ -17,7 +17,7 @@ struct PluginSettings {
     uint32_t cue_codepage = 0;  // 0 = Auto-detect, 1 = System ANSI, or explicit CP (1251, 1252, 866, 20866, 932, 936...)
 };
 
-PluginSettings& GetSettings();
+PluginSettings GetSettings();
 void LoadSettings(HWND hwnd_winamp);
 void SaveSettings(HWND hwnd_winamp);
 

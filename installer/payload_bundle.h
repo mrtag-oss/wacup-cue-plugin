@@ -130,7 +130,10 @@ struct PayloadBundle {
             pe.rel_dst = ReadAsciiZ(e + 80, 48);
             pe.sha256_hex = BytesToHexUpper(pe.sha256, 32);
 
-            if (static_cast<size_t>(pe.data_offset) + static_cast<size_t>(pe.comp_size) > raw_res_size) {
+            constexpr uint32_t kMaxEntryRawSize = 64u * 1024u * 1024u;
+            if (pe.raw_size > kMaxEntryRawSize ||
+                pe.data_offset > raw_res_size ||
+                pe.comp_size > raw_res_size - pe.data_offset) {
                 entries.clear();
                 return false;
             }
@@ -150,12 +153,23 @@ struct PayloadBundle {
 
     bool Extract(const PayloadEntry& entry, std::vector<uint8_t>& out_bytes) const {
         if (!raw_res) return false;
+        constexpr uint32_t kMaxEntryRawSize = 64u * 1024u * 1024u;
+        if (entry.raw_size > kMaxEntryRawSize ||
+            entry.data_offset > raw_res_size ||
+            entry.comp_size > raw_res_size - entry.data_offset) {
+            out_bytes.clear();
+            return false;
+        }
         const uint8_t* src = raw_res + entry.data_offset;
         if (!entry.compressed) {
+            if (entry.comp_size != entry.raw_size) {
+                out_bytes.clear();
+                return false;
+            }
             out_bytes.assign(src, src + entry.comp_size);
             return out_bytes.size() == entry.raw_size;
         }
-        if (!tiny_inflate::InflateRaw(src, entry.comp_size, out_bytes, entry.raw_size)) {
+        if (!tiny_inflate::InflateRaw(src, entry.comp_size, out_bytes, entry.raw_size, entry.raw_size)) {
             out_bytes.clear();
             return false;
         }

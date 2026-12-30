@@ -1,3 +1,7 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+
 #include "ml_integration.h"
 #include "album_sync.h"
 #include "audio_source.h"
@@ -11,9 +15,11 @@
 #include "../sdk/Winamp/wa_ipc.h"
 #include "../sdk/gen_ml/ml.h"
 
+#include <commctrl.h>
 #include <commdlg.h>
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstring>
 #include <ctime>
 #include <memory>
@@ -33,20 +39,23 @@ namespace {
 constexpr UINT WM_APP_ML_CMD = WM_APP + 0x4356;
 constexpr UINT WM_APP_ML_RECONCILE = WM_APP + 0x4357;
 constexpr UINT_PTR kTimerMlReconcile = 0x4357;
+constexpr UINT_PTR kMlSubclassId = 0x4355454Du;
+constexpr UINT kCmdMenuSeparator = 0xE50F;
 
-HWND g_hwnd_winamp = nullptr;
+std::atomic<HWND> g_hwnd_winamp{nullptr};
 HWND g_hwnd_ml = nullptr;
 HINSTANCE g_hinst = nullptr;
-WNDPROC g_orig_ml_wndproc = nullptr;
+bool g_ml_subclassed = false;
 HHOOK g_callwnd_hook = nullptr;
 std::atomic<bool> g_cmd_pending{false};
 std::atomic<bool> g_reconcile_posted{false};
+std::atomic<bool> g_reconcile_followups_requested{false};
 bool g_menus_installed = false;
 bool g_ml_plugin_registered = false;
 bool g_in_ml_update = false;
 bool g_startup_reconcile_done = false;
 int g_reconcile_ticks_remaining = 0;
-bool g_need_cue_reconcile_followups = false;
+std::atomic<bool> g_need_cue_reconcile_followups{false};
 std::wstring g_last_played_standalone_norm;
 std::wstring g_last_played_standalone_raw;
 std::wstring g_pending_sync_for_norm;
@@ -93,10 +102,15 @@ std::string WideToUtf8(const std::wstring& ws) {
 
 std::wstring AnsiToWide(const char* s) {
     if (!s || !s[0]) return L"";
-    int needed = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
-    if (needed <= 1) return L"";
-    std::wstring out(static_cast<size_t>(needed - 1), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, s, -1, &out[0], needed - 1);
+    size_t raw_len = std::strlen(s);
+    if (raw_len == 0 || raw_len > static_cast<size_t>(INT_MAX)) return L"";
+    int slen = static_cast<int>(raw_len);
+    int needed = MultiByteToWideChar(CP_ACP, 0, s, slen, nullptr, 0);
+    if (needed <= 0) return L"";
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    int written = MultiByteToWideChar(CP_ACP, 0, s, slen, &out[0], needed);
+    if (written <= 0) return L"";
+    out.resize(static_cast<size_t>(written));
     return out;
 }
 
@@ -156,9 +170,10 @@ std::wstring ResolveManagedPlaylistFilePath(const wchar_t* info_filename) {
     if (p.size() >= 2 && (p[1] == L':' || (p[0] == L'\\' && p[1] == L'\\'))) {
         return p;
     }
-    if (g_hwnd_winamp && IsWindow(g_hwnd_winamp)) {
+    HWND hwnd_wa = g_hwnd_winamp.load(std::memory_order_acquire);
+    if (hwnd_wa && IsWindow(hwnd_wa)) {
         const wchar_t* ini_dir = reinterpret_cast<const wchar_t*>(
-            SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETINIDIRECTORYW));
+            SendMessageW(hwnd_wa, WM_WA_IPC, 0, IPC_GETINIDIRECTORYW));
         if (ini_dir && ini_dir[0]) {
             std::wstring full(ini_dir);
             if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full += L'\\';
@@ -373,22 +388,35 @@ bool WriteTempM3u8ForCue(const CueSheet& sheet, bool stop_pregap,
     out_m3u8_path.clear();
     out_total_sec = 0;
 
-    wchar_t temp_dir[MAX_PATH] = {};
-    DWORD n = GetTempPathW(MAX_PATH, temp_dir);
-    if (n == 0 || n >= MAX_PATH) {
+    DWORD needed = GetTempPathW(0, nullptr);
+    if (needed == 0) {
         return false;
     }
+    std::wstring temp_dir(static_cast<size_t>(needed) + 1, L'\0');
+    DWORD n = GetTempPathW(static_cast<DWORD>(temp_dir.size()), &temp_dir[0]);
+    if (n == 0 || n >= temp_dir.size()) {
+        return false;
+    }
+    temp_dir.resize(static_cast<size_t>(n));
+    if (!temp_dir.empty() && temp_dir.back() != L'\\' && temp_dir.back() != L'/') {
+        temp_dir.push_back(L'\\');
+    }
 
-    wchar_t temp_file[MAX_PATH] = {};
-    wsprintfW(temp_file, L"%lswacup_cue_ml_%lu_%lu.m3u8",
-              temp_dir, GetCurrentProcessId(), GetTickCount());
+    static std::atomic<uint32_t> s_temp_seq{0};
+    uint32_t seq = s_temp_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    wchar_t suffix[96] = {};
+    wsprintfW(suffix, L"wacup_cue_ml_%lu_%lu_%lu.m3u8",
+              static_cast<unsigned long>(GetCurrentProcessId()),
+              static_cast<unsigned long>(GetTickCount()),
+              static_cast<unsigned long>(seq));
+    std::wstring temp_file = temp_dir + suffix;
 
     if (!WriteM3u8ToPath(temp_file, sheet, stop_pregap, out_total_sec)) {
-        DeleteFileW(temp_file);
+        DeleteFileW(temp_file.c_str());
         return false;
     }
 
-    out_m3u8_path = temp_file;
+    out_m3u8_path = std::move(temp_file);
     return true;
 }
 
@@ -424,7 +452,12 @@ void AppendMenuItemsToMenu(HMENU hmenu, const wchar_t* label) {
         }
     }
 
-    AppendMenuW(hmenu, MF_SEPARATOR, 0, nullptr);
+    MENUITEMINFOW sep = {};
+    sep.cbSize = sizeof(sep);
+    sep.fMask = MIIM_FTYPE | MIIM_ID;
+    sep.fType = MFT_SEPARATOR;
+    sep.wID = kCmdMenuSeparator;
+    InsertMenuItemW(hmenu, static_cast<UINT>(GetMenuItemCount(hmenu)), TRUE, &sep);
     AppendMenuW(hmenu, MF_STRING, kCmdImportCueToMlPlaylist, L"Import CUE Playlist to Media Library...");
     AppendMenuW(hmenu, MF_STRING, kCmdAddCueToLocalLibrary, L"Add CUE Tracks to Local Library...");
     g_hooked_menus.push_back(hmenu);
@@ -435,6 +468,7 @@ void AppendMenuItemsToMenu(HMENU hmenu, const wchar_t* label) {
 void RemoveHookedMenus() {
     for (HMENU hmenu : g_hooked_menus) {
         if (hmenu && IsMenu(hmenu)) {
+            DeleteMenu(hmenu, kCmdMenuSeparator, MF_BYCOMMAND);
             DeleteMenu(hmenu, kCmdImportCueToMlPlaylist, MF_BYCOMMAND);
             DeleteMenu(hmenu, kCmdAddCueToLocalLibrary, MF_BYCOMMAND);
         }
@@ -525,7 +559,8 @@ INT_PTR __cdecl CueMlPluginMessageProc(int message_type, INT_PTR param1, INT_PTR
             std::vector<std::wstring> cues;
             ExtractCuePathsFromSendTo(param1, param2, cues);
             if (cues.empty()) {
-                PromptImportCuePlaylistToMediaLibrary(g_hwnd_winamp, param3 == kSendToPlaylistToken,
+                PromptImportCuePlaylistToMediaLibrary(g_hwnd_winamp.load(std::memory_order_acquire),
+                                                      param3 == kSendToPlaylistToken,
                                                       param3 == kSendToLocalLibToken);
                 return 1;
             }
@@ -575,7 +610,17 @@ winampMediaLibraryPlugin g_ml_plugin = {
 #endif
 };
 
-LRESULT CALLBACK MlSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+LRESULT CALLBACK MlSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                UINT_PTR uIdSubclass, DWORD_PTR /*dwRefData*/) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, MlSubclassProc, uIdSubclass);
+        g_ml_subclassed = false;
+        if (g_hwnd_ml == hwnd) {
+            g_hwnd_ml = nullptr;
+        }
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+
     if (msg == WM_COMMAND) {
         UINT cmd = LOWORD(wParam);
         if (cmd == kCmdImportCueToMlPlaylist) {
@@ -590,7 +635,7 @@ LRESULT CALLBACK MlSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
     }
 
-    LRESULT ret = CallWindowProcW(g_orig_ml_wndproc, hwnd, msg, wParam, lParam);
+    LRESULT ret = DefSubclassProc(hwnd, msg, wParam, lParam);
 
     if (!g_in_ml_update) {
         if (msg == WM_ML_IPC &&
@@ -611,11 +656,14 @@ LRESULT CALLBACK MlSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 LRESULT CALLBACK UiThreadCallWndProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && lParam) {
         const auto* cwp = reinterpret_cast<const CWPSTRUCT*>(lParam);
-        if (cwp->message == WM_COMMAND && cwp->hwnd != g_hwnd_winamp && cwp->hwnd != g_hwnd_ml) {
+        HWND hwnd_wa = g_hwnd_winamp.load(std::memory_order_acquire);
+        if (cwp->message == WM_COMMAND && cwp->hwnd != hwnd_wa && cwp->hwnd != g_hwnd_ml) {
             UINT cmd = LOWORD(cwp->wParam);
             if (cmd == kCmdImportCueToMlPlaylist || cmd == kCmdAddCueToLocalLibrary) {
-                if (g_hwnd_winamp && IsWindow(g_hwnd_winamp) && !g_cmd_pending.exchange(true)) {
-                    PostMessageW(g_hwnd_winamp, WM_APP_ML_CMD, static_cast<WPARAM>(cmd), 0);
+                if (hwnd_wa && IsWindow(hwnd_wa) && !g_cmd_pending.exchange(true)) {
+                    if (!PostMessageW(hwnd_wa, WM_APP_ML_CMD, static_cast<WPARAM>(cmd), 0)) {
+                        g_cmd_pending.store(false);
+                    }
                 }
             }
         }
@@ -624,23 +672,25 @@ LRESULT CALLBACK UiThreadCallWndProc(int nCode, WPARAM wParam, LPARAM lParam) {
 }
 
 void TryAttachMediaLibrary() {
-    if (!g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) return;
+    HWND hwnd_wa = g_hwnd_winamp.load(std::memory_order_acquire);
+    if (!hwnd_wa || !IsWindow(hwnd_wa)) return;
 
     HWND hwnd_ml = GetMediaLibraryHwnd();
     if (!hwnd_ml || !IsWindow(hwnd_ml)) {
         return;
     }
 
-    if (!g_orig_ml_wndproc) {
-        g_orig_ml_wndproc = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrW(hwnd_ml, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(MlSubclassProc)));
-        DebugLog(L"Subclassed Media Library HWND=0x%p", hwnd_ml);
+    if (!g_ml_subclassed) {
+        if (SetWindowSubclass(hwnd_ml, MlSubclassProc, kMlSubclassId, 0)) {
+            g_ml_subclassed = true;
+            DebugLog(L"Subclassed Media Library HWND=0x%p", hwnd_ml);
+        }
     }
 
     if (!g_menus_installed) {
         // 1. Media Library "Library" button menu (via LibraryGetHmenu)
         if (g_ipc_lib_get_hmenu > 65536) {
-            HMENU hLibMenu = reinterpret_cast<HMENU>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, g_ipc_lib_get_hmenu));
+            HMENU hLibMenu = reinterpret_cast<HMENU>(SendMessageW(hwnd_wa, WM_WA_IPC, 0, g_ipc_lib_get_hmenu));
             if (hLibMenu && IsMenu(hLibMenu)) {
                 HMENU hSub = (GetMenuItemCount(hLibMenu) == 1) ? GetSubMenu(hLibMenu, 0) : nullptr;
                 if (hSub && IsMenu(hSub)) {
@@ -651,17 +701,17 @@ void TryAttachMediaLibrary() {
             }
         }
         // 2. Media Library File menubar (IPC_GET_HMENU param 9)
-        HMENU hMlFile = reinterpret_cast<HMENU>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 9, IPC_GET_HMENU));
+        HMENU hMlFile = reinterpret_cast<HMENU>(SendMessageW(hwnd_wa, WM_WA_IPC, 9, IPC_GET_HMENU));
         if (hMlFile && IsMenu(hMlFile)) {
             AppendMenuItemsToMenu(hMlFile, L"IPC_GET_HMENU(9)");
         }
         // 3. Main Winamp File menu (IPC_GET_HMENU param 1)
-        HMENU hMainFile = reinterpret_cast<HMENU>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 1, IPC_GET_HMENU));
+        HMENU hMainFile = reinterpret_cast<HMENU>(SendMessageW(hwnd_wa, WM_WA_IPC, 1, IPC_GET_HMENU));
         if (hMainFile && IsMenu(hMainFile)) {
             AppendMenuItemsToMenu(hMainFile, L"IPC_GET_HMENU(1)");
         }
         // 4. Playlist Editor File menu (IPC_GET_HMENU param 6)
-        HMENU hPeFile = reinterpret_cast<HMENU>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 6, IPC_GET_HMENU));
+        HMENU hPeFile = reinterpret_cast<HMENU>(SendMessageW(hwnd_wa, WM_WA_IPC, 6, IPC_GET_HMENU));
         if (hPeFile && IsMenu(hPeFile)) {
             AppendMenuItemsToMenu(hPeFile, L"IPC_GET_HMENU(6)");
         }
@@ -669,7 +719,7 @@ void TryAttachMediaLibrary() {
     }
 
     if (!g_ml_plugin_registered) {
-        g_ml_plugin.hwndWinampParent = g_hwnd_winamp;
+        g_ml_plugin.hwndWinampParent = hwnd_wa;
         g_ml_plugin.hwndLibraryParent = hwnd_ml;
         g_ml_plugin.hDllInstance = g_hinst;
         LRESULT res = SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&g_ml_plugin), ML_IPC_ADD_PLUGIN);
@@ -690,13 +740,14 @@ void TryAttachMediaLibrary() {
 }
 
 void ArmMlReconcileTimer(bool with_followups) {
-    if (!g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) return;
+    HWND hwnd_wa = g_hwnd_winamp.load(std::memory_order_acquire);
+    if (!hwnd_wa || !IsWindow(hwnd_wa)) return;
     int want_ticks = with_followups ? 6 : 1;
     if (g_reconcile_ticks_remaining < want_ticks) {
         g_reconcile_ticks_remaining = want_ticks;
     }
     // First pass quickly (400ms); follow-up ticks catch delayed ml_ll commits promptly
-    SetTimer(g_hwnd_winamp, kTimerMlReconcile, 400, nullptr);
+    SetTimer(hwnd_wa, kTimerMlReconcile, 400, nullptr);
 }
 
 bool QueryAllLocalLibraryItems(HWND hwnd_ml, mlQueryStructW& q) {
@@ -719,7 +770,14 @@ bool QueryAllLocalLibraryItems(HWND hwnd_ml, mlQueryStructW& q) {
     q.query = qstr_audio;
     q.max_results = 0;
     qres = SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_RUNQUERYW);
-    return (qres == 1 || (q.results.Items && q.results.Size > 0));
+    bool ok = (qres == 1 || (q.results.Items && q.results.Size > 0));
+    if (!ok && q.results.Items) {
+        SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&q), ML_IPC_DB_FREEQUERYRESULTSW);
+        q.results.Items = nullptr;
+        q.results.Size = 0;
+        q.results.Alloc = 0;
+    }
+    return ok;
 }
 
 void RefreshMediaLibraryViews(HWND hwnd_ml) {
@@ -732,15 +790,16 @@ void RefreshMediaLibraryViews(HWND hwnd_ml) {
 }
 
 bool IsMlAutoAddPlaysEnabled() {
-    if (!g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) return false;
+    HWND hwnd_wa = g_hwnd_winamp.load(std::memory_order_acquire);
+    if (!hwnd_wa || !IsWindow(hwnd_wa)) return false;
     const wchar_t* ml_ini = reinterpret_cast<const wchar_t*>(
-        SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETMLINIFILEW));
+        SendMessageW(hwnd_wa, WM_WA_IPC, 0, IPC_GETMLINIFILEW));
     std::wstring path;
     if (ml_ini && ml_ini[0]) {
         path = ml_ini;
     } else {
         const wchar_t* ini_dir = reinterpret_cast<const wchar_t*>(
-            SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETINIDIRECTORYW));
+            SendMessageW(hwnd_wa, WM_WA_IPC, 0, IPC_GETINIDIRECTORYW));
         if (ini_dir && ini_dir[0]) {
             path = ini_dir;
             if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
@@ -752,13 +811,14 @@ bool IsMlAutoAddPlaysEnabled() {
 }
 
 bool IsCurrentlyPlayingFileNorm(const std::wstring& target_norm) {
-    if (target_norm.empty() || !g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) return false;
-    int st = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_ISPLAYING));
+    HWND hwnd_wa = g_hwnd_winamp.load(std::memory_order_acquire);
+    if (target_norm.empty() || !hwnd_wa || !IsWindow(hwnd_wa)) return false;
+    int st = static_cast<int>(SendMessageW(hwnd_wa, WM_WA_IPC, 0, IPC_ISPLAYING));
     if (st != 1 && st != 3) return false;
-    int pos = static_cast<int>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, IPC_GETLISTPOS));
+    int pos = static_cast<int>(SendMessageW(hwnd_wa, WM_WA_IPC, 0, IPC_GETLISTPOS));
     if (pos < 0) return false;
     const wchar_t* fn = reinterpret_cast<const wchar_t*>(
-        SendMessageW(g_hwnd_winamp, WM_WA_IPC, static_cast<WPARAM>(pos), IPC_GETPLAYLISTFILEW));
+        SendMessageW(hwnd_wa, WM_WA_IPC, static_cast<WPARAM>(pos), IPC_GETPLAYLISTFILEW));
     if (!fn || !fn[0]) return false;
     return NormalizePathForCompare(fn) == target_norm;
 }
@@ -769,23 +829,24 @@ HWND GetMediaLibraryHwnd() {
     if (g_hwnd_ml && IsWindow(g_hwnd_ml)) {
         return g_hwnd_ml;
     }
-    if (!g_hwnd_winamp || !IsWindow(g_hwnd_winamp)) {
+    HWND hwnd_wa = g_hwnd_winamp.load(std::memory_order_acquire);
+    if (!hwnd_wa || !IsWindow(hwnd_wa)) {
         return nullptr;
     }
     if (g_ipc_lib_get_wnd <= 65536) {
-        g_ipc_lib_get_wnd = SendMessageW(g_hwnd_winamp, WM_WA_IPC,
+        g_ipc_lib_get_wnd = SendMessageW(hwnd_wa, WM_WA_IPC,
                                          reinterpret_cast<WPARAM>("LibraryGetWnd"),
                                          IPC_REGISTER_WINAMP_IPCMESSAGE);
     }
     if (g_ipc_lib_get_wnd > 65536) {
-        HWND h = reinterpret_cast<HWND>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 0, g_ipc_lib_get_wnd));
+        HWND h = reinterpret_cast<HWND>(SendMessageW(hwnd_wa, WM_WA_IPC, 0, g_ipc_lib_get_wnd));
         if (h && IsWindow(h)) {
             g_hwnd_ml = h;
             return g_hwnd_ml;
         }
     }
     // WACUP x64 integrates Media Library directly into Winamp.dll and exposes it via IPC_GETWND (wParam=4).
-    HWND h_wacup = reinterpret_cast<HWND>(SendMessageW(g_hwnd_winamp, WM_WA_IPC, 4, IPC_GETWND));
+    HWND h_wacup = reinterpret_cast<HWND>(SendMessageW(hwnd_wa, WM_WA_IPC, 4, IPC_GETWND));
     if (h_wacup && IsWindow(h_wacup)) {
         g_hwnd_ml = h_wacup;
         return g_hwnd_ml;
@@ -794,7 +855,7 @@ HWND GetMediaLibraryHwnd() {
 }
 
 void InitMediaLibraryIntegration(HWND hwnd_winamp, HINSTANCE hinst) {
-    g_hwnd_winamp = hwnd_winamp;
+    g_hwnd_winamp.store(hwnd_winamp, std::memory_order_release);
     g_hinst = hinst;
     if (!hwnd_winamp || !IsWindow(hwnd_winamp)) return;
 
@@ -833,7 +894,7 @@ void FlushPendingAutoImports() {
 }
 
 void PollMediaLibraryReady() {
-    if (!g_menus_installed || !g_orig_ml_wndproc || !g_ml_plugin_registered) {
+    if (!g_menus_installed || !g_ml_subclassed || !g_ml_plugin_registered) {
         TryAttachMediaLibrary();
     }
     FlushPendingAutoImports();
@@ -856,17 +917,19 @@ void QueueAutoImportCueToMediaLibrary(const std::wstring& cue_path) {
 }
 
 void ShutdownMediaLibraryIntegration() {
+    HWND hwnd_wa = g_hwnd_winamp.exchange(nullptr, std::memory_order_acq_rel);
     g_pending_auto_imports.clear();
     g_healed_cue_meta_norms.clear();
     g_healed_cue_art_norms.clear();
-    if (g_hwnd_winamp && IsWindow(g_hwnd_winamp)) {
-        KillTimer(g_hwnd_winamp, kTimerMlReconcile);
+    if (hwnd_wa && IsWindow(hwnd_wa)) {
+        KillTimer(hwnd_wa, kTimerMlReconcile);
     }
     g_reconcile_ticks_remaining = 0;
-    g_reconcile_posted.store(false);
+    g_reconcile_posted.store(false, std::memory_order_release);
+    g_reconcile_followups_requested.store(false, std::memory_order_release);
     g_startup_reconcile_done = false;
     g_in_ml_update = false;
-    g_need_cue_reconcile_followups = false;
+    g_need_cue_reconcile_followups.store(false, std::memory_order_release);
     g_last_played_standalone_norm.clear();
     g_last_played_standalone_raw.clear();
     g_pending_sync_for_norm.clear();
@@ -888,12 +951,11 @@ void ShutdownMediaLibraryIntegration() {
 
     RemoveHookedMenus();
 
-    if (g_hwnd_ml && g_orig_ml_wndproc && IsWindow(g_hwnd_ml)) {
-        SetWindowLongPtrW(g_hwnd_ml, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_orig_ml_wndproc));
+    if (g_ml_subclassed && g_hwnd_ml && IsWindow(g_hwnd_ml)) {
+        RemoveWindowSubclass(g_hwnd_ml, MlSubclassProc, kMlSubclassId);
     }
-    g_orig_ml_wndproc = nullptr;
+    g_ml_subclassed = false;
     g_hwnd_ml = nullptr;
-    g_hwnd_winamp = nullptr;
 }
 
 bool HandleMediaLibraryWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT& out_result) {
@@ -914,8 +976,10 @@ bool HandleMediaLibraryWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     }
 
     if (msg == WM_APP_ML_RECONCILE) {
-        g_reconcile_posted.store(false);
-        ArmMlReconcileTimer(wParam != 0);
+        g_reconcile_posted.store(false, std::memory_order_release);
+        bool with_followups = (wParam != 0) ||
+                              g_reconcile_followups_requested.exchange(false, std::memory_order_acq_rel);
+        ArmMlReconcileTimer(with_followups);
         out_result = 0;
         return true;
     }
@@ -932,13 +996,14 @@ bool HandleMediaLibraryWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 if (comp != nullptr && comp->files.size() == 1) {
                     DebugLog(L"Deferred companion single-file CUE check matched '%ls' (CUE active in playlist) -> enabling ML follow-ups",
                              check_path.c_str());
-                    g_need_cue_reconcile_followups = true;
+                    g_need_cue_reconcile_followups.store(true, std::memory_order_release);
                 }
             }
         }
         ReconcileMediaLibraryCueDuplicates();
         if (g_reconcile_ticks_remaining > 0 &&
-            (!g_pending_sync_for_norm.empty() || !g_pending_played_cue_uri.empty() || g_need_cue_reconcile_followups)) {
+            (!g_pending_sync_for_norm.empty() || !g_pending_played_cue_uri.empty() ||
+             g_need_cue_reconcile_followups.load(std::memory_order_acquire))) {
             // Fast follow-up: 50ms right after fallback add, 500ms while waiting on first missing tick, 1s otherwise.
             UINT delay_ms = 1000;
             if (g_pending_sync_fallback_added && !g_pending_sync_for_norm.empty()) {
@@ -949,7 +1014,7 @@ bool HandleMediaLibraryWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             SetTimer(hwnd, kTimerMlReconcile, delay_ms, nullptr);
         } else {
             g_reconcile_ticks_remaining = 0;
-            g_need_cue_reconcile_followups = false;
+            g_need_cue_reconcile_followups.store(false, std::memory_order_release);
             g_pending_sync_for_norm.clear();
             g_pending_sync_raw_path.clear();
             g_pending_companion_check_path.clear();
@@ -1158,7 +1223,7 @@ bool AddCueTracksToLocalLibrary(const CueSheet& sheet) {
     }
 
 #ifdef _WIN64
-    const bool has_album_art = HasCueAlbumArt(sheet, GetWacupIniDirectoryForArt(g_hwnd_winamp));
+    const bool has_album_art = HasCueAlbumArt(sheet, GetWacupIniDirectoryForArt(g_hwnd_winamp.load(std::memory_order_acquire)));
     g_healed_cue_art_norms.insert(our_cue_norm);
 #endif
 
@@ -1252,7 +1317,7 @@ bool AddCueTracksToLocalLibrary(const CueSheet& sheet) {
 
     if (added > 0 && remove_dup_audio) {
         // Schedule a short follow-up sweep in case ml_ll inserts the linked raw image asynchronously right after
-        g_need_cue_reconcile_followups = true;
+        g_need_cue_reconcile_followups.store(true, std::memory_order_release);
         ScheduleMediaLibraryReconcile(true);
     }
     return added > 0;
@@ -1415,9 +1480,12 @@ void ReconcileMediaLibraryCueDuplicates() {
                                  played_sheet->cue_path.c_str(), present_tracks, played_sheet->tracks.size(),
                                  has_raw_conflict ? 1 : 0, has_stale_metadata ? 1 : 0);
                         AddCueTracksToLocalLibrary(*played_sheet);
+                        g_need_cue_reconcile_followups.store(true, std::memory_order_release);
+                        if (g_reconcile_ticks_remaining < 1) g_reconcile_ticks_remaining = 1;
+                        ScheduleMediaLibraryReconcile(true);
                         return;
                     }
-                    g_need_cue_reconcile_followups = false;
+                    g_need_cue_reconcile_followups.store(false, std::memory_order_release);
                 }
             }
         }
@@ -1452,18 +1520,22 @@ void ReconcileMediaLibraryCueDuplicates() {
                     DebugLog(L"ReconcileMediaLibraryCueDuplicates: auto-healing mojibake metadata for '%ls'",
                              sheet->cue_path.c_str());
                     AddCueTracksToLocalLibrary(*sheet);
+                    g_need_cue_reconcile_followups.store(true, std::memory_order_release);
+                    if (g_reconcile_ticks_remaining < 1) g_reconcile_ticks_remaining = 1;
+                    ScheduleMediaLibraryReconcile(true);
                     return;
                 }
             }
         }
 
         // Ensure the Wasabi album art provider is registered (idempotent if already registered in Init()).
-        InitCueAlbumArtProvider(g_hwnd_winamp, nullptr);
+        HWND hwnd_wa_art = g_hwnd_winamp.load(std::memory_order_acquire);
+        InitCueAlbumArtProvider(hwnd_wa_art, nullptr);
 
 #ifdef _WIN64
         // Backfill hasartwork=1 on existing Local Library CUE records whose artwork is now resolvable.
         if (GetSettings().ml_add_to_local_lib && !active_cue_sheets.empty()) {
-            const std::wstring art_ini_dir = GetWacupIniDirectoryForArt(g_hwnd_winamp);
+            const std::wstring art_ini_dir = GetWacupIniDirectoryForArt(hwnd_wa_art);
             for (const auto& sheet : active_cue_sheets) {
                 std::wstring cnorm = NormalizePathForCompare(sheet->cue_path);
                 if (g_healed_cue_art_norms.count(cnorm) > 0) continue;
@@ -1486,6 +1558,9 @@ void ReconcileMediaLibraryCueDuplicates() {
                     DebugLog(L"ReconcileMediaLibraryCueDuplicates: backfilling hasartwork=1 for '%ls'",
                              sheet->cue_path.c_str());
                     AddCueTracksToLocalLibrary(*sheet);
+                    g_need_cue_reconcile_followups.store(true, std::memory_order_release);
+                    if (g_reconcile_ticks_remaining < 1) g_reconcile_ticks_remaining = 1;
+                    ScheduleMediaLibraryReconcile(true);
                     return;
                 }
             }
@@ -1693,7 +1768,8 @@ void ReconcileMediaLibraryCueDuplicates() {
                 // invoke ML_IPC_DB_ADDORUPDATEFILEW once so Local Library and Playlist Editor stay in sync.
                 ++g_pending_sync_missing_ticks;
                 if (g_pending_sync_missing_ticks >= 2 && !g_pending_sync_fallback_added &&
-                    !g_need_cue_reconcile_followups && !g_pending_sync_raw_path.empty() &&
+                    !g_need_cue_reconcile_followups.load(std::memory_order_acquire) &&
+                    !g_pending_sync_raw_path.empty() &&
                     FileExistsW(g_pending_sync_raw_path) &&
                     IsCurrentlyPlayingFileNorm(g_pending_sync_for_norm) &&
                     IsMlAutoAddPlaysEnabled()) {
@@ -1730,12 +1806,17 @@ void ReconcileMediaLibraryCueDuplicates() {
 }
 
 void ScheduleMediaLibraryReconcile(bool delayed_followups) {
-    HWND hwnd = g_hwnd_winamp;
+    HWND hwnd = g_hwnd_winamp.load(std::memory_order_acquire);
     if (!hwnd || !IsWindow(hwnd)) {
         return;
     }
-    if (!g_reconcile_posted.exchange(true)) {
-        PostMessageW(hwnd, WM_APP_ML_RECONCILE, delayed_followups ? 1 : 0, 0);
+    if (delayed_followups) {
+        g_reconcile_followups_requested.store(true, std::memory_order_release);
+    }
+    if (!g_reconcile_posted.exchange(true, std::memory_order_acq_rel)) {
+        if (!PostMessageW(hwnd, WM_APP_ML_RECONCILE, delayed_followups ? 1 : 0, 0)) {
+            g_reconcile_posted.store(false, std::memory_order_release);
+        }
     }
 }
 
@@ -1756,7 +1837,7 @@ void NotifyMediaLibraryCuePlayed(const wchar_t* cue_uri) {
     }
     if (IsVirtualCueUri(cue_uri) && GetSettings().ml_add_to_local_lib) {
         g_pending_played_cue_uri = cue_uri;
-        g_need_cue_reconcile_followups = true;
+        g_need_cue_reconcile_followups.store(true, std::memory_order_release);
         ScheduleMediaLibraryReconcile(true);
     }
 }
@@ -1773,7 +1854,7 @@ void NotifyMediaLibraryFilePlayed(const wchar_t* fn) {
 
     // Keep IPC_PLAYING_FILEW completely free of filesystem I/O so we never contend with WACUP's
     // background title-reader / ml_history / ml_local track-switch window; defer checks to timer.
-    g_need_cue_reconcile_followups = false;
+    g_need_cue_reconcile_followups.store(false, std::memory_order_release);
     g_pending_sync_missing_ticks = 0;
     g_pending_sync_fallback_added = false;
     bool should_schedule = false;
@@ -1800,7 +1881,7 @@ void NotifyMediaLibraryBareCueQueried(const wchar_t* cue_path) {
         return;
     }
     if (GetSettings().auto_expand || GetSettings().remove_dup_audio) {
-        g_need_cue_reconcile_followups = true;
+        g_need_cue_reconcile_followups.store(true, std::memory_order_release);
         ScheduleMediaLibraryReconcile(true);
     }
 }
@@ -1826,12 +1907,15 @@ bool ImportCuePlaylistToMediaLibrary(const std::wstring& cue_path,
 
     PlaylistMatchResult match = ResolveMediaLibraryPlaylistAction(hwnd_ml, *sheet);
     if (!match.replace_m3u8_path.empty()) {
+        bool pl_ok = false;
         if (match.exact_same_cue && skip_if_duplicate && !LooksLikeLegacyMojibake(match.name)) {
             DebugLog(L"ImportCuePlaylistToMediaLibrary: playlist '%ls' for this .cue already exists, skipping",
                      match.name.c_str());
+            pl_ok = true;
         } else {
             int total_sec = 0;
             if (WriteM3u8ToPath(match.replace_m3u8_path, *sheet, GetSettings().stop_at_pregap, total_sec)) {
+                pl_ok = true;
                 DebugLog(L"ImportCuePlaylistToMediaLibrary: replaced playlist '%ls' (%ls) in place (tracks=%zu, sec=%d)",
                          match.name.c_str(), match.replace_m3u8_path.c_str(), sheet->tracks.size(), total_sec);
                 HWND cur_view = GetWindow(hwnd_ml, GW_CHILD);
@@ -1844,13 +1928,14 @@ bool ImportCuePlaylistToMediaLibrary(const std::wstring& cue_path,
                          match.replace_m3u8_path.c_str());
             }
         }
+        bool db_ok = false;
         if (also_add_to_local_library) {
-            AddCueTracksToLocalLibrary(*sheet);
+            db_ok = AddCueTracksToLocalLibrary(*sheet);
         }
-        if (show_and_switch) {
+        if ((pl_ok || db_ok) && show_and_switch) {
             SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_ENSURE_VISIBLE);
         }
-        return true;
+        return pl_ok || db_ok;
     }
 
     std::wstring temp_m3u8;
@@ -1875,29 +1960,33 @@ bool ImportCuePlaylistToMediaLibrary(const std::wstring& cue_path,
     // Delete temporary import file (ml_playlists made a managed copy due to PL_FLAGS_IMPORT)
     DeleteFileW(temp_m3u8.c_str());
 
+    const bool pl_ok = (res > 0);
+    bool db_ok = false;
     if (also_add_to_local_library) {
-        AddCueTracksToLocalLibrary(*sheet);
+        db_ok = AddCueTracksToLocalLibrary(*sheet);
     }
 
-    if (show_and_switch) {
+    if ((pl_ok || db_ok) && show_and_switch) {
         SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_ENSURE_VISIBLE);
     }
 
-    return true;
+    return pl_ok || db_ok;
 }
 
-void PromptImportCuePlaylistToMediaLibrary(HWND hwnd_parent, bool import_playlist, bool db_only) {
+void PromptImportCuePlaylistToMediaLibrary(HWND hwnd_parent, bool import_playlist, bool db_only,
+                                           int add_to_local_lib_override) {
     std::vector<wchar_t> buf(32768, 0);
+    HWND hwnd_owner = hwnd_parent ? hwnd_parent : g_hwnd_winamp.load(std::memory_order_acquire);
 
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd_parent ? hwnd_parent : g_hwnd_winamp;
+    ofn.hwndOwner = hwnd_owner;
     ofn.lpstrFilter = L"CUE Sheet Files (*.cue)\0*.cue\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = static_cast<DWORD>(buf.size());
     ofn.lpstrTitle = db_only ? L"Add CUE Sheet Tracks to Local Library"
                              : L"Import CUE Sheet Playlist to Media Library";
-    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_HIDEREADONLY;
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
 
     if (!GetOpenFileNameW(&ofn)) {
         return;
@@ -1923,6 +2012,9 @@ void PromptImportCuePlaylistToMediaLibrary(HWND hwnd_parent, bool import_playlis
         }
     }
 
+    const bool also_add_to_db =
+        (add_to_local_lib_override >= 0) ? (add_to_local_lib_override != 0) : GetSettings().ml_add_to_local_lib;
+
     int ok_count = 0;
     for (size_t i = 0; i < files.size(); ++i) {
         bool is_last = (i + 1 == files.size());
@@ -1932,14 +2024,14 @@ void PromptImportCuePlaylistToMediaLibrary(HWND hwnd_parent, bool import_playlis
                 ++ok_count;
             }
         } else if (import_playlist) {
-            if (ImportCuePlaylistToMediaLibrary(files[i], GetSettings().ml_add_to_local_lib, is_last, false)) {
+            if (ImportCuePlaylistToMediaLibrary(files[i], also_add_to_db, is_last, false)) {
                 ++ok_count;
             }
         }
     }
 
     if (ok_count == 0) {
-        MessageBoxW(hwnd_parent ? hwnd_parent : g_hwnd_winamp,
+        MessageBoxW(hwnd_owner,
                     L"Could not import the selected CUE file(s) into Media Library.\r\n"
                     L"Make sure Media Library (ml_playlists / ml_ll) is loaded and the CUE file is valid.",
                     L"CUE Sheet Import", MB_OK | MB_ICONWARNING);

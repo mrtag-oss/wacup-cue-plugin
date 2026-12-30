@@ -34,28 +34,24 @@ enum class HandleKind : uint32_t {
 };
 
 std::mutex g_log_mutex;
-bool g_log_checked = false;
+std::once_flag g_log_once;
 std::wstring g_log_path;
-
-bool g_log_enabled = false;
+std::atomic<bool> g_log_enabled{false};
 
 void InitLogPath() {
-    if (g_log_checked) return;
-    g_log_checked = true;
-    wchar_t buf[MAX_PATH] = {};
-    DWORD n = GetEnvironmentVariableW(L"WACUP_NDE_LOG", buf, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
-        g_log_path.assign(buf, n);
-        g_log_enabled = true;
-    }
+    std::call_once(g_log_once, []() {
+        wchar_t buf[MAX_PATH] = {};
+        DWORD n = GetEnvironmentVariableW(L"WACUP_NDE_LOG", buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            g_log_path.assign(buf, n);
+            g_log_enabled.store(true, std::memory_order_release);
+        }
+    });
 }
 
 inline bool IsNdeLogEnabled() {
-    if (!g_log_checked) {
-        std::lock_guard<std::mutex> lock(g_log_mutex);
-        InitLogPath();
-    }
-    return g_log_enabled;
+    InitLogPath();
+    return g_log_enabled.load(std::memory_order_acquire);
 }
 
 bool EqualsNoCaseW(const std::wstring& a, const std::wstring& b) {
@@ -172,6 +168,7 @@ std::shared_ptr<PathTracker> GetOrCreatePathTracker(const std::wstring& path_key
     if (!sp) {
         sp = std::make_shared<PathTracker>();
     }
+    sp->open_count.fetch_add(1, std::memory_order_acq_rel);
     return sp;
 }
 
@@ -281,9 +278,10 @@ struct MemTextIndex {
 } // namespace
 
 void NdeDebugLog(const wchar_t* fmt, ...) {
-    std::lock_guard<std::mutex> lock(g_log_mutex);
     InitLogPath();
-    if (g_log_path.empty() || !fmt) return;
+    if (!g_log_enabled.load(std::memory_order_acquire) || !fmt) return;
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_log_path.empty()) return;
 
     wchar_t msg[1024] = {};
     va_list ap;
@@ -329,6 +327,7 @@ struct NdeColumnField {
           name_nde(NDE_String_WcsDup(cname.c_str())) {}
 
     ~NdeColumnField() {
+        kind = static_cast<HandleKind>(0);
         if (name_nde) {
             NDE_String_Release(name_nde);
             name_nde = nullptr;
@@ -346,6 +345,7 @@ struct NdeField {
 
     NdeField(uint8_t fid, uint8_t ftype) : id(fid), type(ftype) {}
     ~NdeField() {
+        kind = static_cast<HandleKind>(0);
         if (str_val) {
             NDE_String_Release(str_val);
             str_val = nullptr;
@@ -383,11 +383,14 @@ struct NdeTable {
     std::wstring path_key;
     std::shared_ptr<PathTracker> path_tracker;
     uint64_t mem_index_gen = 0;
+    uint64_t last_count_gen = 0;
     std::unordered_map<uint8_t, MemTextIndex> mem_text_indexes;
     std::wstring lookup_key_scratch;
 
     std::unique_ptr<NdeScanner> default_scanner;
     std::vector<NdeScanner*> attached_scanners;
+
+    ~NdeTable();
 
     bool ExecSql(const std::string& sql) {
         if (!db) return false;
@@ -462,9 +465,14 @@ struct NdeTable {
 
     void NoteLocalMutation() {
         if (path_tracker) {
-            uint64_t next_gen = path_tracker->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+            uint64_t prev_gen = path_tracker->generation.fetch_add(1, std::memory_order_acq_rel);
             if (path_tracker->open_count.load(std::memory_order_acquire) == 1) {
-                mem_index_gen = next_gen;
+                if (prev_gen == mem_index_gen) {
+                    mem_index_gen = prev_gen + 1;
+                }
+                if (prev_gen == last_count_gen) {
+                    last_count_gen = prev_gen + 1;
+                }
             }
         }
     }
@@ -501,13 +509,24 @@ struct NdeTable {
         }
     }
 
-    void CommitTxIfActive() {
-        if (!db || !in_tx) return;
+    bool CommitTxIfActive() {
+        if (!db || !in_tx) return true;
+        bool had_writes = (dirty_writes > 0);
         if (!ExecSql("COMMIT;")) {
             ExecSql("ROLLBACK;");
+            in_tx = false;
+            dirty_writes = 0;
+            mem_index_gen = 0;
+            last_count_gen = 0;
+            RefreshRecordCount();
+            return false;
         }
         in_tx = false;
         dirty_writes = 0;
+        if (had_writes) {
+            NoteLocalMutation();
+        }
+        return true;
     }
 
     void RebuildColDefsCache() {
@@ -593,43 +612,88 @@ struct NdeTable {
         ExecSql(sql);
     }
 
+    void ResyncPersistedColsFromSqlite() {
+        if (!db) return;
+        persisted_cols.clear();
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db, "PRAGMA table_info(nde_records);", -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const char* cname = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+                if (cname && cname[0] == 'c' && cname[1] == '_') {
+                    int cid = std::atoi(cname + 2);
+                    if (cid >= 0 && cid <= 255) {
+                        persisted_cols.insert(static_cast<uint8_t>(cid));
+                    }
+                }
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
     void PersistPendingColumns() {
         if (!db || !schema_dirty) return;
         CommitTxIfActive();
         FinalizeCachedStatements();
 
         BeginTxIfNeeded();
+        bool any_alter_failed = false;
+        bool meta_ok = false;
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO nde_columns (id, name, type) VALUES (?, ?, ?);", -1, &st, nullptr) == SQLITE_OK) {
+            meta_ok = true;
             for (const auto& c : columns) {
                 sqlite3_reset(st);
                 sqlite3_bind_int(st, 1, c->id);
                 sqlite3_bind_text(st, 2, c->name_utf8.c_str(), static_cast<int>(c->name_utf8.size()), SQLITE_TRANSIENT);
                 sqlite3_bind_int(st, 3, c->data_type);
-                sqlite3_step(st);
+                if (sqlite3_step(st) != SQLITE_DONE) {
+                    meta_ok = false;
+                }
 
                 if (persisted_cols.count(c->id) == 0) {
                     std::string alter = "ALTER TABLE nde_records ADD COLUMN " + c->sql_col +
                                         (IsTextFieldType(c->data_type) ? " TEXT;" : " INTEGER;");
                     if (ExecSql(alter)) {
                         persisted_cols.insert(c->id);
+                    } else {
+                        any_alter_failed = true;
                     }
                 }
             }
             sqlite3_finalize(st);
         }
+        if (any_alter_failed) {
+            ResyncPersistedColsFromSqlite();
+        }
         RefreshReadableView();
-        CommitTxIfActive();
-        schema_dirty = false;
+        if (!CommitTxIfActive()) {
+            meta_ok = false;
+            ResyncPersistedColsFromSqlite();
+        }
         RebuildColDefsCache();
+        bool all_persisted = meta_ok;
+        for (const auto& cd : col_defs_cache) {
+            if (persisted_cols.count(cd.id) == 0) {
+                all_persisted = false;
+                break;
+            }
+        }
+        schema_dirty = !all_persisted;
     }
 
     void RefreshRecordCount() {
-        if (!db) { record_count = 0; return; }
+        if (!db) {
+            record_count = 0;
+            last_count_gen = 0;
+            return;
+        }
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM nde_records;", -1, &st, nullptr) == SQLITE_OK) {
             if (sqlite3_step(st) == SQLITE_ROW) {
                 record_count = sqlite3_column_int64(st, 0);
+                if (path_tracker) {
+                    last_count_gen = path_tracker->generation.load(std::memory_order_acquire);
+                }
             }
             sqlite3_finalize(st);
         }
@@ -658,6 +722,7 @@ struct NdeScanner {
 
     std::wstring query_str;
     CompiledQuery compiled_query;
+    bool has_valid_query = false;
     bool query_bad = false;
 
     std::vector<int64_t> rowids;
@@ -673,6 +738,11 @@ struct NdeScanner {
 
     explicit NdeScanner(NdeTable* tbl, bool keep_filters = false)
         : table(tbl), keep_filters_mode(keep_filters) {}
+
+    ~NdeScanner() {
+        ClearRecord();
+        kind = static_cast<HandleKind>(0);
+    }
 
     void ClearRecord() {
         fields.clear();
@@ -762,14 +832,31 @@ struct NdeScanner {
         return true;
     }
 
-    bool LoadCurrentCursorRow() {
-        if (cursor_idx < 0 || cursor_idx >= static_cast<int64_t>(rowids.size())) {
-            eof = true;
-            ClearRecord();
-            return false;
+    bool LoadCurrentOrAdvanceForward() {
+        while (cursor_idx >= 0 && cursor_idx < static_cast<int64_t>(rowids.size())) {
+            if (LoadRowByRid(rowids[static_cast<size_t>(cursor_idx)])) {
+                eof = false;
+                return true;
+            }
+            ++cursor_idx;
         }
-        eof = false;
-        return LoadRowByRid(rowids[static_cast<size_t>(cursor_idx)]);
+        eof = true;
+        ClearRecord();
+        return false;
+    }
+
+    bool LoadCurrentOrAdvanceBackward() {
+        while (cursor_idx >= 0 && cursor_idx < static_cast<int64_t>(rowids.size())) {
+            if (LoadRowByRid(rowids[static_cast<size_t>(cursor_idx)])) {
+                eof = false;
+                return true;
+            }
+            --cursor_idx;
+        }
+        cursor_idx = -1;
+        eof = true;
+        ClearRecord();
+        return false;
     }
 
     void RunFirst(int* killswitch) {
@@ -824,11 +911,13 @@ struct NdeScanner {
             return;
         }
         cursor_idx = 0;
-        LoadCurrentCursorRow();
+        LoadCurrentOrAdvanceForward();
     }
 
     int LocateValue(uint8_t col_id, int from, bool is_string, const wchar_t* str_val, int int_val, int* ns) {
-        if (ns) *ns = 0;
+        if (IsValidPointer(ns)) *ns = 0;
+        else ns = nullptr;
+        if (is_string && !IsValidPointer(str_val)) str_val = nullptr;
         if (!table || !table->db) return 0;
         if (table->schema_dirty) table->PersistPendingColumns();
 
@@ -925,11 +1014,22 @@ struct NdeScanner {
         rowids.push_back(found_rid);
         cursor_idx = 0;
         eof = false;
-        LoadRowByRid(found_rid);
+        if (!LoadRowByRid(found_rid)) {
+            rowids.clear();
+            cursor_idx = 0;
+            eof = true;
+            if (ns) *ns = 0;
+            return 0;
+        }
         if (ns) *ns = static_cast<int>(found_rid);
         return 1;
     }
 };
+
+NdeTable::~NdeTable() {
+    Close();
+    kind = static_cast<HandleKind>(0);
+}
 
 void NdeTable::Close() {
     // 1. Flush any pending writes before detaching from PathTracker (lock order: never hold mtx while locking tracker_mtx)
@@ -973,6 +1073,8 @@ void NdeTable::Close() {
     persisted_cols.clear();
     indexed_cols.clear();
     mem_text_indexes.clear();
+    mem_index_gen = 0;
+    last_count_gen = 0;
     record_count = 0;
 }
 
@@ -980,6 +1082,10 @@ struct NdeDatabase {
     HandleKind kind = HandleKind::Database;
     std::mutex mtx;
     std::vector<NdeTable*> open_tables;
+
+    ~NdeDatabase() {
+        kind = static_cast<HandleKind>(0);
+    }
 };
 
 namespace {
@@ -1149,41 +1255,59 @@ nde_table_t __cdecl NDE_Database_OpenTable(nde_database_t db_ptr,
     std::wstring dat_path(filename);
     std::wstring idx_path = (IsValidPointer(indexname) && indexname[0] != L'\0') ? std::wstring(indexname) : L"";
 
-    DWORD attrs = GetFileAttributesW(dat_path.c_str());
-    bool file_exists = (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY));
-    if (!file_exists) {
-        if (create == 0) {
-            NdeDebugLog(L"NDE_Database_OpenTable('%ls', create=0) -> not found", dat_path.c_str());
-            return nullptr;
+    std::wstring path_key = CanonicalPathKey(dat_path);
+    auto tracker = GetOrCreatePathTracker(path_key);
+    auto release_tracker = [&]() {
+        if (tracker) {
+            tracker->open_count.fetch_sub(1, std::memory_order_acq_rel);
+            PrunePathTrackerIfEmpty(path_key, tracker);
+            tracker.reset();
         }
-        EnsureParentDirectoryExists(dat_path);
-    } else if (IsLegacyNdeTableFile(dat_path)) {
-        // Auto-migrate existing legacy NDE v1/v2 database into SQLite seamlessly!
-        std::wstring mig_idx = idx_path;
-        if (mig_idx.empty() && dat_path.size() > 4 &&
-            _wcsicmp(dat_path.c_str() + dat_path.size() - 4, L".dat") == 0) {
-            mig_idx = dat_path.substr(0, dat_path.size() - 4) + L".idx";
+    };
+
+    bool file_exists = false;
+    bool preopen_ok = true;
+    {
+        // Serialize legacy NDE detection/migration and sibling transaction flushes per database path.
+        std::lock_guard<std::mutex> tlock(tracker->tracker_mtx);
+        DWORD attrs = GetFileAttributesW(dat_path.c_str());
+        file_exists = (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY));
+        if (!file_exists) {
+            if (create == 0) {
+                NdeDebugLog(L"NDE_Database_OpenTable('%ls', create=0) -> not found", dat_path.c_str());
+                preopen_ok = false;
+            } else {
+                EnsureParentDirectoryExists(dat_path);
+            }
+        } else if (IsLegacyNdeTableFile(dat_path)) {
+            // Auto-migrate existing legacy NDE v1/v2 database into SQLite seamlessly!
+            std::wstring mig_idx = idx_path;
+            if (mig_idx.empty() && dat_path.size() > 4 &&
+                _wcsicmp(dat_path.c_str() + dat_path.size() - 4, L".dat") == 0) {
+                mig_idx = dat_path.substr(0, dat_path.size() - 4) + L".idx";
+            }
+            NdeDebugLog(L"NDE_Database_OpenTable: detected legacy NDE file '%ls', migrating to SQLite...", dat_path.c_str());
+            if (!MigrateLegacyNdeToSqlite(dat_path, mig_idx)) {
+                NdeDebugLog(L"NDE_Database_OpenTable: legacy migration failed for '%ls'", dat_path.c_str());
+                preopen_ok = false;
+            }
         }
-        NdeDebugLog(L"NDE_Database_OpenTable: detected legacy NDE file '%ls', migrating to SQLite...", dat_path.c_str());
-        if (!MigrateLegacyNdeToSqlite(dat_path, mig_idx)) {
-            NdeDebugLog(L"NDE_Database_OpenTable: legacy migration failed for '%ls'", dat_path.c_str());
-            return nullptr;
+
+        if (preopen_ok) {
+            // Flush any open batched write transaction on sibling handles BEFORE opening this handle,
+            // so concurrent handles immediately see prior Posts without requiring explicit NDE_Table_Sync.
+            for (NdeTable* sibling : tracker->active_tables) {
+                if (sibling) {
+                    std::lock_guard<std::recursive_mutex> slock(sibling->mtx);
+                    sibling->CommitTxIfActive();
+                }
+            }
         }
     }
 
-    std::wstring path_key = CanonicalPathKey(dat_path);
-    auto tracker = GetOrCreatePathTracker(path_key);
-    {
-        // Flush any open batched write transaction on sibling handles BEFORE opening this handle,
-        // so concurrent handles immediately see prior Posts without requiring explicit NDE_Table_Sync.
-        std::lock_guard<std::mutex> tlock(tracker->tracker_mtx);
-        tracker->open_count.fetch_add(1, std::memory_order_acq_rel);
-        for (NdeTable* sibling : tracker->active_tables) {
-            if (sibling) {
-                std::lock_guard<std::recursive_mutex> slock(sibling->mtx);
-                sibling->CommitTxIfActive();
-            }
-        }
+    if (!preopen_ok) {
+        release_tracker();
+        return nullptr;
     }
 
     sqlite3* sqldb = nullptr;
@@ -1196,8 +1320,7 @@ nde_table_t __cdecl NDE_Database_OpenTable(nde_database_t db_ptr,
     if (rc != SQLITE_OK || !sqldb) {
         NdeDebugLog(L"NDE_Database_OpenTable: sqlite3_open_v2('%ls') failed rc=%d", dat_path.c_str(), rc);
         if (sqldb) sqlite3_close(sqldb);
-        tracker->open_count.fetch_sub(1, std::memory_order_acq_rel);
-        PrunePathTrackerIfEmpty(path_key, tracker);
+        release_tracker();
         return nullptr;
     }
 
@@ -1207,8 +1330,7 @@ nde_table_t __cdecl NDE_Database_OpenTable(nde_database_t db_ptr,
     auto* tbl = new (std::nothrow) NdeTable();
     if (!tbl) {
         sqlite3_close(sqldb);
-        tracker->open_count.fetch_sub(1, std::memory_order_acq_rel);
-        PrunePathTrackerIfEmpty(path_key, tracker);
+        release_tracker();
         return nullptr;
     }
     tbl->db = sqldb;
@@ -1401,6 +1523,7 @@ nde_column_t __cdecl NDE_Table_GetColumnByNameW(nde_table_t table_ptr, const wch
 void __cdecl NDE_Table_Sync(nde_table_t table_ptr) {
     NdeTable* tbl = AsTable(table_ptr);
     if (!tbl) return;
+    std::lock_guard<std::recursive_mutex> lock(tbl->mtx);
     if (IsNdeLogEnabled()) {
         NdeDebugLog(L"NDE_Table_Sync('%ls', in_tx=%d, dirty=%d)", tbl->dat_path.c_str(), tbl->in_tx ? 1 : 0, tbl->dirty_writes);
     }
@@ -1425,9 +1548,9 @@ void __cdecl NDE_Database_CompactEx(nde_database_t db_ptr,
     report(0);
     if (tbl->db) {
         if (IsNdeLogEnabled()) {
-        NdeDebugLog(L"NDE_Table_Sync('%ls', in_tx=%d, dirty=%d)", tbl->dat_path.c_str(), tbl->in_tx ? 1 : 0, tbl->dirty_writes);
-    }
-    tbl->Sync(true);
+            NdeDebugLog(L"NDE_Database_CompactEx('%ls', in_tx=%d, dirty=%d)", tbl->dat_path.c_str(), tbl->in_tx ? 1 : 0, tbl->dirty_writes);
+        }
+        tbl->Sync(true);
         tbl->FinalizeCachedStatements();
         report(25);
         tbl->ExecSql("VACUUM;");
@@ -1457,6 +1580,12 @@ int __cdecl NDE_Table_GetRecordsCount(void* table_or_scanner) {
     }
     if (!tbl) return 0;
     std::lock_guard<std::recursive_mutex> lock(tbl->mtx);
+    if (tbl->path_tracker) {
+        uint64_t cur_gen = tbl->path_tracker->generation.load(std::memory_order_acquire);
+        if (cur_gen != tbl->last_count_gen) {
+            tbl->RefreshRecordCount();
+        }
+    }
     return static_cast<int>(tbl->record_count);
 }
 
@@ -1524,27 +1653,29 @@ void __cdecl NDE_Scanner_First(nde_scanner_t s_ptr, int* killswitch) {
 // @125
 int __cdecl NDE_Scanner_Next(nde_scanner_t s_ptr, int* killswitch) {
     NdeScanner* sc = ResolveScanner(s_ptr);
-    if (!sc || !sc->table || sc->query_bad) return 0;
+    if (!sc || !sc->table) return 0;
     if (killswitch && *killswitch != 0) return 0;
 
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    if (sc->query_bad) return 0;
     ++sc->cursor_idx;
     if (sc->cursor_idx < 0 || sc->cursor_idx >= static_cast<int64_t>(sc->rowids.size())) {
         sc->eof = true;
         sc->ClearRecord();
         return 1;
     }
-    sc->LoadCurrentCursorRow();
+    sc->LoadCurrentOrAdvanceForward();
     return 1;
 }
 
 // @170
 int __cdecl NDE_Scanner_Previous(nde_scanner_t s_ptr, int* killswitch) {
     NdeScanner* sc = ResolveScanner(s_ptr);
-    if (!sc || !sc->table || sc->query_bad) return 0;
+    if (!sc || !sc->table) return 0;
     if (killswitch && *killswitch != 0) return 0;
 
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    if (sc->query_bad) return 0;
     --sc->cursor_idx;
     if (sc->cursor_idx < 0) {
         sc->cursor_idx = -1;
@@ -1557,14 +1688,16 @@ int __cdecl NDE_Scanner_Previous(nde_scanner_t s_ptr, int* killswitch) {
         sc->ClearRecord();
         return 1;
     }
-    sc->LoadCurrentCursorRow();
+    sc->LoadCurrentOrAdvanceBackward();
     return 1;
 }
 
 // @108
 int __cdecl NDE_Scanner_EOF(nde_scanner_t s_ptr) {
     NdeScanner* sc = ResolveScanner(s_ptr);
-    if (!sc || !sc->table || sc->query_bad) return 1;
+    if (!sc || !sc->table) return 1;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    if (sc->query_bad) return 1;
     if (sc->is_new) return 0;
     return (sc->eof || sc->cursor_idx < 0 ||
             sc->cursor_idx >= static_cast<int64_t>(sc->rowids.size())) ? 1 : 0;
@@ -1786,29 +1919,38 @@ void __cdecl NDE_Scanner_DeleteAndPost(nde_scanner_t s_ptr, unsigned char no_pre
     NDE_Scanner_Post(sc);
     if (no_prev == 0) {
         NDE_Scanner_Previous(sc, nullptr);
+    } else if (!sc->eof) {
+        sc->LoadCurrentOrAdvanceForward();
     }
 }
 
 // @127
 int __cdecl NDE_Scanner_Query(nde_scanner_t s_ptr, const wchar_t* query) {
     NdeScanner* sc = ResolveScanner(s_ptr);
-    if (!sc || !sc->table || !query) return 0;
+    if (!sc || !sc->table || !IsValidPointer(query)) return 0;
 
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
-    sc->query_str = query;
     CompiledQuery cq;
     bool ok = CompileNdeQueryToSql(query, sc->table->col_defs_cache, cq);
     if (ok) {
+        sc->query_str = query;
         sc->compiled_query = std::move(cq);
+        sc->has_valid_query = true;
         sc->query_bad = false;
         return 1;
     }
-    if (!sc->keep_filters_mode) {
+    if (sc->keep_filters_mode && sc->has_valid_query && !sc->query_bad) {
+        sc->eof = true;
+        sc->ClearRecord();
+    } else {
+        sc->query_str = query;
         sc->compiled_query = CompiledQuery{};
+        sc->compiled_query.valid = false;
+        sc->has_valid_query = false;
+        sc->query_bad = true;
+        sc->eof = true;
+        sc->ClearRecord();
     }
-    sc->query_bad = true;
-    sc->eof = true;
-    sc->ClearRecord();
     NdeDebugLog(L"NDE_Scanner_Query parse failed: '%ls'", query);
     return 0;
 }
@@ -1923,16 +2065,19 @@ unsigned char __cdecl NDE_Field_GetType(nde_field_t f_ptr) {
 // @111
 nde_field_t __cdecl NDE_Scanner_GetFieldByID(nde_scanner_t s_ptr, unsigned char id) {
     NdeScanner* sc = ResolveScanner(s_ptr);
-    if (!sc || !sc->has_record) return nullptr;
+    if (!sc || !sc->table) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    if (!sc->has_record) return nullptr;
     return sc->FindField(id);
 }
 
 // @122
 nde_field_t __cdecl NDE_Scanner_NewFieldByID(nde_scanner_t s_ptr, unsigned char id) {
     NdeScanner* sc = ResolveScanner(s_ptr);
-    if (!sc || !sc->table || !sc->has_record) return nullptr;
+    if (!sc || !sc->table) return nullptr;
 
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    if (!sc->has_record) return nullptr;
     if (NdeField* existing = sc->FindField(id)) {
         return existing;
     }
@@ -1951,7 +2096,8 @@ nde_field_t __cdecl NDE_Scanner_NewFieldByID(nde_scanner_t s_ptr, unsigned char 
 void __cdecl NDE_Scanner_DeleteField(nde_scanner_t s_ptr, nde_field_t f_ptr) {
     NdeScanner* sc = ResolveScanner(s_ptr);
     NdeField* f = AsField(f_ptr);
-    if (!sc || !f) return;
+    if (!sc || !sc->table || !f) return;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
     if (IsNdeLogEnabled()) {
         NdeDebugLog(L"DeleteField(rid=%lld, id=%u)", static_cast<long long>(sc->current_rid), static_cast<unsigned>(f->id));
     }
@@ -1966,7 +2112,8 @@ void __cdecl NDE_Scanner_DeleteField(nde_scanner_t s_ptr, nde_field_t f_ptr) {
 // @169
 void __cdecl NDE_Scanner_DeleteFieldByID(nde_scanner_t s_ptr, unsigned char id) {
     NdeScanner* sc = ResolveScanner(s_ptr);
-    if (!sc) return;
+    if (!sc || !sc->table) return;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
     if (IsNdeLogEnabled()) {
         NdeDebugLog(L"DeleteFieldByID(rid=%lld, id=%u)", static_cast<long long>(sc->current_rid), static_cast<unsigned>(id));
     }
@@ -1981,10 +2128,21 @@ void __cdecl NDE_Scanner_DeleteFieldByID(nde_scanner_t s_ptr, unsigned char id) 
 // @130
 void __cdecl NDE_Scanner_WalkFields(nde_scanner_t s_ptr, NDE_WalkFieldsCb cb, void* user_data) {
     NdeScanner* sc = ResolveScanner(s_ptr);
-    if (!sc || !cb || !sc->has_record) return;
-    // Iterate by index snapshot in case callback inspects fields
-    for (size_t i = 0; i < sc->fields.size(); ++i) {
-        cb(sc->fields[i].get(), user_data);
+    if (!sc || !sc->table || !cb) return;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    if (!sc->has_record) return;
+    // Snapshot field IDs so callback deletions (of current or later fields) never cause UAF or skip fields
+    std::vector<uint8_t> field_ids;
+    field_ids.reserve(sc->fields.size());
+    for (const auto& f : sc->fields) {
+        field_ids.push_back(f->id);
+    }
+    for (uint8_t fid : field_ids) {
+        if (!sc->has_record) break;
+        NdeField* f = sc->FindField(fid);
+        if (f) {
+            cb(f, user_data);
+        }
     }
 }
 
@@ -2058,65 +2216,95 @@ void __cdecl NDE_Int64Field_SetValue(nde_field_t f_ptr, int64_t val) {
 
 // @163
 void __cdecl NDE_Scanner_NewStringFieldByID(nde_scanner_t s_ptr, unsigned char id, const wchar_t* val) {
-    nde_field_t f = NDE_Scanner_NewFieldByID(s_ptr, id);
+    NdeScanner* sc = ResolveScanner(s_ptr);
+    if (!sc || !sc->table) return;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    nde_field_t f = NDE_Scanner_NewFieldByID(sc, id);
     if (f) NDE_StringField_SetString(f, val);
 }
 
 // @164
 void __cdecl NDE_Scanner_NewIntFieldByID(nde_scanner_t s_ptr, unsigned char id, int val) {
-    nde_field_t f = NDE_Scanner_NewFieldByID(s_ptr, id);
+    NdeScanner* sc = ResolveScanner(s_ptr);
+    if (!sc || !sc->table) return;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    nde_field_t f = NDE_Scanner_NewFieldByID(sc, id);
     if (f) NDE_IntegerField_SetValue(f, val);
 }
 
 // @165
 void __cdecl NDE_Scanner_NewInt64FieldByID(nde_scanner_t s_ptr, unsigned char id, int64_t val) {
-    nde_field_t f = NDE_Scanner_NewFieldByID(s_ptr, id);
+    NdeScanner* sc = ResolveScanner(s_ptr);
+    if (!sc || !sc->table) return;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    nde_field_t f = NDE_Scanner_NewFieldByID(sc, id);
     if (f) NDE_Int64Field_SetValue(f, val);
 }
 
 // @166
 void __cdecl NDE_Scanner_SetStringValueByID(nde_scanner_t s_ptr, unsigned char id, const wchar_t* val) {
-    nde_field_t f = NDE_Scanner_GetFieldByID(s_ptr, id);
-    if (!f) f = NDE_Scanner_NewFieldByID(s_ptr, id);
+    NdeScanner* sc = ResolveScanner(s_ptr);
+    if (!sc || !sc->table) return;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    nde_field_t f = NDE_Scanner_GetFieldByID(sc, id);
+    if (!f) f = NDE_Scanner_NewFieldByID(sc, id);
     if (f) NDE_StringField_SetString(f, val);
 }
 
 // @167
 void __cdecl NDE_Scanner_SetIntValueByID(nde_scanner_t s_ptr, unsigned char id, int val) {
-    nde_field_t f = NDE_Scanner_GetFieldByID(s_ptr, id);
-    if (!f) f = NDE_Scanner_NewFieldByID(s_ptr, id);
+    NdeScanner* sc = ResolveScanner(s_ptr);
+    if (!sc || !sc->table) return;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    nde_field_t f = NDE_Scanner_GetFieldByID(sc, id);
+    if (!f) f = NDE_Scanner_NewFieldByID(sc, id);
     if (f) NDE_IntegerField_SetValue(f, val);
 }
 
 // @168
 void __cdecl NDE_Scanner_SetInt64ValueByID(nde_scanner_t s_ptr, unsigned char id, int64_t val) {
-    nde_field_t f = NDE_Scanner_GetFieldByID(s_ptr, id);
-    if (!f) f = NDE_Scanner_NewFieldByID(s_ptr, id);
+    NdeScanner* sc = ResolveScanner(s_ptr);
+    if (!sc || !sc->table) return;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    nde_field_t f = NDE_Scanner_GetFieldByID(sc, id);
+    if (!f) f = NDE_Scanner_NewFieldByID(sc, id);
     if (f) NDE_Int64Field_SetValue(f, val);
 }
 
 // @184
 void __cdecl NDE_Scanner_SetNDEStringValueByID(nde_scanner_t s_ptr, unsigned char id, wchar_t* ndestr) {
-    nde_field_t f = NDE_Scanner_GetFieldByID(s_ptr, id);
-    if (!f) f = NDE_Scanner_NewFieldByID(s_ptr, id);
+    NdeScanner* sc = ResolveScanner(s_ptr);
+    if (!sc || !sc->table) return;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    nde_field_t f = NDE_Scanner_GetFieldByID(sc, id);
+    if (!f) f = NDE_Scanner_NewFieldByID(sc, id);
     if (f) NDE_StringField_SetNDEString(f, ndestr);
 }
 
 // @176
 wchar_t* __cdecl NDE_Scanner_GetStringValueByID(nde_scanner_t s_ptr, unsigned char id, wchar_t* def_val) {
-    NdeField* f = AsField(NDE_Scanner_GetFieldByID(s_ptr, id));
-    return f ? f->str_val : def_val;
+    NdeScanner* sc = ResolveScanner(s_ptr);
+    if (!sc || !sc->table) return def_val;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    NdeField* f = AsField(NDE_Scanner_GetFieldByID(sc, id));
+    return (f && f->str_val) ? f->str_val : def_val;
 }
 
 // @177
 int __cdecl NDE_Scanner_GetIntValueByID(nde_scanner_t s_ptr, unsigned char id, int def_val) {
-    NdeField* f = AsField(NDE_Scanner_GetFieldByID(s_ptr, id));
+    NdeScanner* sc = ResolveScanner(s_ptr);
+    if (!sc || !sc->table) return def_val;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    NdeField* f = AsField(NDE_Scanner_GetFieldByID(sc, id));
     return f ? static_cast<int>(f->int_val) : def_val;
 }
 
 // @178
 int64_t __cdecl NDE_Scanner_GetInt64ValueByID(nde_scanner_t s_ptr, unsigned char id, int64_t def_val) {
-    NdeField* f = AsField(NDE_Scanner_GetFieldByID(s_ptr, id));
+    NdeScanner* sc = ResolveScanner(s_ptr);
+    if (!sc || !sc->table) return def_val;
+    std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    NdeField* f = AsField(NDE_Scanner_GetFieldByID(sc, id));
     return f ? f->int64_val : def_val;
 }
 

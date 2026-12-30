@@ -7,14 +7,15 @@
 #include <winver.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
-#include <list>
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifndef GPPHDR_VER_U
@@ -135,15 +136,34 @@ WacupGenPluginX64 g_plugin = {
 
 std::mutex g_state_mutex;
 LoaderSettings g_settings;
+std::atomic<bool> g_debug_log{false};
+std::atomic<bool> g_scan_in_progress{false};
 WinampLoaderFns g_loaders;
 std::wstring g_ini_path;
 std::wstring g_plugins_dir;
 std::wstring g_self_filename_lower = L"gen_bigclock2.dll";
 std::vector<DiscoveredPlugin> g_discovered;
 std::set<std::wstring> g_loaded_by_us; // lowercase filenames loaded by this loader
-std::list<std::vector<wchar_t>> g_converted_ext_buffers; // pointer-stable UTF-16LE FileExtensions copies
+std::unordered_map<void*, std::vector<wchar_t>> g_converted_ext_buffers; // deduplicated per In_Module*, pointer-stable nodes
+bool g_module_pinned = false;
 int g_deferred_ml_ticks = 0;
 bool g_deferred_ml_armed = false;
+
+struct ScanReentrancyGuard {
+    bool acquired = false;
+    ScanReentrancyGuard() {
+        bool expected = false;
+        acquired = g_scan_in_progress.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel);
+    }
+    ~ScanReentrancyGuard() {
+        if (acquired) {
+            g_scan_in_progress.store(false, std::memory_order_release);
+        }
+    }
+    ScanReentrancyGuard(const ScanReentrancyGuard&) = delete;
+    ScanReentrancyGuard& operator=(const ScanReentrancyGuard&) = delete;
+};
 
 const wchar_t* StateToString(PluginLoadState s) {
     switch (s) {
@@ -165,7 +185,7 @@ void TraceLog(const wchar_t* fmt, ...) {
     wchar_t log_path[MAX_PATH] = {};
     DWORD env_len = GetEnvironmentVariableW(L"WACUP_X64_LOADER_LOG", log_path, MAX_PATH);
     if (env_len == 0 || env_len >= MAX_PATH) {
-        if (!g_settings.debug_log || g_ini_path.empty()) {
+        if (!g_debug_log.load(std::memory_order_relaxed) || g_ini_path.empty()) {
             return;
         }
         std::wstring dir = g_ini_path;
@@ -258,59 +278,65 @@ std::wstring ResolvePluginsDir(HWND hwndMain) {
 }
 
 void LoadLoaderSettings() {
-    g_settings = LoaderSettings{};
-    if (g_ini_path.empty()) return;
+    LoaderSettings loaded;
+    if (!g_ini_path.empty()) {
+        loaded.enabled = GetPrivateProfileIntW(kIniSection, L"enabled", 1, g_ini_path.c_str()) != 0;
+        loaded.load_out = GetPrivateProfileIntW(kIniSection, L"load_out", 1, g_ini_path.c_str()) != 0;
+        loaded.load_in = GetPrivateProfileIntW(kIniSection, L"load_in", 1, g_ini_path.c_str()) != 0;
+        loaded.load_ml = GetPrivateProfileIntW(kIniSection, L"load_ml", 1, g_ini_path.c_str()) != 0;
+        loaded.load_gen = GetPrivateProfileIntW(kIniSection, L"load_gen", 1, g_ini_path.c_str()) != 0;
+        loaded.debug_log = GetPrivateProfileIntW(kIniSection, L"debug_log", 0, g_ini_path.c_str()) != 0;
 
-    g_settings.enabled = GetPrivateProfileIntW(kIniSection, L"enabled", 1, g_ini_path.c_str()) != 0;
-    g_settings.load_out = GetPrivateProfileIntW(kIniSection, L"load_out", 1, g_ini_path.c_str()) != 0;
-    g_settings.load_in = GetPrivateProfileIntW(kIniSection, L"load_in", 1, g_ini_path.c_str()) != 0;
-    g_settings.load_ml = GetPrivateProfileIntW(kIniSection, L"load_ml", 1, g_ini_path.c_str()) != 0;
-    g_settings.load_gen = GetPrivateProfileIntW(kIniSection, L"load_gen", 1, g_ini_path.c_str()) != 0;
-    g_settings.debug_log = GetPrivateProfileIntW(kIniSection, L"debug_log", 0, g_ini_path.c_str()) != 0;
-
-    std::vector<wchar_t> sec_buf(32768, L'\0');
-    DWORD got = GetPrivateProfileSectionW(kIniDisabledSection, sec_buf.data(),
-                                          static_cast<DWORD>(sec_buf.size()), g_ini_path.c_str());
-    if (got > 0) {
-        const wchar_t* p = sec_buf.data();
-        while (*p) {
-            std::wstring entry(p);
-            size_t eq = entry.find(L'=');
-            if (eq != std::wstring::npos) {
-                std::wstring key = ToLowerAsciiW(entry.substr(0, eq));
-                std::wstring val = entry.substr(eq + 1);
-                if (!key.empty() && val != L"0") {
-                    g_settings.disabled_dlls.insert(key);
+        std::vector<wchar_t> sec_buf(32768, L'\0');
+        DWORD got = GetPrivateProfileSectionW(kIniDisabledSection, sec_buf.data(),
+                                              static_cast<DWORD>(sec_buf.size()), g_ini_path.c_str());
+        if (got > 0) {
+            const wchar_t* p = sec_buf.data();
+            while (*p) {
+                std::wstring entry(p);
+                size_t eq = entry.find(L'=');
+                if (eq != std::wstring::npos) {
+                    std::wstring key = ToLowerAsciiW(entry.substr(0, eq));
+                    std::wstring val = entry.substr(eq + 1);
+                    if (!key.empty() && val != L"0") {
+                        loaded.disabled_dlls.insert(key);
+                    }
                 }
+                p += wcslen(p) + 1;
             }
-            p += wcslen(p) + 1;
         }
     }
+    bool dbg = loaded.debug_log;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_settings = std::move(loaded);
+    }
+    g_debug_log.store(dbg, std::memory_order_relaxed);
 }
 
-void SaveLoaderSettings() {
+void SaveLoaderSettings(const LoaderSettings& settings) {
     if (g_ini_path.empty()) return;
 
-    WritePrivateProfileStringW(kIniSection, L"enabled", g_settings.enabled ? L"1" : L"0", g_ini_path.c_str());
-    WritePrivateProfileStringW(kIniSection, L"load_out", g_settings.load_out ? L"1" : L"0", g_ini_path.c_str());
-    WritePrivateProfileStringW(kIniSection, L"load_in", g_settings.load_in ? L"1" : L"0", g_ini_path.c_str());
-    WritePrivateProfileStringW(kIniSection, L"load_ml", g_settings.load_ml ? L"1" : L"0", g_ini_path.c_str());
-    WritePrivateProfileStringW(kIniSection, L"load_gen", g_settings.load_gen ? L"1" : L"0", g_ini_path.c_str());
+    WritePrivateProfileStringW(kIniSection, L"enabled", settings.enabled ? L"1" : L"0", g_ini_path.c_str());
+    WritePrivateProfileStringW(kIniSection, L"load_out", settings.load_out ? L"1" : L"0", g_ini_path.c_str());
+    WritePrivateProfileStringW(kIniSection, L"load_in", settings.load_in ? L"1" : L"0", g_ini_path.c_str());
+    WritePrivateProfileStringW(kIniSection, L"load_ml", settings.load_ml ? L"1" : L"0", g_ini_path.c_str());
+    WritePrivateProfileStringW(kIniSection, L"load_gen", settings.load_gen ? L"1" : L"0", g_ini_path.c_str());
 
     // Rewrite disabled section cleanly
     WritePrivateProfileStringW(kIniDisabledSection, nullptr, nullptr, g_ini_path.c_str());
-    for (const auto& dll : g_settings.disabled_dlls) {
+    for (const auto& dll : settings.disabled_dlls) {
         WritePrivateProfileStringW(kIniDisabledSection, dll.c_str(), L"1", g_ini_path.c_str());
     }
 }
 
-bool IsCategoryEnabled(PluginCategory cat) {
-    if (!g_settings.enabled) return false;
+bool IsCategoryEnabled(const LoaderSettings& settings, PluginCategory cat) {
+    if (!settings.enabled) return false;
     switch (cat) {
-        case PluginCategory::Output:       return g_settings.load_out;
-        case PluginCategory::Input:        return g_settings.load_in;
-        case PluginCategory::MediaLibrary: return g_settings.load_ml;
-        case PluginCategory::General:      return g_settings.load_gen;
+        case PluginCategory::Output:       return settings.load_out;
+        case PluginCategory::Input:        return settings.load_in;
+        case PluginCategory::MediaLibrary: return settings.load_ml;
+        case PluginCategory::General:      return settings.load_gen;
         default:                           return false;
     }
 }
@@ -425,9 +451,29 @@ void EnsureInputPluginFileExtensionsUtf16(const std::wstring& full_path,
         } else {
             out_summary = norm.summary;
             if (norm.converted && !norm.wide_buf.empty()) {
-                std::lock_guard<std::mutex> lock(g_state_mutex);
-                g_converted_ext_buffers.push_back(std::move(norm.wide_buf));
-                mod->FileExtensions = g_converted_ext_buffers.back().data();
+                {
+                    std::lock_guard<std::mutex> lock(g_state_mutex);
+                    // Pin gen_bigclock2.dll in memory once any FileExtensions buffer is patched so
+                    // g_converted_ext_buffers outlives all in_*.dll plug-ins during shutdown.
+                    if (!g_module_pinned) {
+                        HMODULE hPinned = nullptr;
+                        if (GetModuleHandleExW(
+                                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                reinterpret_cast<LPCWSTR>(&EnsureInputPluginFileExtensionsUtf16),
+                                &hPinned)) {
+                            g_module_pinned = true;
+                        }
+                    }
+                    void* mod_key = static_cast<void*>(mod);
+                    auto it = g_converted_ext_buffers.find(mod_key);
+                    if (it != g_converted_ext_buffers.end() && it->second == norm.wide_buf) {
+                        mod->FileExtensions = it->second.data();
+                    } else {
+                        auto& slot = g_converted_ext_buffers[mod_key];
+                        slot = std::move(norm.wide_buf);
+                        mod->FileExtensions = slot.data();
+                    }
+                }
                 out_converted = true;
                 TraceLog(L"  Converted narrow ANSI FileExtensions -> UTF-16LE for %ls: [%ls]",
                          filename.c_str(), out_summary.c_str());
@@ -473,10 +519,25 @@ VOID CALLBACK DeferredMlTimerProc(HWND hwnd, UINT, UINT_PTR idEvent, DWORD) {
 }
 
 int ScanAndLoadThirdPartyPlugins(bool is_rescan) {
+    ScanReentrancyGuard scan_guard;
+    if (!scan_guard.acquired) {
+        TraceLog(L"ScanAndLoadThirdPartyPlugins(rescan=%d): skipped (scan already in progress)",
+                 is_rescan ? 1 : 0);
+        return 0;
+    }
+
     int newly_loaded = 0;
 
     if (g_plugins_dir.empty()) {
         return 0;
+    }
+
+    LoaderSettings settings_snap;
+    std::set<std::wstring> loaded_snap;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        settings_snap = g_settings;
+        loaded_snap = g_loaded_by_us;
     }
 
     // Snapshot filenames in Plugins directory
@@ -525,7 +586,7 @@ int ScanAndLoadThirdPartyPlugins(bool is_rescan) {
 
             if (IsModuleAlreadyLoaded(item.full_path, item.filename)) {
                 item.arch = PeArch::X64;
-                if (g_loaded_by_us.count(lower_name) != 0) {
+                if (loaded_snap.count(lower_name) != 0) {
                     item.state = PluginLoadState::Loaded;
                     item.detail = L"Loaded by x64 loader";
                     if (cat == PluginCategory::Input) {
@@ -587,7 +648,7 @@ int ScanAndLoadThirdPartyPlugins(bool is_rescan) {
                 continue;
             }
 
-            if (g_settings.disabled_dlls.count(lower_name) != 0) {
+            if (settings_snap.disabled_dlls.count(lower_name) != 0) {
                 item.state = PluginLoadState::DisabledByUser;
                 item.detail = L"Disabled in x64 Loader settings";
                 TraceLog(L"  SKIP disabled by user: %ls", name.c_str());
@@ -595,7 +656,7 @@ int ScanAndLoadThirdPartyPlugins(bool is_rescan) {
                 continue;
             }
 
-            if (!IsCategoryEnabled(cat)) {
+            if (!IsCategoryEnabled(settings_snap, cat)) {
                 item.state = PluginLoadState::DisabledByCategory;
                 item.detail = L"Category disabled in settings";
                 TraceLog(L"  SKIP category disabled: %ls", name.c_str());
@@ -655,13 +716,18 @@ int ScanAndLoadThirdPartyPlugins(bool is_rescan) {
             } else if (ok) {
                 item.state = PluginLoadState::Loaded;
                 item.detail = L"Loaded by x64 loader";
-                g_loaded_by_us.insert(lower_name);
+                loaded_snap.insert(lower_name);
+                {
+                    std::lock_guard<std::mutex> lock(g_state_mutex);
+                    g_loaded_by_us.insert(lower_name);
+                }
                 ++newly_loaded;
                 TraceLog(L"  OK loaded: %ls", name.c_str());
                 if (cat == PluginCategory::Input) {
                     std::wstring ext_summary;
                     bool converted = false;
-                    EnsureInputPluginFileExtensionsUtf16(item.full_path, item.filename, true, ext_summary, converted);
+                    // Only rotate Winamp.dll's in_modules during single-threaded startup (!is_rescan)
+                    EnsureInputPluginFileExtensionsUtf16(item.full_path, item.filename, !is_rescan, ext_summary, converted);
                     if (!ext_summary.empty()) {
                         item.detail = L"[" + ext_summary + L"]";
                         if (converted) item.detail += L" (ANSI->UTF-16)";
@@ -677,9 +743,11 @@ int ScanAndLoadThirdPartyPlugins(bool is_rescan) {
         }
     }
 
+    size_t total_loaded_by_us = 0;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         g_discovered = std::move(results);
+        total_loaded_by_us = g_loaded_by_us.size();
     }
 
     if (has_pending_ml && !g_deferred_ml_armed && g_plugin.hwndParent && IsWindow(g_plugin.hwndParent)) {
@@ -691,7 +759,7 @@ int ScanAndLoadThirdPartyPlugins(bool is_rescan) {
     }
 
     TraceLog(L"ScanAndLoadThirdPartyPlugins complete: newly_loaded=%d total_loaded_by_us=%zu",
-             newly_loaded, g_loaded_by_us.size());
+             newly_loaded, total_loaded_by_us);
     return newly_loaded;
 }
 
@@ -797,9 +865,11 @@ private:
 
 void RefreshConfigDialog(HWND hwndDlg) {
     std::vector<DiscoveredPlugin> snapshot;
+    LoaderSettings settings_snap;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         snapshot = g_discovered;
+        settings_snap = g_settings;
     }
 
     int loaded_cnt = 0;
@@ -819,10 +889,10 @@ void RefreshConfigDialog(HWND hwndDlg) {
                  loaded_cnt, skipped32_cnt);
     SetDlgItemTextW(hwndDlg, kIdStatusText, status);
 
-    CheckDlgButton(hwndDlg, kIdChkIn, g_settings.load_in ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwndDlg, kIdChkGen, g_settings.load_gen ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwndDlg, kIdChkOut, g_settings.load_out ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwndDlg, kIdChkMl, g_settings.load_ml ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwndDlg, kIdChkIn, settings_snap.load_in ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwndDlg, kIdChkGen, settings_snap.load_gen ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwndDlg, kIdChkOut, settings_snap.load_out ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwndDlg, kIdChkMl, settings_snap.load_ml ? BST_CHECKED : BST_UNCHECKED);
 
     HWND hList = GetDlgItem(hwndDlg, kIdListPlugins);
     if (!hList) return;
@@ -834,7 +904,7 @@ void RefreshConfigDialog(HWND hwndDlg) {
         if (item.state == PluginLoadState::BuiltInPreloaded) continue;
 
         std::wstring lower_name = ToLowerAsciiW(item.filename);
-        bool is_disabled = g_settings.disabled_dlls.count(lower_name) != 0;
+        bool is_disabled = settings_snap.disabled_dlls.count(lower_name) != 0;
 
         LVITEMW lvi = {};
         lvi.mask = LVIF_TEXT;
@@ -897,11 +967,16 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hwndDlg, UINT msg, WPARAM wParam, LPARAM) {
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             if (id == kIdChkIn || id == kIdChkGen || id == kIdChkOut || id == kIdChkMl) {
-                g_settings.load_in = IsDlgButtonChecked(hwndDlg, kIdChkIn) == BST_CHECKED;
-                g_settings.load_gen = IsDlgButtonChecked(hwndDlg, kIdChkGen) == BST_CHECKED;
-                g_settings.load_out = IsDlgButtonChecked(hwndDlg, kIdChkOut) == BST_CHECKED;
-                g_settings.load_ml = IsDlgButtonChecked(hwndDlg, kIdChkMl) == BST_CHECKED;
-                SaveLoaderSettings();
+                LoaderSettings settings_snap;
+                {
+                    std::lock_guard<std::mutex> lock(g_state_mutex);
+                    g_settings.load_in = IsDlgButtonChecked(hwndDlg, kIdChkIn) == BST_CHECKED;
+                    g_settings.load_gen = IsDlgButtonChecked(hwndDlg, kIdChkGen) == BST_CHECKED;
+                    g_settings.load_out = IsDlgButtonChecked(hwndDlg, kIdChkOut) == BST_CHECKED;
+                    g_settings.load_ml = IsDlgButtonChecked(hwndDlg, kIdChkMl) == BST_CHECKED;
+                    settings_snap = g_settings;
+                }
+                SaveLoaderSettings(settings_snap);
                 return TRUE;
             }
             if (id == kIdBtnToggle) {
@@ -912,12 +987,17 @@ INT_PTR CALLBACK ConfigDlgProc(HWND hwndDlg, UINT msg, WPARAM wParam, LPARAM) {
                     ListView_GetItemText(hList, sel, 0, dll_buf, MAX_PATH);
                     std::wstring lower_name = ToLowerAsciiW(dll_buf);
                     if (EndsWithInsensitiveW(lower_name, L".dll")) {
-                        if (g_settings.disabled_dlls.count(lower_name) != 0) {
-                            g_settings.disabled_dlls.erase(lower_name);
-                        } else {
-                            g_settings.disabled_dlls.insert(lower_name);
+                        LoaderSettings settings_snap;
+                        {
+                            std::lock_guard<std::mutex> lock(g_state_mutex);
+                            if (g_settings.disabled_dlls.count(lower_name) != 0) {
+                                g_settings.disabled_dlls.erase(lower_name);
+                            } else {
+                                g_settings.disabled_dlls.insert(lower_name);
+                            }
+                            settings_snap = g_settings;
                         }
-                        SaveLoaderSettings();
+                        SaveLoaderSettings(settings_snap);
                         RefreshConfigDialog(hwndDlg);
                     }
                 }

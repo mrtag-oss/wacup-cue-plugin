@@ -215,15 +215,18 @@ bool EnsureMpg123Loaded(const std::wstring& search_dir) {
         return true;
     }
 
+    bool loaded_by_us = false;
     HMODULE h = GetModuleHandleW(L"mpg123.dll");
     if (!h) {
         h = LoadLibraryW(L"mpg123.dll");
+        if (h) loaded_by_us = true;
     }
     if (!h && !search_dir.empty()) {
         std::wstring full = search_dir;
         if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full += L'\\';
         full += L"mpg123.dll";
         h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (h) loaded_by_us = true;
     }
     if (!h) {
         // Try directory of host executable (WACUP root)
@@ -232,6 +235,7 @@ bool EnsureMpg123Loaded(const std::wstring& search_dir) {
             std::wstring dir = GetDirectoryOfPath(exe_path);
             std::wstring full = dir + L"\\mpg123.dll";
             h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (h) loaded_by_us = true;
         }
     }
     if (!h) {
@@ -244,6 +248,7 @@ bool EnsureMpg123Loaded(const std::wstring& search_dir) {
                 std::wstring parent = GetDirectoryOfPath(GetDirectoryOfPath(dll_path));
                 std::wstring full = parent + L"\\mpg123.dll";
                 h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                if (h) loaded_by_us = true;
             }
         }
     }
@@ -252,26 +257,36 @@ bool EnsureMpg123Loaded(const std::wstring& search_dir) {
         return false;
     }
 
-    g_mpg123_api.hmod = h;
-    g_mpg123_api.fn_new = reinterpret_cast<decltype(g_mpg123_api.fn_new)>(GetProcAddress(h, "mpg123_new"));
-    g_mpg123_api.fn_delete = reinterpret_cast<decltype(g_mpg123_api.fn_delete)>(GetProcAddress(h, "mpg123_delete"));
-    g_mpg123_api.fn_param2 = reinterpret_cast<decltype(g_mpg123_api.fn_param2)>(GetProcAddress(h, "mpg123_param2"));
-    g_mpg123_api.fn_format_none = reinterpret_cast<decltype(g_mpg123_api.fn_format_none)>(GetProcAddress(h, "mpg123_format_none"));
-    g_mpg123_api.fn_format2 = reinterpret_cast<decltype(g_mpg123_api.fn_format2)>(GetProcAddress(h, "mpg123_format2"));
-    g_mpg123_api.fn_replace_reader_handle = reinterpret_cast<decltype(g_mpg123_api.fn_replace_reader_handle)>(
+    Mpg123Api api;
+    api.hmod = h;
+    api.fn_new = reinterpret_cast<decltype(api.fn_new)>(GetProcAddress(h, "mpg123_new"));
+    api.fn_delete = reinterpret_cast<decltype(api.fn_delete)>(GetProcAddress(h, "mpg123_delete"));
+    api.fn_param2 = reinterpret_cast<decltype(api.fn_param2)>(GetProcAddress(h, "mpg123_param2"));
+    api.fn_format_none = reinterpret_cast<decltype(api.fn_format_none)>(GetProcAddress(h, "mpg123_format_none"));
+    api.fn_format2 = reinterpret_cast<decltype(api.fn_format2)>(GetProcAddress(h, "mpg123_format2"));
+    api.fn_replace_reader_handle = reinterpret_cast<decltype(api.fn_replace_reader_handle)>(
         GetProcAddress(h, "mpg123_replace_reader_handle"));
-    g_mpg123_api.fn_open_handle = reinterpret_cast<decltype(g_mpg123_api.fn_open_handle)>(GetProcAddress(h, "mpg123_open_handle"));
-    g_mpg123_api.fn_getformat = reinterpret_cast<decltype(g_mpg123_api.fn_getformat)>(GetProcAddress(h, "mpg123_getformat"));
-    g_mpg123_api.fn_scan = reinterpret_cast<decltype(g_mpg123_api.fn_scan)>(GetProcAddress(h, "mpg123_scan"));
-    g_mpg123_api.fn_length = reinterpret_cast<decltype(g_mpg123_api.fn_length)>(GetProcAddress(h, "mpg123_length"));
-    g_mpg123_api.fn_seek = reinterpret_cast<decltype(g_mpg123_api.fn_seek)>(GetProcAddress(h, "mpg123_seek"));
-    g_mpg123_api.fn_read = reinterpret_cast<decltype(g_mpg123_api.fn_read)>(GetProcAddress(h, "mpg123_read"));
-    g_mpg123_api.fn_info2 = reinterpret_cast<decltype(g_mpg123_api.fn_info2)>(GetProcAddress(h, "mpg123_info2"));
-    g_mpg123_api.fn_encsize = reinterpret_cast<decltype(g_mpg123_api.fn_encsize)>(GetProcAddress(h, "mpg123_encsize"));
+    api.fn_open_handle = reinterpret_cast<decltype(api.fn_open_handle)>(GetProcAddress(h, "mpg123_open_handle"));
+    api.fn_getformat = reinterpret_cast<decltype(api.fn_getformat)>(GetProcAddress(h, "mpg123_getformat"));
+    api.fn_scan = reinterpret_cast<decltype(api.fn_scan)>(GetProcAddress(h, "mpg123_scan"));
+    api.fn_length = reinterpret_cast<decltype(api.fn_length)>(GetProcAddress(h, "mpg123_length"));
+    api.fn_seek = reinterpret_cast<decltype(api.fn_seek)>(GetProcAddress(h, "mpg123_seek"));
+    api.fn_read = reinterpret_cast<decltype(api.fn_read)>(GetProcAddress(h, "mpg123_read"));
+    api.fn_info2 = reinterpret_cast<decltype(api.fn_info2)>(GetProcAddress(h, "mpg123_info2"));
+    api.fn_encsize = reinterpret_cast<decltype(api.fn_encsize)>(GetProcAddress(h, "mpg123_encsize"));
 
-    bool ok = g_mpg123_api.IsReady();
-    DebugLog(L"EnsureMpg123Loaded: ready=%d hmod=0x%p", ok ? 1 : 0, h);
-    return ok;
+    bool ok = api.IsReady();
+    if (!ok) {
+        if (loaded_by_us) {
+            FreeLibrary(h);
+        }
+        DebugLog(L"EnsureMpg123Loaded: ready=0 hmod=0x%p", h);
+        return false;
+    }
+
+    g_mpg123_api = api;
+    DebugLog(L"EnsureMpg123Loaded: ready=1 hmod=0x%p", h);
+    return true;
 }
 
 bool ProbeMp3File(const std::wstring& path, AudioFormatInfo& out_info) {
@@ -545,31 +560,70 @@ int Mp3TrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         return 0;
     }
 
-    const size_t frame_bytes = static_cast<size_t>(channels_) * (output_bps_ / 8);
+    constexpr size_t kMaxReadBytes = 16u * 1024u * 1024u;
+    if (max_bytes > kMaxReadBytes) {
+        max_bytes = kMaxReadBytes;
+    }
+
+    size_t frame_bytes = static_cast<size_t>(channels_) * (output_bps_ / 8);
     if (frame_bytes == 0) {
         return -1;
     }
 
     auto* mh = static_cast<mpg123_handle*>(mh_);
 
+    auto refresh_format = [&]() -> bool {
+        long r = 0;
+        int ch = 0, enc = 0;
+        if (g_mpg123_api.fn_getformat(mh, &r, &ch, &enc) == kMpg123Ok && r > 0 && ch > 0) {
+            sample_rate_ = static_cast<uint32_t>(r);
+            channels_ = static_cast<uint32_t>(ch);
+            output_bps_ = EncodingToBps(enc);
+            frame_bytes = static_cast<size_t>(channels_) * (output_bps_ / 8);
+            return frame_bytes > 0;
+        }
+        return frame_bytes > 0;
+    };
+
     // Discard any leading samples if seek landed slightly before the exact target sample.
     if (skip_samples_ > 0) {
         uint8_t discard_buf[4096];
-        const size_t max_discard_frames = sizeof(discard_buf) / frame_bytes;
+        int zero_reads = 0;
         while (skip_samples_ > 0) {
+            const size_t max_discard_frames = sizeof(discard_buf) / frame_bytes;
+            if (max_discard_frames == 0) {
+                stream_eof_ = true;
+                eof_ = true;
+                return -1;
+            }
             size_t chunk_frames = static_cast<size_t>(
                 std::min<int64_t>(skip_samples_, static_cast<int64_t>(max_discard_frames)));
             size_t want = chunk_frames * frame_bytes;
             size_t got = 0;
             int rc = g_mpg123_api.fn_read(mh, discard_buf, want, &got);
+            bool made_progress = false;
             if (got > 0) {
-                skip_samples_ -= static_cast<int64_t>(got / frame_bytes);
-                continue;
+                int64_t discarded = static_cast<int64_t>(got / frame_bytes);
+                if (discarded > 0) {
+                    skip_samples_ = std::max<int64_t>(0, skip_samples_ - discarded);
+                    zero_reads = 0;
+                    made_progress = true;
+                }
             }
             if (rc == kMpg123NewFormat) {
-                long r = 0;
-                int ch = 0, enc = 0;
-                g_mpg123_api.fn_getformat(mh, &r, &ch, &enc);
+                if (!refresh_format()) {
+                    stream_eof_ = true;
+                    eof_ = true;
+                    return -1;
+                }
+                if (!made_progress && ++zero_reads >= 8) {
+                    stream_eof_ = true;
+                    eof_ = true;
+                    return 0;
+                }
+                continue;
+            }
+            if (made_progress) {
                 continue;
             }
             if (rc == kMpg123Done) {
@@ -578,29 +632,39 @@ int Mp3TrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
                 eof_ = true;
                 return 0;
             }
-            if (rc != kMpg123Ok) {
-                stream_eof_ = true;
-                eof_ = true;
-                return -1;
+            if (rc == kMpg123Ok || rc == kMpg123NeedMore) {
+                if (++zero_reads >= 8) {
+                    stream_eof_ = true;
+                    eof_ = true;
+                    return 0;
+                }
+                continue;
+            }
+            stream_eof_ = true;
+            eof_ = true;
+            return -1;
+        }
+    }
+
+    auto compute_want_bytes = [&]() -> size_t {
+        size_t want_frames = max_bytes / frame_bytes;
+        if (end_sample_ > 0) {
+            int64_t remaining_samples = end_sample_ - (start_sample_ + delivered_samples_);
+            if (remaining_samples <= 0) {
+                return 0;
+            }
+            if (static_cast<int64_t>(want_frames) > remaining_samples) {
+                want_frames = static_cast<size_t>(remaining_samples);
             }
         }
-    }
+        return want_frames * frame_bytes;
+    };
 
-    size_t want_bytes = (max_bytes / frame_bytes) * frame_bytes;
-    if (end_sample_ > 0) {
-        int64_t remaining_samples = end_sample_ - (start_sample_ + delivered_samples_);
-        if (remaining_samples <= 0) {
-            eof_ = true;
-            return 0;
-        }
-        int64_t remaining_bytes = remaining_samples * static_cast<int64_t>(frame_bytes);
-        if (static_cast<int64_t>(want_bytes) > remaining_bytes) {
-            want_bytes = static_cast<size_t>(remaining_bytes);
-        }
-    }
-
+    size_t want_bytes = compute_want_bytes();
     if (want_bytes == 0) {
-        eof_ = true;
+        if (end_sample_ > 0 && (start_sample_ + delivered_samples_) >= end_sample_) {
+            eof_ = true;
+        }
         return 0;
     }
 
@@ -609,18 +673,26 @@ int Mp3TrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         int rc = g_mpg123_api.fn_read(mh, dst, want_bytes, &got);
         if (got > 0) {
             delivered_samples_ += static_cast<int64_t>(got / frame_bytes);
+            if (rc == kMpg123NewFormat) {
+                refresh_format();
+            }
             if (end_sample_ > 0 && (start_sample_ + delivered_samples_) >= end_sample_) {
                 eof_ = true;
             }
             return static_cast<int>(got);
         }
         if (rc == kMpg123NewFormat) {
-            long r = 0;
-            int ch = 0, enc = 0;
-            if (g_mpg123_api.fn_getformat(mh, &r, &ch, &enc) == kMpg123Ok && r > 0 && ch > 0) {
-                sample_rate_ = static_cast<uint32_t>(r);
-                channels_ = static_cast<uint32_t>(ch);
-                output_bps_ = EncodingToBps(enc);
+            if (!refresh_format()) {
+                stream_eof_ = true;
+                eof_ = true;
+                return -1;
+            }
+            want_bytes = compute_want_bytes();
+            if (want_bytes == 0) {
+                if (end_sample_ > 0 && (start_sample_ + delivered_samples_) >= end_sample_) {
+                    eof_ = true;
+                }
+                return 0;
             }
             continue;
         }

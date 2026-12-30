@@ -339,6 +339,7 @@ bool ParseOpusStreamHeaders(HANDLE h, uint64_t file_size, OpusStreamHeader& out_
 }
 
 int16_t FloatToPcm16(float v) {
+    if (!std::isfinite(v)) return 0;
     if (v > 1.0f) v = 1.0f;
     else if (v < -1.0f) v = -1.0f;
     int32_t s = static_cast<int32_t>(std::lrint(v * 32767.0f));
@@ -359,15 +360,18 @@ bool EnsureLibOpusLoaded(const std::wstring& search_dir) {
         return true;
     }
 
+    bool loaded_by_us = false;
     HMODULE h = GetModuleHandleW(L"libopus.dll");
     if (!h) {
         h = LoadLibraryW(L"libopus.dll");
+        if (h) loaded_by_us = true;
     }
     if (!h && !search_dir.empty()) {
         std::wstring full = search_dir;
         if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full += L'\\';
         full += L"libopus.dll";
         h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (h) loaded_by_us = true;
     }
     if (!h) {
         wchar_t exe_path[MAX_PATH] = {};
@@ -375,6 +379,7 @@ bool EnsureLibOpusLoaded(const std::wstring& search_dir) {
             std::wstring dir = GetDirectoryOfPath(exe_path);
             std::wstring full = dir + L"\\libopus.dll";
             h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (h) loaded_by_us = true;
         }
     }
     if (!h) {
@@ -386,6 +391,7 @@ bool EnsureLibOpusLoaded(const std::wstring& search_dir) {
                 std::wstring parent = GetDirectoryOfPath(GetDirectoryOfPath(dll_path));
                 std::wstring full = parent + L"\\libopus.dll";
                 h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                if (h) loaded_by_us = true;
             }
         }
     }
@@ -394,29 +400,39 @@ bool EnsureLibOpusLoaded(const std::wstring& search_dir) {
         return false;
     }
 
-    g_opus_api.hmod = h;
-    g_opus_api.decoder_create = reinterpret_cast<decltype(g_opus_api.decoder_create)>(
+    LibOpusApi api;
+    api.hmod = h;
+    api.decoder_create = reinterpret_cast<decltype(api.decoder_create)>(
         GetProcAddress(h, "opus_decoder_create"));
-    g_opus_api.decoder_destroy = reinterpret_cast<decltype(g_opus_api.decoder_destroy)>(
+    api.decoder_destroy = reinterpret_cast<decltype(api.decoder_destroy)>(
         GetProcAddress(h, "opus_decoder_destroy"));
-    g_opus_api.decoder_ctl = reinterpret_cast<decltype(g_opus_api.decoder_ctl)>(
+    api.decoder_ctl = reinterpret_cast<decltype(api.decoder_ctl)>(
         GetProcAddress(h, "opus_decoder_ctl"));
-    g_opus_api.decode = reinterpret_cast<decltype(g_opus_api.decode)>(
+    api.decode = reinterpret_cast<decltype(api.decode)>(
         GetProcAddress(h, "opus_decode"));
-    g_opus_api.ms_decoder_create = reinterpret_cast<decltype(g_opus_api.ms_decoder_create)>(
+    api.ms_decoder_create = reinterpret_cast<decltype(api.ms_decoder_create)>(
         GetProcAddress(h, "opus_multistream_decoder_create"));
-    g_opus_api.ms_decoder_destroy = reinterpret_cast<decltype(g_opus_api.ms_decoder_destroy)>(
+    api.ms_decoder_destroy = reinterpret_cast<decltype(api.ms_decoder_destroy)>(
         GetProcAddress(h, "opus_multistream_decoder_destroy"));
-    g_opus_api.ms_decoder_ctl = reinterpret_cast<decltype(g_opus_api.ms_decoder_ctl)>(
+    api.ms_decoder_ctl = reinterpret_cast<decltype(api.ms_decoder_ctl)>(
         GetProcAddress(h, "opus_multistream_decoder_ctl"));
-    g_opus_api.ms_decode_float = reinterpret_cast<decltype(g_opus_api.ms_decode_float)>(
+    api.ms_decode_float = reinterpret_cast<decltype(api.ms_decode_float)>(
         GetProcAddress(h, "opus_multistream_decode_float"));
-    g_opus_api.packet_get_nb_samples = reinterpret_cast<decltype(g_opus_api.packet_get_nb_samples)>(
+    api.packet_get_nb_samples = reinterpret_cast<decltype(api.packet_get_nb_samples)>(
         GetProcAddress(h, "opus_packet_get_nb_samples"));
 
-    bool ok = g_opus_api.IsReady();
-    DebugLog(L"EnsureLibOpusLoaded: ready=%d hmod=0x%p", ok ? 1 : 0, h);
-    return ok;
+    bool ok = api.IsReady();
+    if (!ok) {
+        if (loaded_by_us) {
+            FreeLibrary(h);
+        }
+        DebugLog(L"EnsureLibOpusLoaded: ready=0 hmod=0x%p", h);
+        return false;
+    }
+
+    g_opus_api = api;
+    DebugLog(L"EnsureLibOpusLoaded: ready=1 hmod=0x%p", h);
+    return true;
 }
 
 bool ProbeOpusFile(const std::wstring& path, AudioFormatInfo& out_info) {
@@ -823,7 +839,6 @@ bool OpusTrackDecoder::DecodeNextPage() {
     std::vector<std::vector<uint8_t>> finished_packets;
     size_t body_pos = 0;
     bool skipping_cont = discard_leading_continuation_ && ((page.header_type & 0x01) != 0);
-    discard_leading_continuation_ = false;
 
     for (uint8_t seg_len : page.lacing) {
         if (body_pos + seg_len > page.body.size()) {
@@ -846,6 +861,7 @@ bool OpusTrackDecoder::DecodeNextPage() {
             }
         }
     }
+    discard_leading_continuation_ = skipping_cont;
 
     if (finished_packets.empty()) {
         return true;
@@ -914,6 +930,11 @@ int OpusTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         return 0;
     }
 
+    constexpr size_t kMaxReadBytes = 16u * 1024u * 1024u;
+    if (max_bytes > kMaxReadBytes) {
+        max_bytes = kMaxReadBytes;
+    }
+
     const size_t frame_bytes = static_cast<size_t>(channels_) * 2;
     if (frame_bytes == 0) return -1;
 
@@ -923,11 +944,11 @@ int OpusTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         return 0;
     }
 
-    size_t want_bytes = (max_bytes / frame_bytes) * frame_bytes;
-    int64_t remaining_bytes = remaining_samples * static_cast<int64_t>(frame_bytes);
-    if (static_cast<int64_t>(want_bytes) > remaining_bytes) {
-        want_bytes = static_cast<size_t>(remaining_bytes);
+    size_t want_frames = max_bytes / frame_bytes;
+    if (static_cast<int64_t>(want_frames) > remaining_samples) {
+        want_frames = static_cast<size_t>(remaining_samples);
     }
+    size_t want_bytes = want_frames * frame_bytes;
     if (want_bytes == 0) {
         return 0;
     }

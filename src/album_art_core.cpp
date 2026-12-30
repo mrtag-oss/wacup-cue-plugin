@@ -426,10 +426,16 @@ std::vector<uint8_t> UndoUnsync(const uint8_t* data, size_t len) {
     return out;
 }
 
-bool ExtractId3v2Artwork(const ScopedFile& f, std::vector<uint8_t>& out_bytes, ArtImageInfo& out_info) {
+bool ExtractId3v2ArtworkAt(const ScopedFile& f,
+                           uint64_t base_offset,
+                           uint64_t region_size,
+                           std::vector<uint8_t>& out_bytes,
+                           ArtImageInfo& out_info) {
     uint64_t fsize = f.Size();
-    if (fsize < 20) return false;
-    f.Seek(0);
+    if (base_offset > fsize) return false;
+    uint64_t avail = std::min<uint64_t>(region_size, fsize - base_offset);
+    if (avail < 20) return false;
+    if (!f.Seek(base_offset)) return false;
 
     uint8_t hdr[10] = {};
     if (!f.ReadExact(hdr, 10)) return false;
@@ -438,7 +444,7 @@ bool ExtractId3v2Artwork(const ScopedFile& f, std::vector<uint8_t>& out_bytes, A
     if (ver < 2 || ver > 4) return false;
     uint8_t tag_flags = hdr[5];
     uint32_t tag_size = ReadSynchsafe32(hdr + 6);
-    if (tag_size == 0 || tag_size > kMaxArtworkBytes + 65536 || 10ULL + tag_size > fsize) {
+    if (tag_size == 0 || tag_size > kMaxArtworkBytes + 65536 || tag_size > avail - 10ULL) {
         return false;
     }
 
@@ -452,11 +458,13 @@ bool ExtractId3v2Artwork(const ScopedFile& f, std::vector<uint8_t>& out_bytes, A
     size_t pos = 0;
     if (ver >= 3 && (tag_flags & 0x40) != 0) {
         // Extended header
-        if (pos + 4 > tag.size()) return false;
-        uint32_t ext_size = (ver == 4) ? ReadSynchsafe32(tag.data() + pos) : ReadBE32(tag.data() + pos);
-        if (ver == 3) ext_size += 4;
-        if (ext_size > tag.size() - pos) return false;
-        pos += ext_size;
+        if (tag.size() - pos < 4) return false;
+        uint64_t ext_size = (ver == 4)
+                                ? static_cast<uint64_t>(ReadSynchsafe32(tag.data() + pos))
+                                : static_cast<uint64_t>(ReadBE32(tag.data() + pos));
+        if (ver == 3) ext_size += 4ULL;
+        if (ext_size < (ver == 4 ? 6ULL : 10ULL) || ext_size > tag.size() - pos) return false;
+        pos += static_cast<size_t>(ext_size);
     }
 
     auto looks_like_frame_id = [](const uint8_t* p, int id_len) -> bool {
@@ -572,6 +580,45 @@ bool ExtractId3v2Artwork(const ScopedFile& f, std::vector<uint8_t>& out_bytes, A
     out_bytes = std::move(best_img);
     out_info = std::move(best_info);
     return true;
+}
+
+bool ExtractId3v2Artwork(const ScopedFile& f, std::vector<uint8_t>& out_bytes, ArtImageInfo& out_info) {
+    return ExtractId3v2ArtworkAt(f, 0, f.Size(), out_bytes, out_info);
+}
+
+bool ExtractWavId3Artwork(const ScopedFile& f, std::vector<uint8_t>& out_bytes, ArtImageInfo& out_info) {
+    uint64_t fsize = f.Size();
+    if (fsize < 20) return false;
+    if (!f.Seek(0)) return false;
+
+    uint8_t riff[12] = {};
+    if (!f.ReadExact(riff, 12)) return false;
+    if (std::memcmp(riff, "ID3", 3) == 0) {
+        return ExtractId3v2Artwork(f, out_bytes, out_info);
+    }
+    if (std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
+        return false;
+    }
+
+    uint64_t pos = 12;
+    for (int iter = 0; iter < 4096 && pos <= fsize && fsize - pos >= 8; ++iter) {
+        uint8_t ch[8] = {};
+        if (!f.Seek(pos) || !f.ReadExact(ch, 8)) break;
+        uint64_t csize = static_cast<uint64_t>(ReadLE32(ch + 4));
+        uint64_t data_pos = pos + 8ULL;
+        if (csize > fsize - data_pos) break;
+
+        if (std::memcmp(ch, "id3 ", 4) == 0 || std::memcmp(ch, "ID3 ", 4) == 0) {
+            if (ExtractId3v2ArtworkAt(f, data_pos, csize, out_bytes, out_info)) {
+                return true;
+            }
+        }
+
+        uint64_t padded = csize + (csize & 1ULL);
+        if (padded > fsize - data_pos) break;
+        pos = data_pos + padded;
+    }
+    return false;
 }
 
 bool ExtractApev2Artwork(const ScopedFile& f, std::vector<uint8_t>& out_bytes, ArtImageInfo& out_info) {
@@ -773,20 +820,20 @@ bool FindMp4Atom(const ScopedFile& f,
                  uint64_t& out_payload_start,
                  uint64_t& out_payload_end) {
     uint64_t pos = start;
-    while (pos + 8 <= end) {
+    while (pos <= end && end - pos >= 8) {
         uint8_t hdr[8] = {};
         if (!f.Seek(pos) || !f.ReadExact(hdr, 8)) return false;
         uint64_t sz = ReadBE32(hdr);
         uint64_t hdr_len = 8;
         if (sz == 1) {
             uint8_t ext[8] = {};
-            if (pos + 16 > end || !f.ReadExact(ext, 8)) return false;
+            if (end - pos < 16 || !f.ReadExact(ext, 8)) return false;
             sz = ReadBE64(ext);
             hdr_len = 16;
         } else if (sz == 0) {
             sz = end - pos;
         }
-        if (sz < hdr_len || pos + sz > end) return false;
+        if (sz < hdr_len || sz > end - pos) return false;
         if (std::memcmp(hdr + 4, target, 4) == 0) {
             out_payload_start = pos + hdr_len;
             out_payload_end = pos + sz;
@@ -928,11 +975,11 @@ bool ExtractAsfArtwork(const ScopedFile& f, std::vector<uint8_t>& out_bytes, Art
     };
 
     uint64_t pos = 30;
-    while (pos + 24 <= hdr_size && best_rank < 100) {
+    while (pos <= hdr_size && hdr_size - pos >= 24 && best_rank < 100) {
         uint8_t oh[24] = {};
         if (!f.Seek(pos) || !f.ReadExact(oh, 24)) break;
         uint64_t osize = ReadLE64(oh + 16);
-        if (osize < 24 || pos + osize > hdr_size) break;
+        if (osize < 24 || osize > hdr_size - pos) break;
 
         if (std::memcmp(oh, kGuidExtContent, 16) == 0 && osize <= kMaxArtworkBytes + 1024u * 1024u) {
             std::vector<uint8_t> buf(static_cast<size_t>(osize - 24));
@@ -962,13 +1009,13 @@ bool ExtractAsfArtwork(const ScopedFile& f, std::vector<uint8_t>& out_bytes, Art
             if (f.ReadExact(eh, 22)) {
                 uint32_t ext_len = ReadLE32(eh + 18);
                 uint64_t sub_start = pos + 46;
-                uint64_t sub_end = std::min(pos + osize, sub_start + ext_len);
+                uint64_t sub_end = sub_start + std::min<uint64_t>(osize - 46, static_cast<uint64_t>(ext_len));
                 uint64_t sp = sub_start;
-                while (sp + 24 <= sub_end && best_rank < 100) {
+                while (sp <= sub_end && sub_end - sp >= 24 && best_rank < 100) {
                     uint8_t sh[24] = {};
                     if (!f.Seek(sp) || !f.ReadExact(sh, 24)) break;
                     uint64_t ssize = ReadLE64(sh + 16);
-                    if (ssize < 24 || sp + ssize > sub_end) break;
+                    if (ssize < 24 || ssize > sub_end - sp) break;
                     if ((std::memcmp(sh, kGuidMetadata, 16) == 0 ||
                          std::memcmp(sh, kGuidMetadataLib, 16) == 0) &&
                         ssize <= kMaxArtworkBytes + 1024u * 1024u) {
@@ -1156,8 +1203,8 @@ bool DetectImageFormatAndSize(const uint8_t* data, size_t len, ArtImageInfo& out
             out.ext = L"bmp";
             int32_t w = static_cast<int32_t>(ReadLE32(data + 18));
             int32_t h = static_cast<int32_t>(ReadLE32(data + 22));
-            out.width = static_cast<uint32_t>(w < 0 ? -w : w);
-            out.height = static_cast<uint32_t>(h < 0 ? -h : h);
+            out.width = (w < 0) ? (0u - static_cast<uint32_t>(w)) : static_cast<uint32_t>(w);
+            out.height = (h < 0) ? (0u - static_cast<uint32_t>(h)) : static_cast<uint32_t>(h);
             return true;
         } else if (dib_size == 12 && len >= 22) {
             out.ext = L"bmp";
@@ -1252,7 +1299,11 @@ bool ExtractEmbeddedArtwork(const std::wstring& audio_path,
         if (ExtractMp4Artwork(f, out_bytes, out_info)) return true;
         return ExtractId3v2Artwork(f, out_bytes, out_info);
     }
-    if (ext == L"mp3" || ext == L"mp2" || ext == L"tta" || ext == L"wav") {
+    if (ext == L"wav") {
+        if (ExtractWavId3Artwork(f, out_bytes, out_info)) return true;
+        return ExtractApev2Artwork(f, out_bytes, out_info);
+    }
+    if (ext == L"mp3" || ext == L"mp2" || ext == L"tta") {
         if (ExtractId3v2Artwork(f, out_bytes, out_info)) return true;
         return ExtractApev2Artwork(f, out_bytes, out_info);
     }
@@ -1262,6 +1313,8 @@ bool ExtractEmbeddedArtwork(const std::wstring& audio_path,
     if (f.ReadExact(sig, 12)) {
         if (std::memcmp(sig, "fLaC", 4) == 0 && ExtractFlacArtwork(f, out_bytes, out_info)) return true;
         if (std::memcmp(sig, "ID3", 3) == 0 && ExtractId3v2Artwork(f, out_bytes, out_info)) return true;
+        if (std::memcmp(sig, "RIFF", 4) == 0 && std::memcmp(sig + 8, "WAVE", 4) == 0 &&
+            ExtractWavId3Artwork(f, out_bytes, out_info)) return true;
         if (std::memcmp(sig, "OggS", 4) == 0 && ExtractOggArtwork(f, out_bytes, out_info)) return true;
         if (std::memcmp(sig + 4, "ftyp", 4) == 0 && ExtractMp4Artwork(f, out_bytes, out_info)) return true;
         if (sig[0] == 0x30 && sig[1] == 0x26 && sig[2] == 0xB2 && sig[3] == 0x75 &&
@@ -1348,8 +1401,12 @@ bool FindFolderCoverImage(const std::wstring& dir,
     const std::wstring alb_low = ToLowerW(TrimW(album_title));
     const std::wstring dir_low = ToLowerW(TrimW(GetLastPathSegmentW(dir)));
 
-    int best_score = -1;
-    const DirImageEntry* best = nullptr;
+    struct ScoredCandidate {
+        int score = 0;
+        const DirImageEntry* entry = nullptr;
+    };
+    std::vector<ScoredCandidate> candidates;
+    candidates.reserve(imgs.size());
 
     for (const auto& img : imgs) {
         int score = 0;
@@ -1380,18 +1437,25 @@ bool FindFolderCoverImage(const std::wstring& dir,
             }
         }
 
-        if (score > best_score) {
-            best_score = score;
-            best = &img;
+        if (score >= 20) {
+            candidates.push_back({score, &img});
         }
     }
 
-    if (!best || best_score < 20) return false;
-    ArtImageInfo info;
-    if (!ProbeImageFileHeader(best->path, info)) return false;
-    out_path = best->path;
-    if (out_info) *out_info = std::move(info);
-    return true;
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const ScoredCandidate& a, const ScoredCandidate& b) {
+                         return a.score > b.score;
+                     });
+
+    for (const auto& cand : candidates) {
+        ArtImageInfo info;
+        if (ProbeImageFileHeader(cand.entry->path, info)) {
+            out_path = cand.entry->path;
+            if (out_info) *out_info = std::move(info);
+            return true;
+        }
+    }
+    return false;
 }
 
 void FindSubfolderCoverImages(const std::wstring& dir,

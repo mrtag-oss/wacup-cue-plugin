@@ -1,10 +1,13 @@
 #include "nde_query.h"
+#include "ndestring.h"
 
 #include "../third_party/sqlite/sqlite3.h"
 
 #include <windows.h>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,6 +45,14 @@ namespace {
 
 std::wstring ToLowerW(const std::wstring& s) {
     if (s.empty()) return L"";
+    int needed = LCMapStringW(LOCALE_INVARIANT, LCMAP_LOWERCASE,
+                              s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed > 0) {
+        std::wstring out(static_cast<size_t>(needed), L'\0');
+        LCMapStringW(LOCALE_INVARIANT, LCMAP_LOWERCASE,
+                     s.c_str(), static_cast<int>(s.size()), &out[0], needed);
+        return out;
+    }
     std::wstring out = s;
     CharLowerBuffW(&out[0], static_cast<DWORD>(out.size()));
     return out;
@@ -73,8 +84,9 @@ int NdeNoCaseCollation(void*, int len1, const void* p1, int len2, const void* p2
         for (int i = 0; i < m; ++i) {
             unsigned char c1 = static_cast<unsigned char>(s1[i]);
             unsigned char c2 = static_cast<unsigned char>(s2[i]);
-            if (c1 >= 'A' && c1 <= 'Z') c1 = static_cast<unsigned char>(c1 + ('a' - 'A'));
-            if (c2 >= 'A' && c2 <= 'Z') c2 = static_cast<unsigned char>(c2 + ('a' - 'A'));
+            // Fold ASCII to UPPERCASE to match Windows CompareStringOrdinal(..., TRUE) and preserve strict weak ordering
+            if (c1 >= 'a' && c1 <= 'z') c1 = static_cast<unsigned char>(c1 - ('a' - 'A'));
+            if (c2 >= 'a' && c2 <= 'z') c2 = static_cast<unsigned char>(c2 - ('a' - 'A'));
             if (c1 != c2) return (c1 < c2) ? -1 : 1;
         }
         return (len1 < len2) ? -1 : ((len1 > len2) ? 1 : 0);
@@ -328,9 +340,10 @@ bool TryParseInt64Strict(const std::wstring& s, int64_t& out) {
     const wchar_t* p = s.c_str();
     while (*p && std::iswspace(*p)) ++p;
     if (!*p) return false;
+    errno = 0;
     wchar_t* end = nullptr;
     long long v = std::wcstoll(p, &end, 10);
-    if (end == p) return false;
+    if (end == p || errno == ERANGE) return false;
     while (*end && std::iswspace(*end)) ++end;
     if (*end != L'\0') return false;
     out = static_cast<int64_t>(v);
@@ -356,11 +369,17 @@ bool TryParseLengthSeconds(const std::wstring& s, int64_t& out_sec) {
         pos = col + 1;
     }
     if (parts.size() == 2) {
+        if (parts[0] > INT64_MAX / 60 || parts[1] > INT64_MAX - parts[0] * 60) return false;
         out_sec = parts[0] * 60 + parts[1];
         return true;
     }
     if (parts.size() == 3) {
-        out_sec = parts[0] * 3600 + parts[1] * 60 + parts[2];
+        if (parts[0] > INT64_MAX / 3600) return false;
+        int64_t hsec = parts[0] * 3600;
+        if (parts[1] > (INT64_MAX - hsec) / 60) return false;
+        int64_t hmsec = hsec + parts[1] * 60;
+        if (parts[2] > INT64_MAX - hmsec) return false;
+        out_sec = hmsec + parts[2];
         return true;
     }
     return false;
@@ -674,10 +693,13 @@ public:
     }
 
 private:
+    static constexpr int kMaxParseDepth = 128;
+
     const std::vector<Token>& toks_;
     const std::vector<ColumnDef>& cols_;
     CompiledQuery& out_;
     size_t pos_ = 0;
+    int depth_ = 0;
 
     const Token& Peek(size_t offset = 0) const {
         size_t idx = pos_ + offset;
@@ -743,9 +765,16 @@ private:
 
     bool ParseNot(std::string& sql) {
         if (Peek().kind == TokKind::Not) {
+            if (depth_ >= kMaxParseDepth) {
+                out_.valid = false;
+                return false;
+            }
+            ++depth_;
             Consume();
             std::string inner;
-            if (!ParseNot(inner)) return false;
+            bool ok = ParseNot(inner);
+            --depth_;
+            if (!ok) return false;
             sql = "(NOT COALESCE((" + inner + "), 0))";
             return true;
         }
@@ -754,8 +783,15 @@ private:
 
     bool ParsePrimary(std::string& sql) {
         if (Peek().kind == TokKind::LParen) {
+            if (depth_ >= kMaxParseDepth) {
+                out_.valid = false;
+                return false;
+            }
+            ++depth_;
             Consume();
-            if (!ParseOr(sql)) return false;
+            bool ok = ParseOr(sql);
+            --depth_;
+            if (!ok) return false;
             if (Peek().kind != TokKind::RParen) return false;
             Consume();
             sql = "(" + sql + ")";
@@ -792,7 +828,10 @@ private:
         bool val_is_bracket = false;
         if (IsBinaryOp(op_tok.kind)) {
             const Token& vt = Peek();
-            if (vt.kind == TokKind::End || vt.kind == TokKind::RParen) {
+            if (vt.kind == TokKind::End || vt.kind == TokKind::RParen || vt.kind == TokKind::LParen) {
+                return false;
+            }
+            if (!vt.quoted && (IsBinaryOp(vt.kind) || IsUnaryFieldOp(vt.kind) || vt.kind == TokKind::Not)) {
                 return false;
             }
             if (vt.kind == TokKind::And || vt.kind == TokKind::Or) {
@@ -948,12 +987,12 @@ private:
         bool parsed_num = false;
         if (ftype == FIELD_DATETIME) {
             if (val_is_bracket) {
-                num_val = ParseNdeDateTimeExpr(static_cast<int64_t>(std::time(nullptr)), val_str.c_str(), nullptr);
+                num_val = ParseNdeDateTimeExpr(static_cast<int64_t>(_time64(nullptr)), val_str.c_str(), nullptr);
                 parsed_num = true;
             } else if (TryParseInt64Strict(val_str, num_val)) {
                 parsed_num = true;
             } else {
-                num_val = ParseNdeDateTimeExpr(static_cast<int64_t>(std::time(nullptr)), val_str.c_str(), nullptr);
+                num_val = ParseNdeDateTimeExpr(static_cast<int64_t>(_time64(nullptr)), val_str.c_str(), nullptr);
                 parsed_num = (num_val != 0);
             }
         } else if (ftype == FIELD_LENGTH) {
@@ -1020,7 +1059,7 @@ void RegisterNdeSqliteFunctions(sqlite3* db) {
 }
 
 int64_t ParseNdeDateTimeExpr(int64_t base_time, const wchar_t* expr, NdeTimeParseOut* out_tp) {
-    if (out_tp) {
+    if (IsValidPointer(out_tp)) {
         std::memset(out_tp, 0, sizeof(NdeTimeParseOut));
         out_tp->year = -1;
         out_tp->month = -1;
@@ -1031,9 +1070,11 @@ int64_t ParseNdeDateTimeExpr(int64_t base_time, const wchar_t* expr, NdeTimePars
         out_tp->weekday = -1;
         out_tp->offset_value = -1;
         out_tp->offset_unit = -1;
+    } else {
+        out_tp = nullptr;
     }
 
-    if (!expr || !expr[0]) return 0;
+    if (!IsValidPointer(expr) || !expr[0]) return 0;
 
     __time64_t now_t = (base_time > 0) ? static_cast<__time64_t>(base_time) : _time64(nullptr);
     struct tm tm_now = {};
@@ -1114,6 +1155,24 @@ int64_t ParseNdeDateTimeExpr(int64_t base_time, const wchar_t* expr, NdeTimePars
     int explicit_min = -1;
     int explicit_sec = -1;
 
+    auto add_rel_unit = [&](int64_t unit_sec) {
+        // Bound pending_num and rel_delta_sec (+/- 10,000 years) to prevent signed int64_t overflow
+        constexpr int64_t kMaxRelSec = 10000LL * 365LL * 86400LL;
+        int64_t max_count = kMaxRelSec / unit_sec;
+        int64_t clamped = std::max<int64_t>(-max_count, std::min<int64_t>(pending_num, max_count));
+        int64_t add_sec = clamped * unit_sec;
+        if (add_sec > 0 && rel_delta_sec > kMaxRelSec - add_sec) {
+            rel_delta_sec = kMaxRelSec;
+        } else if (add_sec < 0 && rel_delta_sec < -kMaxRelSec - add_sec) {
+            rel_delta_sec = -kMaxRelSec;
+        } else {
+            rel_delta_sec += add_sec;
+        }
+        has_rel_unit = true;
+        has_pending_num = false;
+        pending_num = 1;
+    };
+
     for (size_t wi = 0; wi < words.size(); ++wi) {
         const std::wstring& w = words[wi];
         int64_t num = 0;
@@ -1137,52 +1196,31 @@ int64_t ParseNdeDateTimeExpr(int64_t base_time, const wchar_t* expr, NdeTimePars
         }
         // Check relative units
         if (w == L"sec" || w == L"secs" || w == L"second" || w == L"seconds") {
-            rel_delta_sec += pending_num;
-            has_rel_unit = true;
-            has_pending_num = false;
-            pending_num = 1;
+            add_rel_unit(1LL);
             continue;
         }
         if (w == L"min" || w == L"mins" || w == L"minute" || w == L"minutes") {
-            rel_delta_sec += pending_num * 60LL;
-            has_rel_unit = true;
-            has_pending_num = false;
-            pending_num = 1;
+            add_rel_unit(60LL);
             continue;
         }
         if (w == L"hr" || w == L"hrs" || w == L"hour" || w == L"hours") {
-            rel_delta_sec += pending_num * 3600LL;
-            has_rel_unit = true;
-            has_pending_num = false;
-            pending_num = 1;
+            add_rel_unit(3600LL);
             continue;
         }
         if (w == L"day" || w == L"days") {
-            rel_delta_sec += pending_num * 86400LL;
-            has_rel_unit = true;
-            has_pending_num = false;
-            pending_num = 1;
+            add_rel_unit(86400LL);
             continue;
         }
         if (w == L"week" || w == L"weeks") {
-            rel_delta_sec += pending_num * 7LL * 86400LL;
-            has_rel_unit = true;
-            has_pending_num = false;
-            pending_num = 1;
+            add_rel_unit(7LL * 86400LL);
             continue;
         }
         if (w == L"month" || w == L"months") {
-            rel_delta_sec += pending_num * 30LL * 86400LL;
-            has_rel_unit = true;
-            has_pending_num = false;
-            pending_num = 1;
+            add_rel_unit(30LL * 86400LL);
             continue;
         }
         if (w == L"year" || w == L"years") {
-            rel_delta_sec += pending_num * 365LL * 86400LL;
-            has_rel_unit = true;
-            has_pending_num = false;
-            pending_num = 1;
+            add_rel_unit(365LL * 86400LL);
             continue;
         }
 
@@ -1225,12 +1263,16 @@ int64_t ParseNdeDateTimeExpr(int64_t base_time, const wchar_t* expr, NdeTimePars
             out_tp->offset_used = 1;
         }
         int64_t anchor = static_cast<int64_t>(now_t);
-        if (has_yesterday) anchor -= 86400LL;
-        else if (has_tomorrow) anchor += 86400LL;
+        if (has_yesterday && anchor > INT64_MIN + 86400LL) anchor -= 86400LL;
+        else if (has_tomorrow && anchor < INT64_MAX - 86400LL) anchor += 86400LL;
 
         if (has_ago || has_before || !has_from_now) {
+            if (rel_delta_sec > 0 && anchor < INT64_MIN + rel_delta_sec) return INT64_MIN;
+            if (rel_delta_sec < 0 && anchor > INT64_MAX + rel_delta_sec) return INT64_MAX;
             return anchor - rel_delta_sec;
         }
+        if (rel_delta_sec > 0 && anchor > INT64_MAX - rel_delta_sec) return INT64_MAX;
+        if (rel_delta_sec < 0 && anchor < INT64_MIN - rel_delta_sec) return INT64_MIN;
         return anchor + rel_delta_sec;
     }
 
@@ -1301,7 +1343,15 @@ bool CompileNdeQueryToSql(const wchar_t* query,
                           const std::vector<ColumnDef>& columns,
                           CompiledQuery& out_compiled) {
     out_compiled = CompiledQuery{};
-    if (!query || !query[0]) {
+    if (!query) {
+        out_compiled.valid = true;
+        return true;
+    }
+    if (!IsValidPointer(query)) {
+        out_compiled.valid = false;
+        return false;
+    }
+    if (!query[0]) {
         out_compiled.valid = true;
         return true;
     }

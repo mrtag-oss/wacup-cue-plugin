@@ -10,6 +10,8 @@
 #include <mferror.h>
 
 #include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -63,12 +65,27 @@ std::unordered_map<std::wstring, WmaProbeCacheEntry> g_wma_probe_cache;
 
 int64_t Ts100nsToSamples(LONGLONG ts_100ns, uint32_t sample_rate) {
     if (ts_100ns <= 0 || sample_rate == 0) return 0;
-    return (static_cast<int64_t>(ts_100ns) * static_cast<int64_t>(sample_rate) + 5000000LL) / 10000000LL;
+    constexpr int64_t kTicksPerSec = 10000000LL;
+    const int64_t ticks = static_cast<int64_t>(ts_100ns);
+    const int64_t sr = static_cast<int64_t>(sample_rate);
+    const int64_t secs = ticks / kTicksPerSec;
+    const int64_t rem = ticks % kTicksPerSec;
+    if (secs > (INT64_MAX - sr) / sr) {
+        return INT64_MAX;
+    }
+    return secs * sr + (rem * sr + (kTicksPerSec / 2)) / kTicksPerSec;
 }
 
 LONGLONG SamplesToTs100ns(int64_t samples, uint32_t sample_rate) {
     if (samples <= 0 || sample_rate == 0) return 0;
-    return static_cast<LONGLONG>((samples * 10000000LL) / static_cast<int64_t>(sample_rate));
+    constexpr int64_t kTicksPerSec = 10000000LL;
+    const int64_t sr = static_cast<int64_t>(sample_rate);
+    const int64_t secs = samples / sr;
+    const int64_t rem = samples % sr;
+    if (secs > (INT64_MAX - kTicksPerSec) / kTicksPerSec) {
+        return static_cast<LONGLONG>(INT64_MAX);
+    }
+    return static_cast<LONGLONG>(secs * kTicksPerSec + (rem * kTicksPerSec) / sr);
 }
 
 bool ConfigurePcmOutputType(IMFSourceReader* reader, int preferred_bps,
@@ -154,9 +171,13 @@ int64_t QueryReaderDuration100ns(IMFSourceReader* reader) {
     int64_t dur = 0;
     if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &var))) {
         if (var.vt == VT_UI8) {
-            dur = static_cast<int64_t>(var.uhVal.QuadPart);
+            if (var.uhVal.QuadPart <= static_cast<ULONGLONG>(INT64_MAX)) {
+                dur = static_cast<int64_t>(var.uhVal.QuadPart);
+            }
         } else if (var.vt == VT_I8) {
-            dur = static_cast<int64_t>(var.hVal.QuadPart);
+            if (var.hVal.QuadPart > 0) {
+                dur = static_cast<int64_t>(var.hVal.QuadPart);
+            }
         }
         PropVariantClear(&var);
     }
@@ -177,31 +198,54 @@ bool EnsureMfLoaded() {
     g_mf.attempted = true;
 
     ScopedComInit com;
-    g_mf.h_mfplat = LoadLibraryW(L"mfplat.dll");
-    g_mf.h_mfrw = LoadLibraryW(L"mfreadwrite.dll");
-    if (!g_mf.h_mfplat || !g_mf.h_mfrw) {
+    HMODULE h_mfplat = LoadLibraryW(L"mfplat.dll");
+    HMODULE h_mfrw = h_mfplat ? LoadLibraryW(L"mfreadwrite.dll") : nullptr;
+    auto cleanup = [&]() {
+        if (h_mfrw) {
+            FreeLibrary(h_mfrw);
+            h_mfrw = nullptr;
+        }
+        if (h_mfplat) {
+            FreeLibrary(h_mfplat);
+            h_mfplat = nullptr;
+        }
+    };
+    if (!h_mfplat || !h_mfrw) {
         DebugLog(L"EnsureMfLoaded: mfplat.dll or mfreadwrite.dll not available");
+        cleanup();
         return false;
     }
 
-    g_mf.startup = reinterpret_cast<MFStartupFn>(GetProcAddress(g_mf.h_mfplat, "MFStartup"));
-    g_mf.create_media_type = reinterpret_cast<MFCreateMediaTypeFn>(GetProcAddress(g_mf.h_mfplat, "MFCreateMediaType"));
-    g_mf.create_reader = reinterpret_cast<MFCreateSourceReaderFromURLFn>(
-        GetProcAddress(g_mf.h_mfrw, "MFCreateSourceReaderFromURL"));
+    auto fn_startup = reinterpret_cast<MFStartupFn>(GetProcAddress(h_mfplat, "MFStartup"));
+    auto fn_create_media_type = reinterpret_cast<MFCreateMediaTypeFn>(GetProcAddress(h_mfplat, "MFCreateMediaType"));
+    auto fn_create_reader = reinterpret_cast<MFCreateSourceReaderFromURLFn>(
+        GetProcAddress(h_mfrw, "MFCreateSourceReaderFromURL"));
 
-    if (!g_mf.startup || !g_mf.create_media_type || !g_mf.create_reader) {
+    if (!fn_startup || !fn_create_media_type || !fn_create_reader) {
         DebugLog(L"EnsureMfLoaded: missing Media Foundation entry points");
+        cleanup();
         return false;
     }
 
-    HRESULT hr = g_mf.startup(MF_VERSION, MFSTARTUP_LITE);
+    HRESULT hr = fn_startup(MF_VERSION, MFSTARTUP_LITE);
     if (FAILED(hr)) {
         // Retry with Vista/Win7 MF_VERSION (0x00010070) if built with newer header version
-        hr = g_mf.startup(0x00010070UL, MFSTARTUP_LITE);
+        hr = fn_startup(0x00010070UL, MFSTARTUP_LITE);
     }
-    g_mf.ready = SUCCEEDED(hr);
-    DebugLog(L"EnsureMfLoaded: ready=%d hr=0x%08lX", g_mf.ready ? 1 : 0, static_cast<unsigned long>(hr));
-    return g_mf.ready;
+    if (FAILED(hr)) {
+        DebugLog(L"EnsureMfLoaded: ready=0 hr=0x%08lX", static_cast<unsigned long>(hr));
+        cleanup();
+        return false;
+    }
+
+    g_mf.h_mfplat = h_mfplat;
+    g_mf.h_mfrw = h_mfrw;
+    g_mf.startup = fn_startup;
+    g_mf.create_media_type = fn_create_media_type;
+    g_mf.create_reader = fn_create_reader;
+    g_mf.ready = true;
+    DebugLog(L"EnsureMfLoaded: ready=1 hr=0x%08lX", static_cast<unsigned long>(hr));
+    return true;
 }
 
 bool ProbeWmaFile(const std::wstring& path, AudioFormatInfo& out_info) {
@@ -289,10 +333,8 @@ bool WmaTrackDecoder::Open(const std::wstring& path, int64_t start_sample, int64
         return false;
     }
 
-    HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (com_hr == S_OK || com_hr == S_FALSE) {
-        com_init_thread_id_ = static_cast<uint32_t>(GetCurrentThreadId());
-    }
+    ScopedComInit com;
+    com_init_thread_id_ = 0;
 
     IMFSourceReader* reader = nullptr;
     HRESULT hr = g_mf.create_reader(path.c_str(), nullptr, &reader);
@@ -382,16 +424,11 @@ bool WmaTrackDecoder::ContinueToRange(int64_t new_start_sample, int64_t new_end_
 
 void WmaTrackDecoder::Close() {
     if (reader_) {
+        ScopedComInit com;
         reader_->Release();
         reader_ = nullptr;
     }
-    if (com_init_thread_id_ != 0 &&
-        com_init_thread_id_ == static_cast<uint32_t>(GetCurrentThreadId())) {
-        CoUninitialize();
-        com_init_thread_id_ = 0;
-    } else if (com_init_thread_id_ != 0) {
-        com_init_thread_id_ = 0;
-    }
+    com_init_thread_id_ = 0;
     sample_rate_ = 0;
     channels_ = 0;
     output_bps_ = 16;
@@ -411,6 +448,7 @@ bool WmaTrackDecoder::SeekToAbsoluteSample(int64_t target_sample) {
     if (!reader_ || sample_rate_ == 0 || channels_ == 0) {
         return false;
     }
+    ScopedComInit com;
     if (target_sample < 0) target_sample = 0;
     const size_t frame_bytes = static_cast<size_t>(channels_) * (output_bps_ / 8);
     if (frame_bytes == 0) return false;
@@ -455,8 +493,9 @@ bool WmaTrackDecoder::SeekToAbsoluteSample(int64_t target_sample) {
             LONGLONG ts = 0;
             IMFSample* sample = nullptr;
             hr = reader_->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, &ts, &sample);
-            if (FAILED(hr)) {
+            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
                 if (sample) sample->Release();
+                stream_eof_ = true;
                 return false;
             }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
@@ -473,14 +512,19 @@ bool WmaTrackDecoder::SeekToAbsoluteSample(int64_t target_sample) {
             IMFMediaBuffer* buf = nullptr;
             BYTE* data = nullptr;
             DWORD len = 0;
+            bool locked = false;
             bool got_data = false;
             if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
-                if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data && len >= frame_bytes) {
-                    got_data = true;
+                if (SUCCEEDED(buf->Lock(&data, nullptr, &len))) {
+                    locked = true;
+                    if (data && len >= frame_bytes) {
+                        got_data = true;
+                    }
                 }
             }
 
             if (!got_data) {
+                if (locked) buf->Unlock();
                 if (buf) buf->Release();
                 sample->Release();
                 continue;
@@ -549,6 +593,7 @@ bool WmaTrackDecoder::RefillPcmBuffer() {
     if (!reader_ || stream_eof_) {
         return false;
     }
+    ScopedComInit com;
     const size_t frame_bytes = static_cast<size_t>(channels_) * (output_bps_ / 8);
     if (frame_bytes == 0) return false;
 
@@ -560,7 +605,7 @@ bool WmaTrackDecoder::RefillPcmBuffer() {
         LONGLONG ts = 0;
         IMFSample* sample = nullptr;
         HRESULT hr = reader_->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, &ts, &sample);
-        if (FAILED(hr)) {
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
             if (sample) sample->Release();
             stream_eof_ = true;
             return false;
@@ -578,14 +623,19 @@ bool WmaTrackDecoder::RefillPcmBuffer() {
         if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
             BYTE* data = nullptr;
             DWORD len = 0;
-            if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data && len >= frame_bytes) {
-                size_t aligned = (static_cast<size_t>(len) / frame_bytes) * frame_bytes;
-                pcm_buf_.assign(data, data + aligned);
-                pcm_read_pos_ = 0;
+            if (SUCCEEDED(buf->Lock(&data, nullptr, &len))) {
+                bool ok = (data && len >= frame_bytes);
+                if (ok) {
+                    size_t aligned = (static_cast<size_t>(len) / frame_bytes) * frame_bytes;
+                    pcm_buf_.assign(data, data + aligned);
+                    pcm_read_pos_ = 0;
+                }
                 buf->Unlock();
-                buf->Release();
-                sample->Release();
-                return true;
+                if (ok) {
+                    buf->Release();
+                    sample->Release();
+                    return true;
+                }
             }
             buf->Release();
         }
@@ -598,23 +648,30 @@ int WmaTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         return 0;
     }
 
+    constexpr size_t kMaxReadBytes = 16u * 1024u * 1024u;
+    if (max_bytes > kMaxReadBytes) {
+        max_bytes = kMaxReadBytes;
+    }
+
     const size_t frame_bytes = static_cast<size_t>(channels_) * (output_bps_ / 8);
     if (frame_bytes == 0) return -1;
 
-    size_t want_bytes = (max_bytes / frame_bytes) * frame_bytes;
+    size_t want_frames = max_bytes / frame_bytes;
     if (end_sample_ > 0) {
         int64_t rem_samples = end_sample_ - cur_abs_sample_;
         if (rem_samples <= 0) {
             eof_ = true;
             return 0;
         }
-        int64_t rem_bytes = rem_samples * static_cast<int64_t>(frame_bytes);
-        if (static_cast<int64_t>(want_bytes) > rem_bytes) {
-            want_bytes = static_cast<size_t>(rem_bytes);
+        if (static_cast<int64_t>(want_frames) > rem_samples) {
+            want_frames = static_cast<size_t>(rem_samples);
         }
     }
+    size_t want_bytes = want_frames * frame_bytes;
     if (want_bytes == 0) {
-        eof_ = true;
+        if (end_sample_ > 0 && cur_abs_sample_ >= end_sample_) {
+            eof_ = true;
+        }
         return 0;
     }
 

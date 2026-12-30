@@ -245,10 +245,11 @@ void ClearInfoCache() {
 struct PlaybackState {
     std::wstring current_file;
     std::wstring current_title;
-    int duration_ms = 0;
+    std::atomic<int> duration_ms{0};
     int sample_rate = 44100;
     bool using_winmm = false;
     bool out_opened = false;
+    bool savsa_inited = false;
 
     std::atomic<bool> paused{false};
     std::atomic<bool> kill_thread{false};
@@ -963,7 +964,7 @@ void __cdecl GetFileInfo(const in_char* file, in_char* title, int* length_in_ms)
     if (!file || !file[0]) {
         std::lock_guard<std::mutex> lock(g_meta_mtx);
         if (title) CopyWideSafe(title, GETFILEINFO_TITLE_LENGTH, g_play.current_title);
-        if (length_in_ms) *length_in_ms = g_play.duration_ms;
+        if (length_in_ms) *length_in_ms = g_play.duration_ms.load(std::memory_order_acquire);
         return;
     }
 
@@ -997,13 +998,13 @@ int __cdecl InfoBox(const in_char* file, HWND hwndParent) {
         std::lock_guard<std::mutex> lock(g_meta_mtx);
         path = g_play.current_file;
     }
-    if (path.empty()) return 0;
+    if (path.empty()) return 1;
 
     MidiSongInfo info;
     if (!GetMidiFileInfoCached(path, info)) {
         MessageBoxW(hwndParent, L"Unable to read MIDI file information.",
                     L"MIDI File Information", MB_OK | MB_ICONWARNING);
-        return 0;
+        return 1;
     }
     return ShowTrackInfoDialog(hwndParent, g_hinst, path, info);
 }
@@ -1043,7 +1044,7 @@ int __cdecl Play(const in_char* fn) {
         }
     }
 
-    g_play.duration_ms = static_cast<int>(song.info.duration_ms);
+    g_play.duration_ms.store(static_cast<int>(song.info.duration_ms), std::memory_order_release);
     g_play.paused.store(false, std::memory_order_release);
     g_play.kill_thread.store(false, std::memory_order_release);
     g_play.loop_playback.store(settings.loop_playback, std::memory_order_release);
@@ -1062,7 +1063,8 @@ int __cdecl Play(const in_char* fn) {
             if (g_mod.SetInfo) {
                 g_mod.SetInfo(0, 44, 2, 1);
             }
-            MidiLog(L"Started WinMM playback dev=%u dur=%dms", dev_id, g_play.duration_ms);
+            MidiLog(L"Started WinMM playback dev=%u dur=%dms", dev_id,
+                    g_play.duration_ms.load(std::memory_order_acquire));
             if (settings.auto_add_playlist_to_ml) {
                 ScheduleAutoAddPlaylistMidis();
             }
@@ -1106,6 +1108,7 @@ int __cdecl Play(const in_char* fn) {
     }
     if (g_mod.SAVSAInit) {
         g_mod.SAVSAInit(maxlatency, srate);
+        g_play.savsa_inited = true;
     }
 #ifndef _WIN64
     if (g_mod.VSASetInfo) {
@@ -1114,7 +1117,7 @@ int __cdecl Play(const in_char* fn) {
 #endif
 
     MidiLog(L"Started Software PCM Synth srate=%d presets=%d dur=%dms",
-            srate, bs.preset_count, g_play.duration_ms);
+            srate, bs.preset_count, g_play.duration_ms.load(std::memory_order_acquire));
 
     g_play.decode_thread = std::thread(PcmDecodeThreadMain);
     if (settings.auto_add_playlist_to_ml) {
@@ -1167,15 +1170,18 @@ void __cdecl Stop() {
         g_mod.outMod->Close();
         g_play.out_opened = false;
     }
-    if (g_mod.SAVSADeInit) {
-        g_mod.SAVSADeInit();
+    if (g_play.savsa_inited) {
+        if (g_mod.SAVSADeInit) {
+            g_mod.SAVSADeInit();
+        }
+        g_play.savsa_inited = false;
     }
     g_play.pcm_synth.reset();
     g_play.seek_needed.store(-1, std::memory_order_release);
 }
 
 int __cdecl GetLength() {
-    return g_play.duration_ms;
+    return g_play.duration_ms.load(std::memory_order_acquire);
 }
 
 int __cdecl GetOutputTime() {
@@ -1187,11 +1193,12 @@ int __cdecl GetOutputTime() {
     if (g_mod.outMod && g_play.out_opened) {
         int t = g_mod.outMod->GetOutputTime();
         if (t < 0) t = 0;
-        if (g_play.duration_ms > 0) {
+        int dur = g_play.duration_ms.load(std::memory_order_acquire);
+        if (dur > 0) {
             if (g_play.loop_playback.load(std::memory_order_acquire)) {
-                t %= g_play.duration_ms;
-            } else if (t > g_play.duration_ms) {
-                t = g_play.duration_ms;
+                t %= dur;
+            } else if (t > dur) {
+                t = dur;
             }
         }
         return t;
@@ -1201,8 +1208,9 @@ int __cdecl GetOutputTime() {
 
 void __cdecl SetOutputTime(int time_in_ms) {
     if (time_in_ms < 0) time_in_ms = 0;
-    if (g_play.duration_ms > 0 && time_in_ms > g_play.duration_ms) {
-        time_in_ms = g_play.duration_ms;
+    int dur = g_play.duration_ms.load(std::memory_order_acquire);
+    if (dur > 0 && time_in_ms > dur) {
+        time_in_ms = dur;
     }
     if (g_play.using_winmm) {
         g_play.winmm_player.SeekMs(static_cast<uint32_t>(time_in_ms));
@@ -1312,7 +1320,6 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
         midisynth::g_hinst = hinstDLL;
-        midisynth::MidiLog(L"DllMain DLL_PROCESS_ATTACH hinst=0x%p", hinstDLL);
     }
     return TRUE;
 }

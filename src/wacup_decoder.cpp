@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -102,22 +103,35 @@ bool ExtensionMatchesFileExtensionsW(const wchar_t* ext_list, const std::wstring
     return false;
 }
 
+bool LooksLikeUtf16AsciiExtList(const char* ext_list) {
+    if (!ext_list) return false;
+    if ((reinterpret_cast<uintptr_t>(ext_list) & 1u) != 0) return false;
+    const auto* b = reinterpret_cast<const unsigned char*>(ext_list);
+    // Verify bounded UTF-16LE ASCII pairs [c0, 0, c1, 0] step-by-step before ever calling wcslen,
+    // so narrow ANSI strings ("APE\0...", "A\0Desc\0\0", "\0") never cause out-of-bounds wide reads.
+    if (b[0] == 0 || b[0] >= 0x80) return false;
+    if (b[1] != 0) return false;
+    if (b[2] == 0 || b[2] >= 0x80) return false;
+    if (b[3] != 0) return false;
+    return true;
+}
+
 bool ExtensionMatchesModule(const In_Module* mod, const std::wstring& ext_w, const std::string& ext_a) {
-    if (!mod || !mod->FileExtensions) return false;
+    if (!mod || !mod->FileExtensions || mod->FileExtensions[0] == '\0') return false;
+    const bool is_utf16_ascii = LooksLikeUtf16AsciiExtList(mod->FileExtensions);
     // WACUP 0xFF000102+ input plugins use UTF-16LE FileExtensions; older Winamp plugins (0x100/0x101) use ANSI char*.
     const int ver_low = (mod->version & 0xFFFF);
     if (ver_low >= 0x102) {
-        if (ExtensionMatchesFileExtensionsW(reinterpret_cast<const wchar_t*>(mod->FileExtensions), ext_w)) {
-            return true;
+        if (is_utf16_ascii) {
+            return ExtensionMatchesFileExtensionsW(reinterpret_cast<const wchar_t*>(mod->FileExtensions), ext_w);
         }
-        // Fallback in case a 0x102 plugin still stores narrow FileExtensions
+        // Fallback in case a 0x102 plugin stores narrow ANSI FileExtensions
         return ExtensionMatchesFileExtensionsA(mod->FileExtensions, ext_a);
     }
     if (ExtensionMatchesFileExtensionsA(mod->FileExtensions, ext_a)) {
         return true;
     }
-    // Heuristic fallback if a plugin has UTF-16 ASCII ext list (byte[0] != 0, byte[1] == 0)
-    if (mod->FileExtensions[0] != 0 && mod->FileExtensions[1] == 0) {
+    if (is_utf16_ascii) {
         return ExtensionMatchesFileExtensionsW(reinterpret_cast<const wchar_t*>(mod->FileExtensions), ext_w);
     }
     return false;
@@ -355,7 +369,8 @@ bool ProbeViaWacupPlugin(const std::wstring& path, AudioFormatInfo& out_info) {
             if (srate > 0) info.sample_rate = static_cast<uint32_t>(srate);
             if (nch > 0) info.channels = static_cast<uint32_t>(nch);
             if (bps > 0) info.bits_per_sample = static_cast<uint32_t>(bps);
-            if (size > 0 && info.sample_rate > 0 && info.channels > 0 && info.bits_per_sample > 0) {
+            if (size > 0 && info.sample_rate > 0 && info.channels > 0 &&
+                info.bits_per_sample >= 8 && (info.bits_per_sample % 8) == 0) {
                 int64_t frame_bytes = static_cast<int64_t>(info.channels) * (info.bits_per_sample / 8);
                 if (frame_bytes > 0) {
                     info.total_samples = static_cast<int64_t>(size) / frame_bytes;
@@ -411,7 +426,7 @@ bool WacupExtendedDecoder::Open(const std::wstring& path, int64_t start_frames, 
     int srate = 0;
 
     intptr_t h = procs.ext_open(path.c_str(), &size, &bps, &nch, &srate);
-    if (!h || srate <= 0 || nch <= 0 || bps <= 0) {
+    if (!h || srate <= 0 || nch <= 0 || bps < 8 || (bps % 8) != 0) {
         if (h) procs.ext_close(h);
         return false;
     }
@@ -532,7 +547,14 @@ bool WacupExtendedDecoder::SkipForwardTo(int64_t target_abs, int* killswitch) {
             delivered_samples_ = std::max<int64_t>(0, cur_abs_sample_ - start_sample_);
             return true;
         }
-        cur_abs_sample_ += static_cast<int64_t>(got) / static_cast<int64_t>(frame_bytes);
+        int64_t frames_skipped = static_cast<int64_t>(got) / static_cast<int64_t>(frame_bytes);
+        if (frames_skipped <= 0) {
+            stream_eof_ = true;
+            eof_ = true;
+            delivered_samples_ = std::max<int64_t>(0, cur_abs_sample_ - start_sample_);
+            break;
+        }
+        cur_abs_sample_ += frames_skipped;
     }
     return true;
 }
@@ -570,9 +592,16 @@ bool WacupExtendedDecoder::SeekToTrackMs(int64_t rel_ms, int* killswitch) {
         intptr_t sz = -1;
         int b = preferred_bps_, nc = 0, sr = 0;
         handle_ = fn_open_(path_.c_str(), &sz, &b, &nc, &sr);
-        if (!handle_) return false;
+        if (!handle_ || sr <= 0 || nc <= 0 || b < 8 || (b % 8) != 0) {
+            if (handle_) {
+                fn_close_(handle_);
+                handle_ = 0;
+            }
+            return false;
+        }
         cur_abs_sample_ = 0;
         stream_eof_ = false;
+        eof_ = false;
     }
 
     if (!SkipForwardTo(target_abs, killswitch)) {
@@ -591,6 +620,11 @@ int WacupExtendedDecoder::ReadPcm(uint8_t* dst, size_t max_bytes, int* killswitc
         return 0;
     }
 
+    constexpr size_t kMaxReadBytes = 16u * 1024u * 1024u;
+    if (max_bytes > kMaxReadBytes) {
+        max_bytes = kMaxReadBytes;
+    }
+
     if (need_initial_skip_) {
         if (!SkipForwardTo(start_sample_, killswitch)) {
             return 0;
@@ -606,21 +640,23 @@ int WacupExtendedDecoder::ReadPcm(uint8_t* dst, size_t max_bytes, int* killswitc
     const size_t frame_bytes = static_cast<size_t>(channels_) * (bps_ / 8);
     if (frame_bytes == 0) return -1;
 
-    size_t want_bytes = (max_bytes / frame_bytes) * frame_bytes;
+    size_t want_frames = max_bytes / frame_bytes;
     if (end_sample_ > 0) {
         int64_t remaining_samples = end_sample_ - (start_sample_ + delivered_samples_);
         if (remaining_samples <= 0) {
             eof_ = true;
             return 0;
         }
-        int64_t remaining_bytes = remaining_samples * static_cast<int64_t>(frame_bytes);
-        if (static_cast<int64_t>(want_bytes) > remaining_bytes) {
-            want_bytes = static_cast<size_t>(remaining_bytes);
+        if (static_cast<int64_t>(want_frames) > remaining_samples) {
+            want_frames = static_cast<size_t>(remaining_samples);
         }
     }
 
+    size_t want_bytes = want_frames * frame_bytes;
     if (want_bytes == 0) {
-        eof_ = true;
+        if (end_sample_ > 0 && (start_sample_ + delivered_samples_) >= end_sample_) {
+            eof_ = true;
+        }
         return 0;
     }
 

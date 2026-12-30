@@ -94,18 +94,20 @@ struct TakProbeCacheEntry {
 std::mutex g_tak_probe_mutex;
 std::unordered_map<std::wstring, TakProbeCacheEntry> g_tak_probe_cache;
 
-HMODULE TryLoadTakDll(const std::wstring& search_dir) {
+HMODULE TryLoadTakDll(const std::wstring& search_dir, bool& loaded_by_us) {
+    loaded_by_us = false;
     if (HMODULE h = GetModuleHandleW(L"tak_deco_lib.dll")) {
         return h;
     }
 
-    auto try_path = [](const std::wstring& dir) -> HMODULE {
+    auto try_path = [&](const std::wstring& dir) -> HMODULE {
         if (dir.empty()) return nullptr;
         std::wstring p = dir;
         if (p.back() != L'\\' && p.back() != L'/') p.push_back(L'\\');
         p += L"tak_deco_lib.dll";
         if (FileExistsW(p)) {
             if (HMODULE h = LoadLibraryW(p.c_str())) {
+                loaded_by_us = true;
                 DebugLog(L"Loaded tak_deco_lib.dll from %ls", p.c_str());
                 return h;
             }
@@ -149,6 +151,7 @@ HMODULE TryLoadTakDll(const std::wstring& search_dir) {
 
     // Standard DLL search path fallback
     if (HMODULE h = LoadLibraryW(L"tak_deco_lib.dll")) {
+        loaded_by_us = true;
         DebugLog(L"Loaded tak_deco_lib.dll from system search path");
         return h;
     }
@@ -239,7 +242,8 @@ bool EnsureTakDecoLibLoaded(const std::wstring& search_dir) {
         return true;
     }
 
-    HMODULE dll = TryLoadTakDll(search_dir);
+    bool loaded_by_us = false;
+    HMODULE dll = TryLoadTakDll(search_dir, loaded_by_us);
     if (!dll) {
         return false;
     }
@@ -261,6 +265,9 @@ bool EnsureTakDecoLibLoaded(const std::wstring& search_dir) {
 
     if (!api.ssd_create_from_stream || !api.ssd_destroy || !api.ssd_valid ||
         !api.ssd_get_stream_info || !api.ssd_seek || !api.ssd_read_audio) {
+        if (loaded_by_us) {
+            FreeLibrary(dll);
+        }
         return false;
     }
 
@@ -420,7 +427,11 @@ bool TakTrackDecoder::Open(const std::wstring& path, int64_t start_sample, int64
         end_sample_ = std::max(start_sample_, end_sample);
     }
 
-    return SeekToTrackSample(0);
+    if (!SeekToTrackSample(0)) {
+        Close();
+        return false;
+    }
+    return true;
 }
 
 void TakTrackDecoder::Close() {
@@ -560,26 +571,28 @@ int TakTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
             const uint8_t* sp = frame + c * src_sample_bytes;
             int32_t sample24 = 0;
             if (src_bps_ == 8) {
-                sample24 = (static_cast<int32_t>(sp[0]) - 128) << 16;
+                sample24 = static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(sp[0]) - 128) << 16);
             } else if (src_bps_ == 16) {
-                int16_t s16 = static_cast<int16_t>(sp[0] | (sp[1] << 8));
-                sample24 = static_cast<int32_t>(s16) << 8;
+                int16_t s16 = static_cast<int16_t>(static_cast<uint16_t>(sp[0]) | (static_cast<uint16_t>(sp[1]) << 8));
+                sample24 = static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(s16)) << 8);
             } else if (src_bps_ == 24) {
-                sample24 = static_cast<int32_t>(sp[0]) |
-                           (static_cast<int32_t>(sp[1]) << 8) |
-                           (static_cast<int32_t>(static_cast<int8_t>(sp[2])) << 16);
+                uint32_t u = static_cast<uint32_t>(sp[0]) |
+                             (static_cast<uint32_t>(sp[1]) << 8) |
+                             (static_cast<uint32_t>(sp[2]) << 16);
+                if (u & 0x800000u) u |= 0xFF000000u;
+                sample24 = static_cast<int32_t>(u);
             }
 
             if (output_bps_ == 24) {
-                int32_t v = Clamp24(sample24);
-                out[0] = static_cast<uint8_t>(v & 0xFF);
-                out[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
-                out[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+                uint32_t v = static_cast<uint32_t>(Clamp24(sample24));
+                out[0] = static_cast<uint8_t>(v & 0xFFu);
+                out[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                out[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
                 out += 3;
             } else {
-                int16_t v = Clamp16(sample24 >> 8);
-                out[0] = static_cast<uint8_t>(v & 0xFF);
-                out[1] = static_cast<uint8_t>((static_cast<uint16_t>(v) >> 8) & 0xFF);
+                uint16_t v = static_cast<uint16_t>(Clamp16(sample24 >> 8));
+                out[0] = static_cast<uint8_t>(v & 0xFFu);
+                out[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
                 out += 2;
             }
         }

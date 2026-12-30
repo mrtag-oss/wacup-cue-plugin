@@ -6,8 +6,12 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <new>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -47,42 +51,45 @@ struct ZlibApi {
     InflateInit2Fn init2 = nullptr;
     InflateFn inflate = nullptr;
     InflateEndFn end = nullptr;
-    bool loaded = false;
 };
 
+std::once_flag g_zlib_once;
 ZlibApi g_zlib;
+std::atomic<uint64_t> g_mig_tmp_seq{0};
+
+constexpr size_t kMaxInitialDecompressCap = 64u * 1024u * 1024u;
+constexpr size_t kMaxDecompressedBytes    = 512u * 1024u * 1024u;
 
 bool EnsureZlibLoaded() {
-    if (g_zlib.loaded) return g_zlib.init2 && g_zlib.inflate && g_zlib.end;
-    g_zlib.loaded = true;
-
-    HMODULE h = GetModuleHandleW(L"zlib.dll");
-    if (!h) {
-        // Try same directory as this nde.dll
-        HMODULE self = nullptr;
-        if (GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(&EnsureZlibLoaded), &self)) {
-            wchar_t dll_path[MAX_PATH] = {};
-            if (GetModuleFileNameW(self, dll_path, MAX_PATH) > 0) {
-                std::wstring dir(dll_path);
-                size_t slash = dir.find_last_of(L"\\/");
-                if (slash != std::wstring::npos) {
-                    std::wstring zpath = dir.substr(0, slash + 1) + L"zlib.dll";
-                    h = LoadLibraryExW(zpath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    std::call_once(g_zlib_once, []() {
+        HMODULE h = GetModuleHandleW(L"zlib.dll");
+        if (!h) {
+            // Try same directory as this nde.dll
+            HMODULE self = nullptr;
+            if (GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCWSTR>(&EnsureZlibLoaded), &self)) {
+                wchar_t dll_path[MAX_PATH] = {};
+                if (GetModuleFileNameW(self, dll_path, MAX_PATH) > 0) {
+                    std::wstring dir(dll_path);
+                    size_t slash = dir.find_last_of(L"\\/");
+                    if (slash != std::wstring::npos) {
+                        std::wstring zpath = dir.substr(0, slash + 1) + L"zlib.dll";
+                        h = LoadLibraryExW(zpath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    }
                 }
             }
         }
-    }
-    if (!h) {
-        h = LoadLibraryW(L"zlib.dll");
-    }
-    if (!h) return false;
+        if (!h) {
+            h = LoadLibraryW(L"zlib.dll");
+        }
+        if (!h) return;
 
-    g_zlib.hmod = h;
-    g_zlib.init2 = reinterpret_cast<InflateInit2Fn>(GetProcAddress(h, "inflateInit2_"));
-    g_zlib.inflate = reinterpret_cast<InflateFn>(GetProcAddress(h, "inflate"));
-    g_zlib.end = reinterpret_cast<InflateEndFn>(GetProcAddress(h, "inflateEnd"));
+        g_zlib.hmod = h;
+        g_zlib.init2 = reinterpret_cast<InflateInit2Fn>(GetProcAddress(h, "inflateInit2_"));
+        g_zlib.inflate = reinterpret_cast<InflateFn>(GetProcAddress(h, "inflate"));
+        g_zlib.end = reinterpret_cast<InflateEndFn>(GetProcAddress(h, "inflateEnd"));
+    });
     return g_zlib.init2 && g_zlib.inflate && g_zlib.end;
 }
 
@@ -97,7 +104,13 @@ bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>& out) {
         CloseHandle(h);
         return false;
     }
-    out.resize(static_cast<size_t>(fsz.QuadPart));
+    try {
+        out.resize(static_cast<size_t>(fsz.QuadPart));
+    } catch (const std::bad_alloc&) {
+        CloseHandle(h);
+        out.clear();
+        return false;
+    }
     size_t total = 0;
     while (total < out.size()) {
         DWORD chunk = static_cast<DWORD>(std::min<size_t>(out.size() - total, 16u * 1024u * 1024u));
@@ -131,6 +144,7 @@ int64_t ReadLE64(const uint8_t* p) {
 
 bool DecompressGzip(const uint8_t* src, size_t src_len, size_t expected_out, std::vector<uint8_t>& out) {
     if (!EnsureZlibLoaded()) return false;
+    if (!src || src_len == 0 || src_len > kMaxDecompressedBytes) return false;
 
     ZStream zs = {};
     zs.next_in = src;
@@ -142,17 +156,44 @@ bool DecompressGzip(const uint8_t* src, size_t src_len, size_t expected_out, std
     }
 
     out.clear();
-    size_t cap = std::max<size_t>(expected_out, 65536);
-    out.resize(cap);
+    size_t cap = std::min<size_t>(std::max<size_t>(expected_out, 65536u), kMaxInitialDecompressCap);
+    try {
+        out.resize(cap);
+    } catch (const std::bad_alloc&) {
+        g_zlib.end(&zs);
+        out.clear();
+        return false;
+    }
 
+    size_t total_written = 0;
     int rc = 0;
     while (true) {
-        if (zs.total_out >= out.size()) {
-            out.resize(out.size() * 2);
+        if (total_written >= out.size()) {
+            if (out.size() >= kMaxDecompressedBytes) {
+                g_zlib.end(&zs);
+                out.clear();
+                return false;
+            }
+            size_t next_cap = (out.size() > kMaxDecompressedBytes / 2)
+                                  ? kMaxDecompressedBytes
+                                  : (out.size() * 2);
+            try {
+                out.resize(next_cap);
+            } catch (const std::bad_alloc&) {
+                g_zlib.end(&zs);
+                out.clear();
+                return false;
+            }
         }
-        zs.next_out = out.data() + zs.total_out;
-        zs.avail_out = static_cast<unsigned int>(out.size() - zs.total_out);
+        size_t avail = out.size() - total_written;
+        unsigned int chunk_out = static_cast<unsigned int>(
+            std::min<size_t>(avail, kMaxInitialDecompressCap));
+        zs.next_out = out.data() + total_written;
+        zs.avail_out = chunk_out;
         rc = g_zlib.inflate(&zs, 0);
+        size_t produced = static_cast<size_t>(chunk_out - zs.avail_out);
+        total_written += produced;
+
         if (rc == 1) { // Z_STREAM_END
             break;
         }
@@ -161,14 +202,25 @@ bool DecompressGzip(const uint8_t* src, size_t src_len, size_t expected_out, std
             out.clear();
             return false;
         }
-        if (zs.avail_in == 0 && zs.avail_out > 0) {
-            break;
+        if (produced == 0 && zs.avail_in == 0) {
+            // Truncated stream (exhausted input without Z_STREAM_END)
+            g_zlib.end(&zs);
+            out.clear();
+            return false;
+        }
+        if (total_written > kMaxDecompressedBytes) {
+            g_zlib.end(&zs);
+            out.clear();
+            return false;
         }
     }
 
-    size_t final_sz = zs.total_out;
     g_zlib.end(&zs);
-    out.resize(final_sz);
+    if (rc != 1) {
+        out.clear();
+        return false;
+    }
+    out.resize(total_written);
     return true;
 }
 
@@ -187,7 +239,12 @@ bool LoadNdeBuffer(const std::wstring& path, std::vector<uint8_t>& payload, uint
     if (std::memcmp(raw.data(), "NDETABLE", 8) == 0 || std::memcmp(raw.data(), "NDEINDEX", 8) == 0) {
         is_v2 = false;
         base_off = 8;
-        payload.assign(raw.begin() + 8, raw.end());
+        try {
+            payload.assign(raw.begin() + 8, raw.end());
+        } catch (const std::bad_alloc&) {
+            payload.clear();
+            return false;
+        }
         return true;
     }
 
@@ -293,9 +350,11 @@ bool MigrateLegacyNdeToSqlite(const std::wstring& dat_path, const std::wstring& 
         }
     }
 
-    // Fallback if .idx was missing or empty: record 0 always starts at dat_base
-    if (record_offsets.empty()) {
-        record_offsets.push_back(dat_base);
+    // Abort migration if .idx is missing or corrupt rather than wiping dat_path with a 0-row DB
+    if (record_offsets.size() < 2) {
+        NdeDebugLog(L"MigrateLegacyNdeToSqlite: missing or corrupt .idx (%zu entries) for %ls; aborting",
+                    record_offsets.size(), dat_path.c_str());
+        return false;
     }
 
     auto read_record_fields = [&](uint32_t start_pos, auto&& cb) {
@@ -305,12 +364,12 @@ bool MigrateLegacyNdeToSqlite(const std::wstring& dat_path, const std::wstring& 
         while (pos >= dat_base && guard++ < 512) {
             if (!visited.insert(pos).second) break;
             size_t off = static_cast<size_t>(pos - dat_base);
-            if (off + 14 > dat_buf.size()) break;
+            if (off >= dat_buf.size() || dat_buf.size() - off < 14) break;
             uint8_t fid = dat_buf[off];
             uint8_t ftype = dat_buf[off + 1];
             uint32_t fsz = ReadLE32(dat_buf.data() + off + 2);
             uint32_t next_pos = ReadLE32(dat_buf.data() + off + 6);
-            if (off + 14 + fsz > dat_buf.size()) break;
+            if (fsz > dat_buf.size() - off - 14) break;
             cb(fid, ftype, dat_buf.data() + off + 14, fsz);
             pos = next_pos;
         }
@@ -321,6 +380,7 @@ bool MigrateLegacyNdeToSqlite(const std::wstring& dat_path, const std::wstring& 
     std::unordered_map<uint8_t, uint8_t> col_types;
     read_record_fields(record_offsets[0], [&](uint8_t fid, uint8_t ftype, const uint8_t* data, uint32_t sz) {
         if (ftype == FIELD_COLUMN && sz >= 3) {
+            if (col_types.count(fid) != 0) return;
             uint8_t dtype = data[0];
             uint8_t nlen = data[2];
             if (3u + nlen <= sz) {
@@ -356,8 +416,12 @@ bool MigrateLegacyNdeToSqlite(const std::wstring& dat_path, const std::wstring& 
         });
     }
 
-    // 3. Create temporary SQLite database and populate everything inside one fast transaction
-    std::wstring tmp_path = dat_path + L".sqlite_mig_tmp";
+    // 3. Create unique temporary SQLite database and populate everything inside one fast transaction
+    const uint64_t tmp_seq = g_mig_tmp_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::wstring tmp_path = dat_path + L".sqlite_mig_" +
+                            std::to_wstring(GetCurrentProcessId()) + L"_" +
+                            std::to_wstring(GetCurrentThreadId()) + L"_" +
+                            std::to_wstring(tmp_seq);
     DeleteFileW(tmp_path.c_str());
     DeleteFileW((tmp_path + L"-wal").c_str());
     DeleteFileW((tmp_path + L"-shm").c_str());
@@ -518,13 +582,23 @@ bool MigrateLegacyNdeToSqlite(const std::wstring& dat_path, const std::wstring& 
 
     // Back up original NDE files once (never overwrite an existing .nde_bak!)
     std::wstring dat_bak = dat_path + L".nde_bak";
-    if (GetFileAttributesW(dat_bak.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        CopyFileW(dat_path.c_str(), dat_bak.c_str(), TRUE);
+    if (!CopyFileW(dat_path.c_str(), dat_bak.c_str(), TRUE)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_EXISTS) {
+            DeleteFileW(tmp_path.c_str());
+            NdeDebugLog(L"MigrateLegacyNdeToSqlite: backup CopyFileW failed for %ls (err=%lu); aborting",
+                        dat_path.c_str(), err);
+            return false;
+        }
     }
     if (!idx_path.empty() && GetFileAttributesW(idx_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
         std::wstring idx_bak = idx_path + L".nde_bak";
-        if (GetFileAttributesW(idx_bak.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            CopyFileW(idx_path.c_str(), idx_bak.c_str(), TRUE);
+        if (!CopyFileW(idx_path.c_str(), idx_bak.c_str(), TRUE)) {
+            DWORD err = GetLastError();
+            if (err != ERROR_FILE_EXISTS) {
+                NdeDebugLog(L"MigrateLegacyNdeToSqlite: warning: idx backup CopyFileW failed for %ls (err=%lu)",
+                            idx_path.c_str(), err);
+            }
         }
     }
 

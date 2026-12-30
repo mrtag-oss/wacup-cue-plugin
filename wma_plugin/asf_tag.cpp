@@ -214,7 +214,7 @@ void ParseStreamProperties(const uint8_t* payload, size_t len, AsfTagCollection&
     if (!GuidEquals(payload, kGuidAsfAudioMedia)) return;
 
     uint32_t ts_len = ReadLE32(payload + 40);
-    if (ts_len < 16 || 54 + static_cast<size_t>(ts_len) > len) return;
+    if (ts_len < 16 || ts_len > len - 54) return;
 
     const uint8_t* wfx = payload + 54;
     uint16_t fmt_tag = ReadLE16(wfx + 0);
@@ -315,7 +315,7 @@ void ParseHeaderExtension(const uint8_t* payload, size_t len, AsfTagCollection& 
     if (len < 22) return;
     uint32_t ext_size = ReadLE32(payload + 18);
     size_t start = 22;
-    size_t end = std::min(len, start + static_cast<size_t>(ext_size));
+    size_t end = start + std::min<size_t>(len - start, static_cast<size_t>(ext_size));
     size_t pos = start;
     while (pos + 24 <= end) {
         const uint8_t* sub_guid = payload + pos;

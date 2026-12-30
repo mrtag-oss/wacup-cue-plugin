@@ -164,15 +164,18 @@ bool EnsureLibFlacLoaded(const std::wstring& search_dir) {
         return true;
     }
 
+    bool loaded_by_us = false;
     HMODULE h = GetModuleHandleW(L"libflac.dll");
     if (!h) {
         h = LoadLibraryW(L"libflac.dll");
+        if (h) loaded_by_us = true;
     }
     if (!h && !search_dir.empty()) {
         std::wstring full = search_dir;
         if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full += L'\\';
         full += L"libflac.dll";
         h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (h) loaded_by_us = true;
     }
     if (!h) {
         // Try directory of host executable (WACUP root)
@@ -181,6 +184,7 @@ bool EnsureLibFlacLoaded(const std::wstring& search_dir) {
             std::wstring dir = GetDirectoryOfPath(exe_path);
             std::wstring full = dir + L"\\libflac.dll";
             h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (h) loaded_by_us = true;
         }
     }
     if (!h) {
@@ -193,6 +197,7 @@ bool EnsureLibFlacLoaded(const std::wstring& search_dir) {
                 std::wstring parent = GetDirectoryOfPath(GetDirectoryOfPath(dll_path));
                 std::wstring full = parent + L"\\libflac.dll";
                 h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                if (h) loaded_by_us = true;
             }
         }
     }
@@ -200,29 +205,38 @@ bool EnsureLibFlacLoaded(const std::wstring& search_dir) {
         return false;
     }
 
-    g_flac_api.hmod = h;
-    g_flac_api.decoder_new = reinterpret_cast<decltype(g_flac_api.decoder_new)>(
+    LibFlacApi api;
+    api.hmod = h;
+    api.decoder_new = reinterpret_cast<decltype(api.decoder_new)>(
         GetProcAddress(h, "FLAC__stream_decoder_new"));
-    g_flac_api.decoder_delete = reinterpret_cast<decltype(g_flac_api.decoder_delete)>(
+    api.decoder_delete = reinterpret_cast<decltype(api.decoder_delete)>(
         GetProcAddress(h, "FLAC__stream_decoder_delete"));
-    g_flac_api.decoder_set_md5_checking = reinterpret_cast<decltype(g_flac_api.decoder_set_md5_checking)>(
+    api.decoder_set_md5_checking = reinterpret_cast<decltype(api.decoder_set_md5_checking)>(
         GetProcAddress(h, "FLAC__stream_decoder_set_md5_checking"));
-    g_flac_api.decoder_init_stream = reinterpret_cast<decltype(g_flac_api.decoder_init_stream)>(
+    api.decoder_init_stream = reinterpret_cast<decltype(api.decoder_init_stream)>(
         GetProcAddress(h, "FLAC__stream_decoder_init_stream"));
-    g_flac_api.decoder_process_until_end_of_metadata = reinterpret_cast<decltype(g_flac_api.decoder_process_until_end_of_metadata)>(
+    api.decoder_process_until_end_of_metadata = reinterpret_cast<decltype(api.decoder_process_until_end_of_metadata)>(
         GetProcAddress(h, "FLAC__stream_decoder_process_until_end_of_metadata"));
-    g_flac_api.decoder_process_single = reinterpret_cast<decltype(g_flac_api.decoder_process_single)>(
+    api.decoder_process_single = reinterpret_cast<decltype(api.decoder_process_single)>(
         GetProcAddress(h, "FLAC__stream_decoder_process_single"));
-    g_flac_api.decoder_seek_absolute = reinterpret_cast<decltype(g_flac_api.decoder_seek_absolute)>(
+    api.decoder_seek_absolute = reinterpret_cast<decltype(api.decoder_seek_absolute)>(
         GetProcAddress(h, "FLAC__stream_decoder_seek_absolute"));
-    g_flac_api.decoder_flush = reinterpret_cast<decltype(g_flac_api.decoder_flush)>(
+    api.decoder_flush = reinterpret_cast<decltype(api.decoder_flush)>(
         GetProcAddress(h, "FLAC__stream_decoder_flush"));
-    g_flac_api.decoder_finish = reinterpret_cast<decltype(g_flac_api.decoder_finish)>(
+    api.decoder_finish = reinterpret_cast<decltype(api.decoder_finish)>(
         GetProcAddress(h, "FLAC__stream_decoder_finish"));
-    g_flac_api.decoder_get_state = reinterpret_cast<decltype(g_flac_api.decoder_get_state)>(
+    api.decoder_get_state = reinterpret_cast<decltype(api.decoder_get_state)>(
         GetProcAddress(h, "FLAC__stream_decoder_get_state"));
 
-    return g_flac_api.IsReady();
+    if (!api.IsReady()) {
+        if (loaded_by_us) {
+            FreeLibrary(h);
+        }
+        return false;
+    }
+
+    g_flac_api = api;
+    return true;
 }
 
 bool ProbeFlacFile(const std::wstring& path, AudioFormatInfo& out_info) {
@@ -270,8 +284,10 @@ bool ProbeFlacFile(const std::wstring& path, AudioFormatInfo& out_info) {
                             ((static_cast<uint32_t>(id3_rest[3] & 0x7F)) << 14) |
                             ((static_cast<uint32_t>(id3_rest[4] & 0x7F)) << 7) |
                             (static_cast<uint32_t>(id3_rest[5] & 0x7F));
+        // Byte 5 of the 10-byte ID3v2 header is id3_rest[1]; bit 0x10 indicates a 10-byte ID3v2.4 footer.
+        uint64_t skip_bytes = static_cast<uint64_t>(id3_size) + ((id3_rest[1] & 0x10u) ? 10ULL : 0ULL);
         LARGE_INTEGER skip = {};
-        skip.QuadPart = static_cast<LONGLONG>(id3_size);
+        skip.QuadPart = static_cast<LONGLONG>(skip_bytes);
         if (!SetFilePointerEx(h, skip, nullptr, FILE_CURRENT) || !ReadExact(h, magic, 4)) {
             CloseHandle(h);
             return false;
@@ -601,16 +617,20 @@ bool FlacTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
     if (max_rel > 0 && rel_sample > max_rel) rel_sample = max_rel;
 
     int64_t abs_target = start_sample_ + rel_sample;
-    ClearFifo();
-    clip_min_sample_ = abs_target;
-    delivered_samples_ = rel_sample;
-    stream_eof_ = false;
-    eof_ = (end_sample_ > 0 && abs_target >= end_sample_);
-    error_ = false;
-
-    if (eof_) {
+    if (end_sample_ > 0 && abs_target >= end_sample_) {
+        ClearFifo();
+        clip_min_sample_ = abs_target;
+        delivered_samples_ = rel_sample;
+        stream_eof_ = false;
+        eof_ = true;
+        error_ = false;
         return true;
     }
+
+    const int64_t prev_clip_min = clip_min_sample_;
+    ClearFifo();
+    clip_min_sample_ = abs_target;
+    error_ = false;
 
     auto* dec = static_cast<FLAC__StreamDecoder*>(decoder_);
     FLAC__StreamDecoderState st = g_flac_api.decoder_get_state(dec);
@@ -621,9 +641,15 @@ bool FlacTrackDecoder::SeekToTrackSample(int64_t rel_sample) {
     if (!g_flac_api.decoder_seek_absolute(dec, static_cast<uint64_t>(abs_target))) {
         g_flac_api.decoder_flush(dec);
         if (!g_flac_api.decoder_seek_absolute(dec, static_cast<uint64_t>(abs_target))) {
+            ClearFifo();
+            clip_min_sample_ = prev_clip_min;
             return false;
         }
     }
+
+    delivered_samples_ = rel_sample;
+    stream_eof_ = false;
+    eof_ = false;
     return true;
 }
 
@@ -632,8 +658,13 @@ void FlacTrackDecoder::AppendFramePcm(const void* frame_ptr, const int32_t* cons
     const uint32_t blocksize = frame->header.blocksize;
     const uint32_t nch = frame->header.channels;
     const uint32_t src_bps = frame->header.bits_per_sample;
-    if (blocksize == 0 || nch == 0 || nch > 8) {
+    if (blocksize == 0 || nch == 0 || nch > 8 || nch != channels_ || src_bps < 4 || src_bps > 32) {
         return;
+    }
+    for (uint32_t ch = 0; ch < nch; ++ch) {
+        if (!buffers[ch]) {
+            return;
+        }
     }
 
     int64_t frame_start = 0;
@@ -676,17 +707,17 @@ void FlacTrackDecoder::AppendFramePcm(const void* frame_ptr, const int32_t* cons
     if (output_bps_ == 16) {
         for (uint32_t i = i_start; i < i_end; ++i) {
             for (uint32_t ch = 0; ch < nch; ++ch) {
-                int32_t s = buffers[ch][i];
+                int64_t s = static_cast<int64_t>(buffers[ch][i]);
                 if (src_bps < 16) {
-                    s <<= (16 - src_bps);
+                    s *= (1LL << (16 - src_bps));
                 } else if (src_bps > 16) {
                     s >>= (src_bps - 16);
                 }
                 if (s > 32767) s = 32767;
                 if (s < -32768) s = -32768;
-                int16_t v = static_cast<int16_t>(s);
-                out[0] = static_cast<uint8_t>(v & 0xFF);
-                out[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+                uint16_t v = static_cast<uint16_t>(static_cast<int16_t>(s));
+                out[0] = static_cast<uint8_t>(v & 0xFFu);
+                out[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
                 out += 2;
             }
         }
@@ -694,17 +725,18 @@ void FlacTrackDecoder::AppendFramePcm(const void* frame_ptr, const int32_t* cons
         // 24-bit signed little-endian PCM
         for (uint32_t i = i_start; i < i_end; ++i) {
             for (uint32_t ch = 0; ch < nch; ++ch) {
-                int32_t s = buffers[ch][i];
+                int64_t s = static_cast<int64_t>(buffers[ch][i]);
                 if (src_bps < 24) {
-                    s <<= (24 - src_bps);
+                    s *= (1LL << (24 - src_bps));
                 } else if (src_bps > 24) {
                     s >>= (src_bps - 24);
                 }
                 if (s > 8388607) s = 8388607;
                 if (s < -8388608) s = -8388608;
-                out[0] = static_cast<uint8_t>(s & 0xFF);
-                out[1] = static_cast<uint8_t>((s >> 8) & 0xFF);
-                out[2] = static_cast<uint8_t>((s >> 16) & 0xFF);
+                uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(s));
+                out[0] = static_cast<uint8_t>(v & 0xFFu);
+                out[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                out[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
                 out += 3;
             }
         }
@@ -720,10 +752,15 @@ int FlacTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         return 0;
     }
 
+    constexpr size_t kMaxReadBytes = 16u * 1024u * 1024u;
+    if (max_bytes > kMaxReadBytes) {
+        max_bytes = kMaxReadBytes;
+    }
+
     const size_t frame_bytes = static_cast<size_t>(channels_) * (output_bps_ / 8);
     if (frame_bytes == 0) return -1;
-    max_bytes = (max_bytes / frame_bytes) * frame_bytes;
-    if (max_bytes == 0) return 0;
+    size_t want_frames = max_bytes / frame_bytes;
+    if (want_frames == 0) return 0;
 
     if (end_sample_ > 0) {
         int64_t remaining_samples = end_sample_ - (start_sample_ + delivered_samples_);
@@ -731,11 +768,11 @@ int FlacTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
             eof_ = true;
             return 0;
         }
-        int64_t remaining_bytes = remaining_samples * static_cast<int64_t>(frame_bytes);
-        if (static_cast<int64_t>(max_bytes) > remaining_bytes) {
-            max_bytes = static_cast<size_t>(remaining_bytes);
+        if (static_cast<int64_t>(want_frames) > remaining_samples) {
+            want_frames = static_cast<size_t>(remaining_samples);
         }
     }
+    max_bytes = want_frames * frame_bytes;
 
     auto* dec = static_cast<FLAC__StreamDecoder*>(decoder_);
     while ((pcm_fifo_.size() - pcm_fifo_pos_) < max_bytes && !stream_eof_) {

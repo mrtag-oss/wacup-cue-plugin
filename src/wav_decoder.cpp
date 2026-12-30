@@ -81,9 +81,10 @@ bool ParseWavHeader(HANDLE h, uint64_t file_size, WavHeader& out) {
             uint8_t ds64[24] = {};
             if (!ReadExactBytes(h, ds64, 24)) break;
             rf64_data_size = ReadLE64(ds64 + 8);
-            if (csize > 24) {
+            uint64_t skip_len = (static_cast<uint64_t>(csize) - 24ULL) + (csize & 1u);
+            if (skip_len > 0) {
                 LARGE_INTEGER skip = {};
-                skip.QuadPart = static_cast<LONGLONG>(csize - 24 + (csize & 1));
+                skip.QuadPart = static_cast<LONGLONG>(skip_len);
                 if (!SetFilePointerEx(h, skip, nullptr, FILE_CURRENT)) break;
             }
         } else if (std::memcmp(chdr, "fmt ", 4) == 0 && csize >= 16) {
@@ -115,9 +116,10 @@ bool ParseWavHeader(HANDLE h, uint64_t file_size, WavHeader& out) {
             out.is_float = (out.format_tag == 3);
             got_fmt = true;
 
-            if (csize > to_read) {
+            uint64_t skip_len = (static_cast<uint64_t>(csize) - to_read) + (csize & 1u);
+            if (skip_len > 0) {
                 LARGE_INTEGER skip = {};
-                skip.QuadPart = static_cast<LONGLONG>(csize - to_read + (csize & 1));
+                skip.QuadPart = static_cast<LONGLONG>(skip_len);
                 if (!SetFilePointerEx(h, skip, nullptr, FILE_CURRENT)) break;
             }
         } else if (std::memcmp(chdr, "data", 4) == 0) {
@@ -135,12 +137,14 @@ bool ParseWavHeader(HANDLE h, uint64_t file_size, WavHeader& out) {
                 if (out.data_bytes == 0 || out.data_bytes > avail) {
                     out.data_bytes = avail;
                 }
+            } else {
+                out.data_bytes = 0;
             }
             got_data = true;
             break;
         } else {
             LARGE_INTEGER skip = {};
-            skip.QuadPart = static_cast<LONGLONG>(csize + (csize & 1));
+            skip.QuadPart = static_cast<LONGLONG>(static_cast<uint64_t>(csize) + (csize & 1u));
             if (!SetFilePointerEx(h, skip, nullptr, FILE_CURRENT)) break;
         }
     }
@@ -174,15 +178,15 @@ inline int16_t Clamp16(int32_t v) {
 
 inline void WriteSample(uint8_t*& out, int32_t sample24, uint32_t out_bps) {
     if (out_bps == 24) {
-        int32_t v = Clamp24(sample24);
-        out[0] = static_cast<uint8_t>(v & 0xFF);
-        out[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
-        out[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+        uint32_t v = static_cast<uint32_t>(Clamp24(sample24));
+        out[0] = static_cast<uint8_t>(v & 0xFFu);
+        out[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        out[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
         out += 3;
     } else {
-        int16_t s = Clamp16(sample24 >> 8);
-        out[0] = static_cast<uint8_t>(s & 0xFF);
-        out[1] = static_cast<uint8_t>((static_cast<uint16_t>(s) >> 8) & 0xFF);
+        uint16_t s = static_cast<uint16_t>(Clamp16(sample24 >> 8));
+        out[0] = static_cast<uint8_t>(s & 0xFFu);
+        out[1] = static_cast<uint8_t>((s >> 8) & 0xFFu);
         out += 2;
     }
 }
@@ -288,7 +292,11 @@ bool WavTrackDecoder::Open(const std::wstring& path, int64_t start_sample, int64
         end_sample_ = std::max(start_sample_, end_sample);
     }
 
-    return SeekToTrackSample(0);
+    if (!SeekToTrackSample(0)) {
+        Close();
+        return false;
+    }
+    return true;
 }
 
 void WavTrackDecoder::Close() {
@@ -361,7 +369,7 @@ int WavTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
     }
 
     const size_t out_frame_bytes = static_cast<size_t>(channels_) * (output_bps_ / 8);
-    if (out_frame_bytes == 0) return -1;
+    if (out_frame_bytes == 0 || src_block_align_ == 0) return -1;
 
     int64_t remaining_samples = end_sample_ - (start_sample_ + delivered_samples_);
     if (remaining_samples <= 0) {
@@ -369,10 +377,13 @@ int WavTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         return 0;
     }
 
-    int64_t max_frames = static_cast<int64_t>(max_bytes / out_frame_bytes);
-    if (max_frames <= 0) return 0;
+    constexpr size_t kMaxOutBytes = 16u * 1024u * 1024u;
+    constexpr size_t kMaxRawBytes = 4u * 1024u * 1024u;
+    int64_t max_frames_out = static_cast<int64_t>(std::min<size_t>(max_bytes, kMaxOutBytes) / out_frame_bytes);
+    int64_t max_frames_raw = static_cast<int64_t>(kMaxRawBytes / src_block_align_);
+    if (max_frames_out <= 0 || max_frames_raw <= 0) return 0;
 
-    int64_t frames_to_read = std::min(remaining_samples, max_frames);
+    int64_t frames_to_read = std::min(remaining_samples, std::min(max_frames_out, max_frames_raw));
     size_t raw_bytes_needed = static_cast<size_t>(frames_to_read) * src_block_align_;
 
     // Fast zero-copy path when source matches output format directly (16-bit or 24-bit packed PCM)
@@ -388,8 +399,19 @@ int WavTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
             eof_ = true;
             return 0;
         }
-        size_t complete_bytes = (static_cast<size_t>(got) / out_frame_bytes) * out_frame_bytes;
+        size_t remainder = static_cast<size_t>(got) % src_block_align_;
+        if (remainder != 0) {
+            LARGE_INTEGER back = {};
+            back.QuadPart = -static_cast<LONGLONG>(remainder);
+            SetFilePointerEx(static_cast<HANDLE>(file_handle_), back, nullptr, FILE_CURRENT);
+        }
+        size_t complete_bytes = static_cast<size_t>(got) - remainder;
         int64_t frames_got = static_cast<int64_t>(complete_bytes / out_frame_bytes);
+        if (frames_got == 0) {
+            stream_eof_ = true;
+            eof_ = true;
+            return 0;
+        }
         delivered_samples_ += frames_got;
         if (start_sample_ + delivered_samples_ >= end_sample_) {
             eof_ = true;
@@ -411,6 +433,13 @@ int WavTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         stream_eof_ = true;
         eof_ = true;
         return 0;
+    }
+
+    size_t remainder = static_cast<size_t>(got) % src_block_align_;
+    if (remainder != 0) {
+        LARGE_INTEGER back = {};
+        back.QuadPart = -static_cast<LONGLONG>(remainder);
+        SetFilePointerEx(static_cast<HANDLE>(file_handle_), back, nullptr, FILE_CURRENT);
     }
 
     size_t frames_got = static_cast<size_t>(got) / src_block_align_;
@@ -436,19 +465,21 @@ int WavTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
                 } else {
                     std::memcpy(&fv, sp, 8);
                 }
+                if (!std::isfinite(fv)) fv = 0.0;
                 if (fv > 1.0) fv = 1.0;
                 if (fv < -1.0) fv = -1.0;
                 sample24 = static_cast<int32_t>(std::lrint(fv * 8388607.0));
             } else if (src_bps_ == 8) {
-                sample24 = (static_cast<int32_t>(sp[0]) - 128) << 16;
+                sample24 = static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(sp[0]) - 128) << 16);
             } else if (src_bps_ == 16) {
                 int16_t s16 = static_cast<int16_t>(ReadLE16(sp));
-                sample24 = static_cast<int32_t>(s16) << 8;
+                sample24 = static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(s16)) << 8);
             } else if (src_bps_ == 24) {
-                int32_t s24 = static_cast<int32_t>(sp[0]) |
-                              (static_cast<int32_t>(sp[1]) << 8) |
-                              (static_cast<int32_t>(static_cast<int8_t>(sp[2])) << 16);
-                sample24 = s24;
+                uint32_t u = static_cast<uint32_t>(sp[0]) |
+                             (static_cast<uint32_t>(sp[1]) << 8) |
+                             (static_cast<uint32_t>(sp[2]) << 16);
+                if (u & 0x800000u) u |= 0xFF000000u;
+                sample24 = static_cast<int32_t>(u);
             } else if (src_bps_ == 32) {
                 int32_t s32 = static_cast<int32_t>(ReadLE32(sp));
                 sample24 = s32 >> 8;

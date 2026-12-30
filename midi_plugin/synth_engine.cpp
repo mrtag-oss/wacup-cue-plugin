@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -120,12 +121,43 @@ tsf* SoundBankCache::AcquireInstance(const std::wstring& requested_path, BankSta
         }
     }
 
-    tsf* loaded = tsf_load_memory(bank.sf2_bytes.data(), static_cast<int>(bank.sf2_bytes.size()));
+    tsf* loaded = nullptr;
+    if (!bank.sf2_bytes.empty() && bank.sf2_bytes.size() <= static_cast<size_t>(INT_MAX)) {
+        loaded = tsf_load_memory(bank.sf2_bytes.data(), static_cast<int>(bank.sf2_bytes.size()));
+    }
+    if (!loaded) {
+        // If tsf_load_memory failed on a custom bank, fall back to Windows default gm.dls
+        std::wstring def = GetWindowsDefaultDlsPath();
+        uint64_t def_mtime = 0, def_fsize = 0;
+        if (def != resolved && GetFileStamp(def, def_mtime, def_fsize)) {
+            if (g_cached_tsf && g_cached_path == def &&
+                g_cached_mtime == def_mtime && g_cached_size == def_fsize) {
+                if (out_status) *out_status = g_cached_status;
+                return tsf_copy(g_cached_tsf);
+            }
+            LoadedSoundBank def_bank;
+            std::string def_err;
+            if (LoadSoundBankFile(def, def_bank, &def_err) &&
+                !def_bank.sf2_bytes.empty() &&
+                def_bank.sf2_bytes.size() <= static_cast<size_t>(INT_MAX)) {
+                loaded = tsf_load_memory(def_bank.sf2_bytes.data(),
+                                         static_cast<int>(def_bank.sf2_bytes.size()));
+                if (loaded) {
+                    bank = std::move(def_bank);
+                    resolved = std::move(def);
+                    mtime = def_mtime;
+                    fsize = def_fsize;
+                }
+            }
+        }
+    }
     if (!loaded) {
         BankStatus st;
         st.loaded = false;
         st.resolved_path = resolved;
-        st.error = "TinySoundFont failed to load SoundFont2 image";
+        st.error = (bank.sf2_bytes.size() > static_cast<size_t>(INT_MAX))
+                       ? "SoundFont2 image exceeds maximum supported size"
+                       : "TinySoundFont failed to load SoundFont2 image";
         if (out_status) *out_status = st;
         return nullptr;
     }
@@ -188,7 +220,9 @@ BankStatus SoundBankCache::ProbeBank(const std::wstring& requested_path) {
         return st;
     }
 
-    tsf* tmp = tsf_load_memory(bank.sf2_bytes.data(), static_cast<int>(bank.sf2_bytes.size()));
+    tsf* tmp = (!bank.sf2_bytes.empty() && bank.sf2_bytes.size() <= static_cast<size_t>(INT_MAX))
+                   ? tsf_load_memory(bank.sf2_bytes.data(), static_cast<int>(bank.sf2_bytes.size()))
+                   : nullptr;
     if (!tmp) {
         st.loaded = false;
         st.error = is_custom ? "Invalid SoundFont2 data (will fall back to Windows gm.dls)"

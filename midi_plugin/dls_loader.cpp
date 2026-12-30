@@ -177,9 +177,9 @@ void ParseWsmp(const uint8_t* data, size_t size, DlsWsmp& out) {
     out.fine_tune = ReadLE16S(data + 6);
     out.attenuation = ReadLE32S(data + 8);
     uint32_t c_loops = ReadLE32(data + 16);
-    if (c_loops > 0 && cb + 16 <= size) {
+    if (c_loops > 0 && cb <= size && size - cb >= 16) {
         uint32_t lcb = ReadLE32(data + cb);
-        if (lcb >= 16 && cb + lcb <= size) {
+        if (lcb >= 16 && lcb <= size - cb) {
             out.has_loop = true;
             out.loop_type = ReadLE32(data + cb + 4);
             out.loop_start = ReadLE32(data + cb + 8);
@@ -194,9 +194,10 @@ void ParseArtChunk(const uint8_t* data, size_t size, DlsArticulation& art) {
     uint32_t count = ReadLE32(data + 4);
     if (cb < 8 || cb > size) return;
 
-    for (uint32_t i = 0; i < count; ++i) {
-        size_t o = static_cast<size_t>(cb) + static_cast<size_t>(i) * 12;
-        if (o + 12 > size) break;
+    size_t max_conns = (size - cb) / 12;
+    size_t n = std::min<size_t>(count, max_conns);
+    for (size_t i = 0; i < n; ++i) {
+        size_t o = static_cast<size_t>(cb) + i * 12;
         uint16_t src = ReadLE16(data + o);
         uint16_t ctl = ReadLE16(data + o + 2);
         uint16_t dst = ReadLE16(data + o + 4);
@@ -286,7 +287,7 @@ void ParseArtChunk(const uint8_t* data, size_t size, DlsArticulation& art) {
 
 void ParseLartList(const uint8_t* data, size_t start, size_t end, DlsArticulation& art) {
     size_t pos = start;
-    while (pos + 8 <= end) {
+    while (pos <= end && end - pos >= 8) {
         const char* id = reinterpret_cast<const char*>(data + pos);
         uint32_t sz = ReadLE32(data + pos + 4);
         size_t ds = pos + 8;
@@ -294,13 +295,16 @@ void ParseLartList(const uint8_t* data, size_t start, size_t end, DlsArticulatio
         if (std::memcmp(id, "art1", 4) == 0 || std::memcmp(id, "art2", 4) == 0) {
             ParseArtChunk(data + ds, de - ds, art);
         }
-        pos = ds + sz + (sz & 1u);
+        if (sz >= end - ds) break;
+        size_t pad = sz & 1u;
+        if (pad > end - de) break;
+        pos = de + pad;
     }
 }
 
 std::string ParseInfoName(const uint8_t* data, size_t start, size_t end) {
     size_t pos = start;
-    while (pos + 8 <= end) {
+    while (pos <= end && end - pos >= 8) {
         const char* id = reinterpret_cast<const char*>(data + pos);
         uint32_t sz = ReadLE32(data + pos + 4);
         size_t ds = pos + 8;
@@ -308,7 +312,10 @@ std::string ParseInfoName(const uint8_t* data, size_t start, size_t end) {
         if (std::memcmp(id, "INAM", 4) == 0) {
             return ReadZStr(data + ds, de - ds);
         }
-        pos = ds + sz + (sz & 1u);
+        if (sz >= end - ds) break;
+        size_t pad = sz & 1u;
+        if (pad > end - de) break;
+        pos = de + pad;
     }
     return {};
 }
@@ -321,7 +328,7 @@ bool ParseWaveList(const uint8_t* data, size_t start, size_t end, DlsWave& wave)
     size_t pcm_bytes = 0;
 
     size_t pos = start;
-    while (pos + 8 <= end) {
+    while (pos <= end && end - pos >= 8) {
         const char* id = reinterpret_cast<const char*>(data + pos);
         uint32_t sz = ReadLE32(data + pos + 4);
         size_t ds = pos + 8;
@@ -340,7 +347,10 @@ bool ParseWaveList(const uint8_t* data, size_t start, size_t end, DlsWave& wave)
                    std::memcmp(data + ds, "INFO", 4) == 0) {
             wave.name = ParseInfoName(data, ds + 4, de);
         }
-        pos = ds + sz + (sz & 1u);
+        if (sz >= end - ds) break;
+        size_t pad = sz & 1u;
+        if (pad > end - de) break;
+        pos = de + pad;
     }
 
     if (!pcm_ptr || pcm_bytes == 0 || fmt_tag != 1 || channels == 0 || wave.sample_rate == 0) {
@@ -392,7 +402,7 @@ bool ParseWaveList(const uint8_t* data, size_t start, size_t end, DlsWave& wave)
 
 void ParseRegionList(const uint8_t* data, size_t start, size_t end, DlsRegion& rgn) {
     size_t pos = start;
-    while (pos + 8 <= end) {
+    while (pos <= end && end - pos >= 8) {
         const char* id = reinterpret_cast<const char*>(data + pos);
         uint32_t sz = ReadLE32(data + pos + 4);
         size_t ds = pos + 8;
@@ -416,13 +426,16 @@ void ParseRegionList(const uint8_t* data, size_t start, size_t end, DlsRegion& r
                    (std::memcmp(data + ds, "lart", 4) == 0 || std::memcmp(data + ds, "lar2", 4) == 0)) {
             ParseLartList(data, ds + 4, de, rgn.art);
         }
-        pos = ds + sz + (sz & 1u);
+        if (sz >= end - ds) break;
+        size_t pad = sz & 1u;
+        if (pad > end - de) break;
+        pos = de + pad;
     }
 }
 
 void ParseInstrumentList(const uint8_t* data, size_t start, size_t end, DlsInstrument& inst) {
     size_t pos = start;
-    while (pos + 8 <= end) {
+    while (pos <= end && end - pos >= 8) {
         const char* id = reinterpret_cast<const char*>(data + pos);
         uint32_t sz = ReadLE32(data + pos + 4);
         size_t ds = pos + 8;
@@ -434,7 +447,7 @@ void ParseInstrumentList(const uint8_t* data, size_t start, size_t end, DlsInstr
             const char* ft = reinterpret_cast<const char*>(data + ds);
             if (std::memcmp(ft, "lrgn", 4) == 0) {
                 size_t rp = ds + 4;
-                while (rp + 8 <= de) {
+                while (rp <= de && de - rp >= 8) {
                     const char* rid = reinterpret_cast<const char*>(data + rp);
                     uint32_t rsz = ReadLE32(data + rp + 4);
                     size_t rds = rp + 8;
@@ -445,7 +458,10 @@ void ParseInstrumentList(const uint8_t* data, size_t start, size_t end, DlsInstr
                         ParseRegionList(data, rds + 4, rde, rgn);
                         inst.regions.push_back(std::move(rgn));
                     }
-                    rp = rds + rsz + (rsz & 1u);
+                    if (rsz >= de - rds) break;
+                    size_t rpad = rsz & 1u;
+                    if (rpad > de - rde) break;
+                    rp = rde + rpad;
                 }
             } else if (std::memcmp(ft, "lart", 4) == 0 || std::memcmp(ft, "lar2", 4) == 0) {
                 ParseLartList(data, ds + 4, de, inst.art);
@@ -453,7 +469,10 @@ void ParseInstrumentList(const uint8_t* data, size_t start, size_t end, DlsInstr
                 inst.name = ParseInfoName(data, ds + 4, de);
             }
         }
-        pos = ds + sz + (sz & 1u);
+        if (sz >= end - ds) break;
+        size_t pad = sz & 1u;
+        if (pad > end - de) break;
+        pos = de + pad;
     }
 }
 
@@ -479,7 +498,7 @@ void MergeArt(const DlsArticulation& parent, const DlsArticulation& child, DlsAr
 std::string ExtractSf2InfoName(const uint8_t* data, size_t size) {
     if (size < 12 || std::memcmp(data, "RIFF", 4) != 0 || std::memcmp(data + 8, "sfbk", 4) != 0) return {};
     size_t pos = 12;
-    while (pos + 8 <= size) {
+    while (pos <= size && size - pos >= 8) {
         const char* id = reinterpret_cast<const char*>(data + pos);
         uint32_t sz = ReadLE32(data + pos + 4);
         size_t ds = pos + 8;
@@ -488,7 +507,10 @@ std::string ExtractSf2InfoName(const uint8_t* data, size_t size) {
             std::memcmp(data + ds, "INFO", 4) == 0) {
             return ParseInfoName(data, ds + 4, de);
         }
-        pos = ds + sz + (sz & 1u);
+        if (sz >= size - ds) break;
+        size_t pad = sz & 1u;
+        if (pad > size - de) break;
+        pos = de + pad;
     }
     return {};
 }
@@ -545,7 +567,7 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
     std::string bank_name = "DLS Sound Bank";
 
     size_t pos = 12;
-    while (pos + 8 <= size) {
+    while (pos <= size && size - pos >= 8) {
         const char* id = reinterpret_cast<const char*>(data + pos);
         uint32_t sz = ReadLE32(data + pos + 4);
         size_t ds = pos + 8;
@@ -553,11 +575,13 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
         if (std::memcmp(id, "ptbl", 4) == 0 && de - ds >= 8) {
             uint32_t cb = ReadLE32(data + ds);
             uint32_t c_cues = ReadLE32(data + ds + 4);
-            if (cb >= 8 && ds + cb <= de) {
-                pool_offsets.reserve(c_cues);
-                for (uint32_t i = 0; i < c_cues; ++i) {
-                    size_t co = ds + cb + static_cast<size_t>(i) * 4;
-                    if (co + 4 > de) break;
+            if (cb >= 8 && cb <= de - ds) {
+                size_t max_cues = (de - ds - cb) / 4;
+                size_t count = std::min<size_t>(c_cues, max_cues);
+                pool_offsets.clear();
+                pool_offsets.reserve(count);
+                for (size_t i = 0; i < count; ++i) {
+                    size_t co = ds + cb + i * 4;
                     pool_offsets.push_back(ReadLE32(data + co));
                 }
             }
@@ -565,7 +589,7 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
             const char* ft = reinterpret_cast<const char*>(data + ds);
             if (std::memcmp(ft, "lins", 4) == 0) {
                 size_t ip = ds + 4;
-                while (ip + 8 <= de) {
+                while (ip <= de && de - ip >= 8) {
                     const char* iid = reinterpret_cast<const char*>(data + ip);
                     uint32_t isz = ReadLE32(data + ip + 4);
                     size_t ids = ip + 8;
@@ -578,7 +602,10 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
                             instruments.push_back(std::move(inst));
                         }
                     }
-                    ip = ids + isz + (isz & 1u);
+                    if (isz >= de - ids) break;
+                    size_t ipad = isz & 1u;
+                    if (ipad > de - ide) break;
+                    ip = ide + ipad;
                 }
             } else if (std::memcmp(ft, "wvpl", 4) == 0) {
                 wvpl_content_start = ds + 4;
@@ -588,7 +615,10 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
                 if (!nm.empty()) bank_name = nm;
             }
         }
-        pos = ds + sz + (sz & 1u);
+        if (sz >= size - ds) break;
+        size_t pad = sz & 1u;
+        if (pad > size - de) break;
+        pos = de + pad;
     }
 
     if (instruments.empty() || wvpl_content_start == 0 || wvpl_content_end <= wvpl_content_start) {
@@ -601,8 +631,9 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
     if (!pool_offsets.empty()) {
         waves.resize(pool_offsets.size());
         for (size_t i = 0; i < pool_offsets.size(); ++i) {
+            if (pool_offsets[i] > wvpl_content_end - wvpl_content_start) continue;
             size_t wp = wvpl_content_start + pool_offsets[i];
-            if (wp + 12 > wvpl_content_end) continue;
+            if (wvpl_content_end - wp < 12) continue;
             if (std::memcmp(data + wp, "LIST", 4) != 0) continue;
             uint32_t wsz = ReadLE32(data + wp + 4);
             size_t wds = wp + 8;
@@ -613,7 +644,7 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
         }
     } else {
         size_t wp = wvpl_content_start;
-        while (wp + 8 <= wvpl_content_end) {
+        while (wp <= wvpl_content_end && wvpl_content_end - wp >= 8) {
             const char* wid = reinterpret_cast<const char*>(data + wp);
             uint32_t wsz = ReadLE32(data + wp + 4);
             size_t wds = wp + 8;
@@ -624,8 +655,16 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
                 ParseWaveList(data, wds + 4, wde, w);
                 waves.push_back(std::move(w));
             }
-            wp = wds + wsz + (wsz & 1u);
+            if (wsz >= wvpl_content_end - wds) break;
+            size_t wpad = wsz & 1u;
+            if (wpad > wvpl_content_end - wde) break;
+            wp = wde + wpad;
         }
+    }
+
+    if (waves.size() > 65534u) {
+        if (err) *err = "DLS wave count exceeds SF2 16-bit limit";
+        return false;
     }
 
     // Build sdta/smpl buffer (with 46 zero guard samples after every sample per SF2 spec)
@@ -668,7 +707,8 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
         uint32_t lp_start = w.sf2_start;
         uint32_t lp_end = w.sf2_end;
         if (w.wsmp.present && w.wsmp.has_loop && w.wsmp.loop_length > 0 &&
-            w.wsmp.loop_start + w.wsmp.loop_length <= w.samples.size()) {
+            w.wsmp.loop_start <= w.samples.size() &&
+            w.wsmp.loop_length <= w.samples.size() - w.wsmp.loop_start) {
             lp_start = w.sf2_start + w.wsmp.loop_start;
             lp_end = lp_start + w.wsmp.loop_length;
         }
@@ -701,16 +741,13 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
         AppendU16(tbl, oper);
         AppendU16(tbl, amount);
     };
-    auto EmitGenS = [&EmitGen](std::vector<uint8_t>& tbl, uint16_t oper, int16_t amount) {
-        EmitGen(tbl, oper, static_cast<uint16_t>(amount));
-    };
 
     // 2. Presets (phdr/pbag/pgen) & Instruments (inst/ibag/igen) - 1:1 mapping per DLS instrument
-    uint16_t cur_pbag = 0;
-    uint16_t cur_pgen = 0;
-    uint16_t cur_ibag = 0;
-    uint16_t cur_igen = 0;
-    uint16_t inst_idx = 0;
+    uint32_t cur_pbag = 0;
+    uint32_t cur_pgen = 0;
+    uint32_t cur_ibag = 0;
+    uint32_t cur_igen = 0;
+    uint32_t inst_idx = 0;
 
     for (const auto& di : instruments) {
         // Compute SF2 bank number: drums -> 128, else MSB ((ulBank >> 8) & 0x7F)
@@ -729,25 +766,30 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
         }
         if (valid_rgns.empty()) continue;
 
+        if (inst_idx >= 65534u || cur_pbag >= 65534u || cur_pgen >= 65534u || cur_ibag > 65534u) {
+            if (err) *err = "DLS preset/instrument table exceeds SF2 16-bit index limit";
+            return false;
+        }
+
         // Emit phdr (38 bytes)
         AppendFixedStr20(phdr, nm);
         AppendU16(phdr, sf2_preset);
         AppendU16(phdr, sf2_bank);
-        AppendU16(phdr, cur_pbag);
+        AppendU16(phdr, static_cast<uint16_t>(cur_pbag));
         AppendU32(phdr, 0);  // dwLibrary
         AppendU32(phdr, 0);  // dwGenre
         AppendU32(phdr, 0);  // dwMorphology
 
         // Emit 1 pbag -> 1 pgen (GenInstrument = 41)
-        AppendU16(pbag, cur_pgen);
+        AppendU16(pbag, static_cast<uint16_t>(cur_pgen));
         AppendU16(pbag, 0);  // wModNdx
         ++cur_pbag;
-        EmitGen(pgen, 41, inst_idx);
+        EmitGen(pgen, 41, static_cast<uint16_t>(inst_idx));
         ++cur_pgen;
 
         // Emit inst (22 bytes)
         AppendFixedStr20(inst_tbl, nm);
-        AppendU16(inst_tbl, cur_ibag);
+        AppendU16(inst_tbl, static_cast<uint16_t>(cur_ibag));
 
         // Emit one ibag per region
         for (const DlsRegion* pr : valid_rgns) {
@@ -758,18 +800,26 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
             DlsArticulation art;
             MergeArt(di.art, r.art, art);
 
-            AppendU16(ibag, cur_igen);
+            if (cur_ibag >= 65534u || cur_igen >= 65534u) {
+                if (err) *err = "DLS instrument bag/generator table exceeds SF2 16-bit index limit";
+                return false;
+            }
+
+            AppendU16(ibag, static_cast<uint16_t>(cur_igen));
             AppendU16(ibag, 0);  // wInstModNdx
             ++cur_ibag;
 
-            uint16_t igen_before = cur_igen;
+            bool igen_overflow = false;
             auto AddIgen = [&](uint16_t oper, uint16_t val) {
+                if (cur_igen >= 65534u) {
+                    igen_overflow = true;
+                    return;
+                }
                 EmitGen(igen, oper, val);
                 ++cur_igen;
             };
             auto AddIgenS = [&](uint16_t oper, int16_t val) {
-                EmitGenS(igen, oper, val);
-                ++cur_igen;
+                AddIgen(oper, static_cast<uint16_t>(val));
             };
 
             // KeyRange (43) & VelRange (44) must come first per SF2 spec
@@ -780,7 +830,8 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
 
             // Sample loop overrides if region wsmp specifies different loop than wave wsmp
             if (wsmp.present && wsmp.has_loop && wsmp.loop_length > 0 &&
-                wsmp.loop_start + wsmp.loop_length <= w.samples.size()) {
+                wsmp.loop_start <= w.samples.size() &&
+                wsmp.loop_length <= w.samples.size() - wsmp.loop_start) {
                 uint16_t sf2_loop_mode = (wsmp.loop_type == 1) ? 3u : 1u;
                 AddIgen(54, sf2_loop_mode);  // SampleModes
 
@@ -788,7 +839,8 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
                 uint32_t shdr_lp_start = 0;
                 uint32_t shdr_lp_end = static_cast<uint32_t>(w.samples.size());
                 if (w.wsmp.present && w.wsmp.has_loop && w.wsmp.loop_length > 0 &&
-                    w.wsmp.loop_start + w.wsmp.loop_length <= w.samples.size()) {
+                    w.wsmp.loop_start <= w.samples.size() &&
+                    w.wsmp.loop_length <= w.samples.size() - w.wsmp.loop_start) {
                     shdr_lp_start = w.wsmp.loop_start;
                     shdr_lp_end = w.wsmp.loop_start + w.wsmp.loop_length;
                 }
@@ -872,7 +924,10 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
 
             // SampleID (gen 53) MUST be the last generator in an instrument bag
             AddIgen(53, static_cast<uint16_t>(r.table_index));
-            (void)igen_before;
+            if (igen_overflow || cur_igen > 65534u) {
+                if (err) *err = "DLS instrument generator table exceeds SF2 16-bit index limit";
+                return false;
+            }
         }
 
         ++inst_idx;
@@ -882,18 +937,22 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
         if (err) *err = "No playable instruments found in DLS";
         return false;
     }
+    if (cur_pbag > 65534u || cur_pgen > 65534u || cur_ibag > 65534u || cur_igen > 65534u || inst_idx > 65534u) {
+        if (err) *err = "DLS exceeds SF2 16-bit table index limit";
+        return false;
+    }
 
     // Terminal records required by SF2 spec
     // EOP phdr
     AppendFixedStr20(phdr, "EOP");
     AppendU16(phdr, 0);
     AppendU16(phdr, 0);
-    AppendU16(phdr, cur_pbag);
+    AppendU16(phdr, static_cast<uint16_t>(cur_pbag));
     AppendU32(phdr, 0);
     AppendU32(phdr, 0);
     AppendU32(phdr, 0);
     // Terminal pbag
-    AppendU16(pbag, cur_pgen);
+    AppendU16(pbag, static_cast<uint16_t>(cur_pgen));
     AppendU16(pbag, 0);
     // Terminal pmod (10 zero bytes)
     pmod.resize(10, 0);
@@ -901,9 +960,9 @@ bool ConvertDlsToSf2(const uint8_t* data, size_t size, LoadedSoundBank& out_bank
     AppendU32(pgen, 0);
     // EOI inst
     AppendFixedStr20(inst_tbl, "EOI");
-    AppendU16(inst_tbl, cur_ibag);
+    AppendU16(inst_tbl, static_cast<uint16_t>(cur_ibag));
     // Terminal ibag
-    AppendU16(ibag, cur_igen);
+    AppendU16(ibag, static_cast<uint16_t>(cur_igen));
     AppendU16(ibag, 0);
     // Terminal imod (10 zero bytes)
     imod.resize(10, 0);

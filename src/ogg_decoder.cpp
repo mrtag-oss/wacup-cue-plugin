@@ -138,15 +138,18 @@ bool EnsureLibVorbisLoaded(const std::wstring& search_dir) {
         return true;
     }
 
+    bool loaded_by_us = false;
     HMODULE h = GetModuleHandleW(L"libvorbis.dll");
     if (!h) {
         h = LoadLibraryW(L"libvorbis.dll");
+        if (h) loaded_by_us = true;
     }
     if (!h && !search_dir.empty()) {
         std::wstring full = search_dir;
         if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full += L'\\';
         full += L"libvorbis.dll";
         h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (h) loaded_by_us = true;
     }
     if (!h) {
         wchar_t exe_path[MAX_PATH] = {};
@@ -154,6 +157,7 @@ bool EnsureLibVorbisLoaded(const std::wstring& search_dir) {
             std::wstring dir = GetDirectoryOfPath(exe_path);
             std::wstring full = dir + L"\\libvorbis.dll";
             h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (h) loaded_by_us = true;
         }
     }
     if (!h) {
@@ -165,6 +169,7 @@ bool EnsureLibVorbisLoaded(const std::wstring& search_dir) {
                 std::wstring parent = GetDirectoryOfPath(GetDirectoryOfPath(dll_path));
                 std::wstring full = parent + L"\\libvorbis.dll";
                 h = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                if (h) loaded_by_us = true;
             }
         }
     }
@@ -173,23 +178,33 @@ bool EnsureLibVorbisLoaded(const std::wstring& search_dir) {
         return false;
     }
 
-    g_vorbis_api.hmod = h;
-    g_vorbis_api.ov_open_callbacks = reinterpret_cast<decltype(g_vorbis_api.ov_open_callbacks)>(
+    LibVorbisApi api;
+    api.hmod = h;
+    api.ov_open_callbacks = reinterpret_cast<decltype(api.ov_open_callbacks)>(
         GetProcAddress(h, "ov_open_callbacks"));
-    g_vorbis_api.ov_clear = reinterpret_cast<decltype(g_vorbis_api.ov_clear)>(
+    api.ov_clear = reinterpret_cast<decltype(api.ov_clear)>(
         GetProcAddress(h, "ov_clear"));
-    g_vorbis_api.ov_info = reinterpret_cast<decltype(g_vorbis_api.ov_info)>(
+    api.ov_info = reinterpret_cast<decltype(api.ov_info)>(
         GetProcAddress(h, "ov_info"));
-    g_vorbis_api.ov_pcm_total = reinterpret_cast<decltype(g_vorbis_api.ov_pcm_total)>(
+    api.ov_pcm_total = reinterpret_cast<decltype(api.ov_pcm_total)>(
         GetProcAddress(h, "ov_pcm_total"));
-    g_vorbis_api.ov_pcm_seek = reinterpret_cast<decltype(g_vorbis_api.ov_pcm_seek)>(
+    api.ov_pcm_seek = reinterpret_cast<decltype(api.ov_pcm_seek)>(
         GetProcAddress(h, "ov_pcm_seek"));
-    g_vorbis_api.ov_read = reinterpret_cast<decltype(g_vorbis_api.ov_read)>(
+    api.ov_read = reinterpret_cast<decltype(api.ov_read)>(
         GetProcAddress(h, "ov_read"));
 
-    bool ok = g_vorbis_api.IsReady();
-    DebugLog(L"EnsureLibVorbisLoaded: ready=%d hmod=0x%p", ok ? 1 : 0, h);
-    return ok;
+    bool ok = api.IsReady();
+    if (!ok) {
+        if (loaded_by_us) {
+            FreeLibrary(h);
+        }
+        DebugLog(L"EnsureLibVorbisLoaded: ready=0 hmod=0x%p", h);
+        return false;
+    }
+
+    g_vorbis_api = api;
+    DebugLog(L"EnsureLibVorbisLoaded: ready=1 hmod=0x%p", h);
+    return true;
 }
 
 bool ProbeOggFile(const std::wstring& path, AudioFormatInfo& out_info) {
@@ -448,32 +463,34 @@ int OggTrackDecoder::ReadPcm(uint8_t* dst, size_t max_bytes) {
         return 0;
     }
 
+    constexpr size_t kMaxReadBytes = 16u * 1024u * 1024u;
+    if (max_bytes > kMaxReadBytes) {
+        max_bytes = kMaxReadBytes;
+    }
+
     const size_t frame_bytes = static_cast<size_t>(channels_) * 2; // 16-bit signed PCM
     if (frame_bytes == 0) {
         return -1;
     }
 
-    size_t want_bytes = (max_bytes / frame_bytes) * frame_bytes;
+    size_t want_frames = max_bytes / frame_bytes;
     if (end_sample_ > 0) {
         int64_t remaining_samples = end_sample_ - (start_sample_ + delivered_samples_);
         if (remaining_samples <= 0) {
             eof_ = true;
             return 0;
         }
-        int64_t remaining_bytes = remaining_samples * static_cast<int64_t>(frame_bytes);
-        if (static_cast<int64_t>(want_bytes) > remaining_bytes) {
-            want_bytes = static_cast<size_t>(remaining_bytes);
+        if (static_cast<int64_t>(want_frames) > remaining_samples) {
+            want_frames = static_cast<size_t>(remaining_samples);
         }
     }
 
+    size_t want_bytes = want_frames * frame_bytes;
     if (want_bytes == 0) {
-        eof_ = true;
+        if (end_sample_ > 0 && (start_sample_ + delivered_samples_) >= end_sample_) {
+            eof_ = true;
+        }
         return 0;
-    }
-
-    if (want_bytes > static_cast<size_t>(INT_MAX)) {
-        want_bytes = static_cast<size_t>(INT_MAX);
-        want_bytes = (want_bytes / frame_bytes) * frame_bytes;
     }
 
     int bitstream = 0;

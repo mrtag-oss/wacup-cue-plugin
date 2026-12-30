@@ -117,9 +117,14 @@ struct HuffTree {
 };
 
 inline bool InflateRaw(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out,
-                       size_t expected_size = 0) {
+                       size_t expected_size = 0, size_t max_output_size = 0) {
     out.clear();
-    if (expected_size > 0) out.reserve(expected_size);
+    if (expected_size > 0) {
+        size_t reserve_sz = (max_output_size > 0 && expected_size > max_output_size)
+                                ? max_output_size
+                                : expected_size;
+        out.reserve(reserve_sz);
+    }
 
     static const uint16_t kLenBase[29] = {
         3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
@@ -153,6 +158,7 @@ inline bool InflateRaw(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
             uint16_t nlen = static_cast<uint16_t>(hdr[2] | (static_cast<uint16_t>(hdr[3]) << 8));
             if (static_cast<uint16_t>(~len) != nlen) return false;
             size_t old_sz = out.size();
+            if (max_output_size > 0 && static_cast<size_t>(len) > max_output_size - old_sz) return false;
             out.resize(old_sz + len);
             if (len > 0 && !br.ReadAlignedBytes(out.data() + old_sz, len)) return false;
         } else if (btype == 1 || btype == 2) {
@@ -227,6 +233,7 @@ inline bool InflateRaw(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                 int sym = 0;
                 if (!lit_tree.Decode(br, sym)) return false;
                 if (sym < 256) {
+                    if (max_output_size > 0 && out.size() >= max_output_size) return false;
                     out.push_back(static_cast<uint8_t>(sym));
                 } else if (sym == 256) {
                     break;
@@ -242,6 +249,9 @@ inline bool InflateRaw(const uint8_t* src, size_t src_len, std::vector<uint8_t>&
                     if (!br.ReadBits(kDistExtra[dsym], dextra)) return false;
                     uint32_t dist = kDistBase[dsym] + dextra;
                     if (dist == 0 || dist > out.size()) return false;
+                    if (max_output_size > 0 && static_cast<size_t>(match_len) > max_output_size - out.size()) {
+                        return false;
+                    }
 
                     // Byte-by-byte copy handles overlapping matches (dist < match_len) safely
                     out.reserve(out.size() + match_len);

@@ -1,6 +1,7 @@
 #include "tak_api.h"
 #include "../src/text_encoding.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -10,6 +11,7 @@ namespace takplugin {
 namespace {
 
 std::mutex g_api_mtx;
+std::atomic<bool> g_api_ready{false};
 TakApiFunctions g_api;
 
 bool FileExistsW(const std::wstring& path) {
@@ -34,14 +36,18 @@ HMODULE TryLoadFromDir(const std::wstring& dir, std::wstring& out_path) {
     return h;
 }
 
-HMODULE LoadTakDecoDll(const std::wstring& extra_dir, std::wstring& out_path) {
+HMODULE LoadTakDecoDll(const std::wstring& extra_dir, std::wstring& out_path, bool& out_loaded_by_us) {
+    out_loaded_by_us = false;
     if (HMODULE h = GetModuleHandleW(L"tak_deco_lib.dll")) {
         wchar_t buf[MAX_PATH * 2] = {};
         if (GetModuleFileNameW(h, buf, _countof(buf)) > 0) out_path = buf;
         return h;
     }
 
-    if (HMODULE h = TryLoadFromDir(extra_dir, out_path)) return h;
+    if (HMODULE h = TryLoadFromDir(extra_dir, out_path)) {
+        out_loaded_by_us = true;
+        return h;
+    }
 
     // Plugin DLL directory (Plugins\tak_deco_lib.dll) and its parent (WACUP\tak_deco_lib.dll)
     HMODULE self_mod = nullptr;
@@ -52,9 +58,15 @@ HMODULE LoadTakDecoDll(const std::wstring& extra_dir, std::wstring& out_path) {
         wchar_t mod_path[MAX_PATH * 2] = {};
         if (GetModuleFileNameW(self_mod, mod_path, _countof(mod_path)) > 0) {
             std::wstring mod_dir = GetDirOfPath(mod_path);
-            if (HMODULE h = TryLoadFromDir(mod_dir, out_path)) return h;
+            if (HMODULE h = TryLoadFromDir(mod_dir, out_path)) {
+                out_loaded_by_us = true;
+                return h;
+            }
             std::wstring parent_dir = GetDirOfPath(mod_dir);
-            if (HMODULE h = TryLoadFromDir(parent_dir, out_path)) return h;
+            if (HMODULE h = TryLoadFromDir(parent_dir, out_path)) {
+                out_loaded_by_us = true;
+                return h;
+            }
         }
     }
 
@@ -62,11 +74,18 @@ HMODULE LoadTakDecoDll(const std::wstring& extra_dir, std::wstring& out_path) {
     wchar_t exe_path[MAX_PATH * 2] = {};
     if (GetModuleFileNameW(nullptr, exe_path, _countof(exe_path)) > 0) {
         std::wstring exe_dir = GetDirOfPath(exe_path);
-        if (HMODULE h = TryLoadFromDir(exe_dir, out_path)) return h;
-        if (HMODULE h = TryLoadFromDir(exe_dir + L"\\Plugins", out_path)) return h;
+        if (HMODULE h = TryLoadFromDir(exe_dir, out_path)) {
+            out_loaded_by_us = true;
+            return h;
+        }
+        if (HMODULE h = TryLoadFromDir(exe_dir + L"\\Plugins", out_path)) {
+            out_loaded_by_us = true;
+            return h;
+        }
     }
 
     if (HMODULE h = LoadLibraryW(L"tak_deco_lib.dll")) {
+        out_loaded_by_us = true;
         wchar_t buf[MAX_PATH * 2] = {};
         if (GetModuleFileNameW(h, buf, _countof(buf)) > 0) out_path = buf;
         return h;
@@ -137,11 +156,14 @@ void LoadProc(HMODULE dll, const char* name, Fn& dst) {
 }  // namespace
 
 bool EnsureTakLibraryLoaded(const std::wstring& extra_search_dir) {
+    if (g_api_ready.load(std::memory_order_acquire)) return true;
+
     std::lock_guard<std::mutex> lock(g_api_mtx);
-    if (g_api.loaded) return true;
+    if (g_api_ready.load(std::memory_order_relaxed)) return true;
 
     std::wstring dll_path;
-    HMODULE dll = LoadTakDecoDll(extra_search_dir, dll_path);
+    bool loaded_by_us = false;
+    HMODULE dll = LoadTakDecoDll(extra_search_dir, dll_path, loaded_by_us);
     if (!dll) return false;
 
     TakApiFunctions api;
@@ -181,16 +203,28 @@ bool EnsureTakLibraryLoaded(const std::wstring& extra_search_dir) {
     // Core SSD decoding functions are mandatory
     if (!api.ssd_create_from_stream || !api.ssd_destroy || !api.ssd_valid ||
         !api.ssd_get_stream_info || !api.ssd_seek || !api.ssd_read_audio) {
+        if (loaded_by_us) {
+            FreeLibrary(dll);
+        }
         return false;
     }
 
     api.loaded = true;
     g_api = std::move(api);
+    g_api_ready.store(true, std::memory_order_release);
     return true;
 }
 
 const TakApiFunctions& GetTakApi() {
-    return g_api;
+    if (g_api_ready.load(std::memory_order_acquire)) {
+        return g_api;
+    }
+    std::lock_guard<std::mutex> lock(g_api_mtx);
+    if (g_api_ready.load(std::memory_order_relaxed)) {
+        return g_api;
+    }
+    static const TakApiFunctions kEmptyApi;
+    return kEmptyApi;
 }
 
 const TtakStreamIoInterface* GetWin32TakStreamIo() {

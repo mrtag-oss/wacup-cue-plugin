@@ -408,20 +408,21 @@ struct PeExportInfo {
 
 inline PeExportInfo InspectPeExportsBytes(const uint8_t* bytes, size_t size) {
     PeExportInfo res;
-    if (!bytes || size < 0x100) return res;
+    if (!bytes || size < 0x40) return res;
     if (bytes[0] != 'M' || bytes[1] != 'Z') return res;
     uint32_t pe_off = PayloadBundle::ReadLE32(bytes + 0x3C);
-    if (pe_off + 24 > size) return res;
+    if (static_cast<size_t>(pe_off) > size - 24u) return res;
     if (PayloadBundle::ReadLE32(bytes + pe_off) != 0x00004550u) return res;
 
     uint16_t num_sec = static_cast<uint16_t>(bytes[pe_off + 6] | (bytes[pe_off + 7] << 8));
     uint16_t opt_sz = static_cast<uint16_t>(bytes[pe_off + 20] | (bytes[pe_off + 21] << 8));
-    size_t opt_off = pe_off + 24;
-    if (opt_off + opt_sz > size) return res;
+    size_t opt_off = static_cast<size_t>(pe_off) + 24u;
+    if (opt_sz < 2u || static_cast<size_t>(opt_sz) > size - opt_off) return res;
     uint16_t magic = static_cast<uint16_t>(bytes[opt_off] | (bytes[opt_off + 1] << 8));
-    bool is64 = (magic == 0x20B);
+    if (magic != 0x10Bu && magic != 0x20Bu) return res;
+    bool is64 = (magic == 0x20Bu);
+    if (opt_sz < (is64 ? 120u : 104u)) return res;
     size_t dd_off = opt_off + (is64 ? 112u : 96u);
-    if (dd_off + 8 > size) return res;
 
     uint32_t exp_rva = PayloadBundle::ReadLE32(bytes + dd_off);
     uint32_t exp_sz = PayloadBundle::ReadLE32(bytes + dd_off + 4);
@@ -429,7 +430,7 @@ inline PeExportInfo InspectPeExportsBytes(const uint8_t* bytes, size_t size) {
     if (exp_rva == 0 || exp_sz == 0) return res;
 
     size_t sec_off = opt_off + opt_sz;
-    if (sec_off + static_cast<size_t>(num_sec) * 40u > size) {
+    if (static_cast<size_t>(num_sec) > (size - sec_off) / 40u) {
         res.valid = false;
         return res;
     }
@@ -437,20 +438,20 @@ inline PeExportInfo InspectPeExportsBytes(const uint8_t* bytes, size_t size) {
     auto rva_to_off = [&](uint32_t rva) -> int64_t {
         for (uint16_t i = 0; i < num_sec; ++i) {
             const uint8_t* s = bytes + sec_off + static_cast<size_t>(i) * 40u;
-            uint32_t vsz = PayloadBundle::ReadLE32(s + 8);
             uint32_t vaddr = PayloadBundle::ReadLE32(s + 12);
             uint32_t rsz = PayloadBundle::ReadLE32(s + 16);
             uint32_t rptr = PayloadBundle::ReadLE32(s + 20);
-            uint32_t span = std::max(vsz, rsz);
-            if (rva >= vaddr && rva < vaddr + span) {
-                return static_cast<int64_t>(rptr) + static_cast<int64_t>(rva - vaddr);
+            if (rva >= vaddr && (rva - vaddr) < rsz &&
+                static_cast<size_t>(rptr) <= size &&
+                static_cast<size_t>(rva - vaddr) <= size - static_cast<size_t>(rptr)) {
+                return static_cast<int64_t>(static_cast<size_t>(rptr) + static_cast<size_t>(rva - vaddr));
             }
         }
         return -1;
     };
 
     int64_t eoff = rva_to_off(exp_rva);
-    if (eoff < 0 || static_cast<size_t>(eoff) + 40u > size) {
+    if (eoff < 0 || static_cast<size_t>(eoff) > size || size - static_cast<size_t>(eoff) < 40u) {
         res.valid = false;
         return res;
     }
@@ -460,12 +461,13 @@ inline PeExportInfo InspectPeExportsBytes(const uint8_t* bytes, size_t size) {
     res.num_names = PayloadBundle::ReadLE32(ed + 24);
     uint32_t funcs_rva = PayloadBundle::ReadLE32(ed + 28);
     int64_t foff = rva_to_off(funcs_rva);
-    if (foff >= 0) {
-        for (uint32_t i = 0; i < res.num_functions; ++i) {
-            size_t pos = static_cast<size_t>(foff) + static_cast<size_t>(i) * 4u;
-            if (pos + 4 > size) break;
+    if (foff >= 0 && static_cast<size_t>(foff) <= size) {
+        size_t max_funcs = (size - static_cast<size_t>(foff)) / 4u;
+        size_t nfuncs = std::min<size_t>(res.num_functions, max_funcs);
+        for (size_t i = 0; i < nfuncs; ++i) {
+            size_t pos = static_cast<size_t>(foff) + i * 4u;
             if (PayloadBundle::ReadLE32(bytes + pos) != 0) {
-                res.active_ordinals.insert(res.ordinal_base + i);
+                res.active_ordinals.insert(res.ordinal_base + static_cast<uint32_t>(i));
             }
         }
     }
@@ -478,13 +480,13 @@ inline bool CheckNdeAbiCompatible(const std::wstring& stock_nde_path,
     std::vector<uint8_t> stock_bytes;
     if (!ReadWholeFileW(stock_nde_path, stock_bytes)) {
         out_detail = L"unable to read stock nde.dll";
-        return true;
+        return false;
     }
     PeExportInfo sexp = InspectPeExportsBytes(stock_bytes.data(), stock_bytes.size());
     PeExportInfo oexp = InspectPeExportsBytes(our_nde_bytes.data(), our_nde_bytes.size());
     if (!sexp.valid || !oexp.valid) {
-        out_detail = L"PE export check skipped";
-        return true;
+        out_detail = L"failed to parse PE export table";
+        return false;
     }
 
     std::wstring missing;
@@ -607,14 +609,17 @@ inline std::wstring DetectWacupDir(TargetArch arch) {
         if (RegOpenKeyExW(root, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WACUP",
                           0, KEY_READ | view, &hk) == ERROR_SUCCESS) {
             wchar_t val[MAX_PATH * 2] = {};
-            DWORD type = 0, cb = sizeof(val);
+            DWORD type = 0, cb = sizeof(val) - sizeof(wchar_t);
             if (RegQueryValueExW(hk, L"InstallLocation", nullptr, &type,
                                  reinterpret_cast<LPBYTE>(val), &cb) == ERROR_SUCCESS &&
-                (type == REG_SZ || type == REG_EXPAND_SZ) && val[0]) {
+                (type == REG_SZ || type == REG_EXPAND_SZ) && cb >= sizeof(wchar_t)) {
+                val[cb / sizeof(wchar_t)] = L'\0';
                 RegCloseKey(hk);
-                std::wstring p(val);
-                while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
-                if (DirExistsW(JoinPathW(p, L"Plugins"))) return p;
+                if (val[0]) {
+                    std::wstring p(val);
+                    while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+                    if (DirExistsW(JoinPathW(p, L"Plugins"))) return p;
+                }
             } else {
                 RegCloseKey(hk);
             }
@@ -759,8 +764,13 @@ inline bool InstallSingleEntry(const PayloadBundle& bundle, const PayloadEntry& 
         }
     }
 
+    std::wstring tmp_dst = dst + L".tmp";
+    if (TestFileLocked(tmp_dst)) UnlockFileNtfs(tmp_dst);
+    DeleteFileW(tmp_dst.c_str());
+
     DWORD werr = 0;
-    if (!WriteWholeFileW(dst, bytes.data(), bytes.size(), &werr)) {
+    if (!WriteWholeFileW(tmp_dst, bytes.data(), bytes.size(), &werr)) {
+        DeleteFileW(tmp_dst.c_str());
         if (was_locked) LockFileNtfs(dst);
         wchar_t eb[128];
         _snwprintf_s(eb, _countof(eb), _TRUNCATE, L" (Win32 error %lu — is WACUP running?)", werr);
@@ -768,10 +778,22 @@ inline bool InstallSingleEntry(const PayloadBundle& bundle, const PayloadEntry& 
         return false;
     }
 
-    // Verify written file SHA-256
+    // Verify staged temp file SHA-256 before atomically replacing destination
     uint8_t dst_hash[32] = {};
-    if (!ComputeSha256File(dst, dst_hash) || std::memcmp(dst_hash, e.sha256, 32) != 0) {
+    if (!ComputeSha256File(tmp_dst, dst_hash) || std::memcmp(dst_hash, e.sha256, 32) != 0) {
+        DeleteFileW(tmp_dst.c_str());
+        if (was_locked) LockFileNtfs(dst);
         log(std::wstring(L"[") + tag + L"] ERROR: Post-write SHA-256 mismatch for " + e.rel_dst);
+        return false;
+    }
+
+    if (!MoveFileExW(tmp_dst.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DWORD merr = GetLastError();
+        DeleteFileW(tmp_dst.c_str());
+        if (was_locked) LockFileNtfs(dst);
+        wchar_t eb[128];
+        _snwprintf_s(eb, _countof(eb), _TRUNCATE, L" (Win32 error %lu — is WACUP running?)", merr);
+        log(std::wstring(L"[") + tag + L"] ERROR: Failed to replace " + e.rel_dst + eb);
         return false;
     }
 
@@ -1138,6 +1160,10 @@ inline bool RunSafeWacupUpdate(const PayloadBundle& bundle, const SetupOptions& 
     sei.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&sei) || !sei.hProcess) {
         log(L"ERROR: Failed to launch WACUP installer.");
+        if (opt.lock_after) {
+            log(L"Re-locking protected files after failed installer launch...");
+            RunLockOrUnlockAll(bundle, opt, true, log, nullptr);
+        }
         return false;
     }
     WaitForSingleObject(sei.hProcess, INFINITE);

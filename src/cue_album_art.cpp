@@ -6,6 +6,7 @@
 #include <chrono>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace cuesheet {
 
@@ -57,34 +58,59 @@ bool ResolveCueArtworkSource(const CueSheet& sheet,
     out_entry = CueArtCacheEntry{};
     if (out_bytes) out_bytes->clear();
 
-    const std::wstring key = NormalizePathForCompare(sheet.cue_path);
+    const CueTrack* ref_track = track ? track : (!sheet.tracks.empty() ? &sheet.tracks.front() : nullptr);
+    const std::wstring audio_file = ref_track ? ref_track->audio_file
+                                              : (!sheet.files.empty() ? sheet.files.front() : L"");
+
+    std::wstring key = NormalizePathForCompare(sheet.cue_path);
+    if (sheet.files.size() > 1 && track != nullptr && !audio_file.empty()) {
+        key += L'|';
+        key += NormalizePathForCompare(audio_file);
+    }
+
     const uint64_t now = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
 
+    bool cache_hit = false;
     {
         std::lock_guard<std::mutex> lock(g_art_cache_mtx);
         auto it = g_art_cache.find(key);
-        if (it != g_art_cache.end() && (now - it->second.tick_ms) < kArtCacheTtlMs) {
+        if (it != g_art_cache.end() &&
+            (now <= it->second.tick_ms || (now - it->second.tick_ms) < kArtCacheTtlMs)) {
             out_entry = it->second;
-            if (out_entry.kind == ArtSourceKind::None) {
-                return false;
-            }
-            if (!out_bytes) {
-                return true;
-            }
-            bool loaded = false;
-            if (out_entry.kind == ArtSourceKind::EmbeddedAudio) {
-                loaded = albumart::ExtractEmbeddedArtwork(out_entry.path, *out_bytes, out_entry.info);
-            } else if (out_entry.kind == ArtSourceKind::ImageFile) {
-                loaded = albumart::LoadImageFile(out_entry.path, *out_bytes, out_entry.info);
-            }
-            if (loaded) {
-                return true;
-            }
-            // Cached source vanished or changed; fall through to re-resolve
-            g_art_cache.erase(it);
+            cache_hit = true;
         }
+    }
+
+    if (cache_hit) {
+        if (out_entry.kind == ArtSourceKind::None) {
+            return false;
+        }
+        if (!out_bytes) {
+            return true;
+        }
+        bool loaded = false;
+        if (out_entry.kind == ArtSourceKind::EmbeddedAudio) {
+            loaded = albumart::ExtractEmbeddedArtwork(out_entry.path, *out_bytes, out_entry.info);
+        } else if (out_entry.kind == ArtSourceKind::ImageFile) {
+            loaded = albumart::LoadImageFile(out_entry.path, *out_bytes, out_entry.info);
+        }
+        if (loaded) {
+            return true;
+        }
+        // Cached source vanished or changed; erase only if untouched and fall through to re-resolve.
+        {
+            std::lock_guard<std::mutex> lock(g_art_cache_mtx);
+            auto it = g_art_cache.find(key);
+            if (it != g_art_cache.end() &&
+                it->second.tick_ms == out_entry.tick_ms &&
+                it->second.path == out_entry.path) {
+                g_art_cache.erase(it);
+            }
+        }
+        out_entry = CueArtCacheEntry{};
+        out_bytes->clear();
     }
 
     auto store_cache = [&](const CueArtCacheEntry& entry) {
@@ -95,22 +121,44 @@ bool ResolveCueArtworkSource(const CueSheet& sheet,
         g_art_cache[key] = entry;
     };
 
-    const CueTrack* ref_track = track ? track : (!sheet.tracks.empty() ? &sheet.tracks.front() : nullptr);
-    const std::wstring audio_file = ref_track ? ref_track->audio_file
-                                              : (!sheet.files.empty() ? sheet.files.front() : L"");
-
-    // 1. Embedded artwork inside underlying audio file
-    if (!audio_file.empty()) {
-        std::vector<uint8_t> embedded;
-        albumart::ArtImageInfo info;
-        if (albumart::ExtractEmbeddedArtwork(audio_file, embedded, info)) {
-            out_entry.kind = ArtSourceKind::EmbeddedAudio;
-            out_entry.path = audio_file;
-            out_entry.info = info;
-            out_entry.tick_ms = now;
-            store_cache(out_entry);
-            if (out_bytes) *out_bytes = std::move(embedded);
-            return true;
+    // 1. Embedded artwork inside underlying audio file(s)
+    if (track != nullptr) {
+        if (!audio_file.empty()) {
+            std::vector<uint8_t> embedded;
+            albumart::ArtImageInfo info;
+            if (albumart::ExtractEmbeddedArtwork(audio_file, embedded, info)) {
+                out_entry.kind = ArtSourceKind::EmbeddedAudio;
+                out_entry.path = audio_file;
+                out_entry.info = info;
+                out_entry.tick_ms = now;
+                store_cache(out_entry);
+                if (out_bytes) *out_bytes = std::move(embedded);
+                return true;
+            }
+        }
+    } else {
+        std::unordered_set<std::wstring> probed_files;
+        auto try_probe_file = [&](const std::wstring& cand_file) -> bool {
+            if (cand_file.empty()) return false;
+            if (!probed_files.insert(NormalizePathForCompare(cand_file)).second) return false;
+            std::vector<uint8_t> embedded;
+            albumart::ArtImageInfo info;
+            if (albumart::ExtractEmbeddedArtwork(cand_file, embedded, info)) {
+                out_entry.kind = ArtSourceKind::EmbeddedAudio;
+                out_entry.path = cand_file;
+                out_entry.info = info;
+                out_entry.tick_ms = now;
+                store_cache(out_entry);
+                if (out_bytes) *out_bytes = std::move(embedded);
+                return true;
+            }
+            return false;
+        };
+        for (const auto& f : sheet.files) {
+            if (try_probe_file(f)) return true;
+        }
+        for (const auto& tr : sheet.tracks) {
+            if (try_probe_file(tr.audio_file)) return true;
         }
     }
 
