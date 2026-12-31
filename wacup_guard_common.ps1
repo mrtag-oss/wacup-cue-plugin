@@ -209,12 +209,52 @@ function Get-PeExportSummary {
         $funcsOff = & $rvaToOff $funcsRva
 
         $activeOrds = @()
+        $itemRecStride = 0
         if ($funcsOff -ge 0) {
             for ($i = 0; $i -lt $numFuncs; $i++) {
                 $pos = $funcsOff + ($i * 4)
                 if (($pos + 4) -gt $bytes.Length) { break }
-                if ([BitConverter]::ToUInt32($bytes, $pos) -ne 0) {
-                    $activeOrds += [int]($ordBase + $i)
+                $fnRva = [BitConverter]::ToUInt32($bytes, $pos)
+                if ($fnRva -ne 0) {
+                    $ord = [int]($ordBase + $i)
+                    $activeOrds += $ord
+                    if ($ord -eq 182) {
+                        $cOff = & $rvaToOff $fnRva
+                        if ($cOff -ge 0 -and $cOff -lt $bytes.Length) {
+                            $lim = [Math]::Min($bytes.Length - $cOff, 48)
+                            for ($k = 0; $k -lt $lim; $k++) {
+                                $p = $cOff + $k
+                                $cand = 0
+                                if ($is64) {
+                                    if ($k + 7 -le $lim -and $bytes[$p] -eq 0x48 -and $bytes[$p + 1] -eq 0x69 -and ($bytes[$p + 2] -eq 0xC9 -or $bytes[$p + 2] -eq 0xC1)) {
+                                        $cand = [BitConverter]::ToUInt32($bytes, $p + 3)
+                                    } elseif ($k + 4 -le $lim -and $bytes[$p] -eq 0x48 -and $bytes[$p + 1] -eq 0x6B -and ($bytes[$p + 2] -eq 0xC9 -or $bytes[$p + 2] -eq 0xC1) -and $bytes[$p + 3] -lt 128) {
+                                        $cand = [uint32]$bytes[$p + 3]
+                                    } elseif ($k + 4 -le $lim -and $bytes[$p] -eq 0x48 -and $bytes[$p + 1] -eq 0xC1 -and ($bytes[$p + 2] -eq 0xE1 -or $bytes[$p + 2] -eq 0xE0) -and $bytes[$p + 3] -ge 5 -and $bytes[$p + 3] -le 12) {
+                                        $cand = [uint32](1 -shl $bytes[$p + 3])
+                                    }
+                                } else {
+                                    if ($k + 3 -le $lim -and $bytes[$p] -eq 0xC1 -and $bytes[$p + 1] -eq 0xE0 -and $bytes[$p + 2] -ge 5 -and $bytes[$p + 2] -le 12) {
+                                        $cand = [uint32](1 -shl $bytes[$p + 2])
+                                    } elseif ($k + 6 -le $lim -and $bytes[$p] -eq 0x69 -and $bytes[$p + 1] -eq 0xC0) {
+                                        $cand = [BitConverter]::ToUInt32($bytes, $p + 2)
+                                    } elseif ($k + 8 -le $lim -and $bytes[$p] -eq 0x69 -and $bytes[$p + 1] -eq 0x44 -and $bytes[$p + 2] -eq 0x24 -and $bytes[$p + 3] -eq 0x04) {
+                                        $cand = [BitConverter]::ToUInt32($bytes, $p + 4)
+                                    } elseif ($k + 3 -le $lim -and $bytes[$p] -eq 0x6B -and $bytes[$p + 1] -eq 0xC0 -and $bytes[$p + 2] -lt 128) {
+                                        $cand = [uint32]$bytes[$p + 2]
+                                    } elseif ($k + 5 -le $lim -and $bytes[$p] -eq 0x6B -and $bytes[$p + 1] -eq 0x44 -and $bytes[$p + 2] -eq 0x24 -and $bytes[$p + 3] -eq 0x04 -and $bytes[$p + 4] -lt 128) {
+                                        $cand = [uint32]$bytes[$p + 4]
+                                    }
+                                }
+                                if ($cand -ge 64 -and $cand -le 4096 -and ($cand % 8) -eq 0) {
+                                    $itemRecStride = [int]$cand
+                                    break
+                                }
+                                if ($bytes[$p] -eq 0xC3 -or $bytes[$p] -eq 0xCC) { break }
+                                if ($k + 2 -le $lim -and $bytes[$p] -eq 0xFF -and ($bytes[$p + 1] -eq 0x15 -or $bytes[$p + 1] -eq 0x25)) { break }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -225,6 +265,7 @@ function Get-PeExportSummary {
             OrdinalBase = $ordBase
             NumberOfFunctions = $numFuncs
             NumberOfNames = $numNames
+            ItemRecordStride = $itemRecStride
             ActiveOrdinals = $activeOrds
         }
     } catch {

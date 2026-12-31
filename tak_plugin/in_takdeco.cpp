@@ -282,6 +282,7 @@ int DecideOutputBps(int src_bps, OutputBpsMode mode) {
 // Under UNICODE_INPUT_PLUGIN (IN_VER_U), In_Module::description is UTF-16LE on BOTH x86 and x64,
 // while FileExtensions is UTF-16LE on WACUP x64 and ANSI on classic x86.
 #ifdef _WIN64
+wchar_t g_plugin_desc_init[] = L"wacup(in_takdeco.dll) TAK Audio Decoder Plug-in v1.0";
 wchar_t g_plugin_desc[] = L"TAK Audio Decoder Plug-in v1.0 (x64)";
 wchar_t g_file_exts[] = L"TAK\0TAK Lossless Audio Files (*.TAK)\0";
 #else
@@ -321,7 +322,7 @@ In_Module g_mod = {
         IN_MODULE_WACUP_FLAG_SET_EXTENDED_FILE_INFO |
         IN_MODULE_WACUP_FLAG_EXTENDED_READ |
         IN_MODULE_WACUP_FLAG_EXTENDED_READ_FLOAT,
-    reinterpret_cast<char*>(g_plugin_desc),
+    reinterpret_cast<char*>(g_plugin_desc_init),
     nullptr,
     nullptr,
     reinterpret_cast<char*>(g_file_exts),
@@ -524,6 +525,9 @@ void __cdecl About(HWND hwndParent) {
 }
 
 int __cdecl Init() {
+#ifdef _WIN64
+    g_mod.description = reinterpret_cast<char*>(g_plugin_desc);
+#endif
     TakLog(L"Init() hMainWindow=0x%p hDllInstance=0x%p", g_mod.hMainWindow, g_mod.hDllInstance);
     {
         std::lock_guard<std::mutex> lock(g_settings_mtx);

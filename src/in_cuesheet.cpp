@@ -37,6 +37,7 @@ using namespace cuesheet;
 
 // Plugin metadata strings
 #ifdef _WIN64
+static wchar_t g_plugin_desc_init[] = L"wacup(in_cuesheet.dll) CUE Sheet Input Plug-in v1.0";
 static wchar_t g_plugin_desc[] = L"CUE Sheet Input Plug-in v1.0 (x64)";
 static wchar_t g_file_exts[] = L"CUE\0CUE Sheet (*.CUE)\0";
 #else
@@ -112,7 +113,7 @@ In_Module g_mod = {
     IN_MODULE_WACUP_FLAG_GET_EXTENDED_FILE_INFO |
         IN_MODULE_WACUP_FLAG_EXTENDED_READ |
         IN_MODULE_WACUP_FLAG_EXTENDED_READ_FLOAT,
-    reinterpret_cast<char*>(g_plugin_desc),
+    reinterpret_cast<char*>(g_plugin_desc_init),
     nullptr, // hMainWindow (filled by WACUP)
     nullptr, // hDllInstance (filled by WACUP)
     reinterpret_cast<char*>(g_file_exts),
@@ -397,6 +398,9 @@ void __cdecl About(HWND hwndParent) {
 }
 
 int __cdecl Init() {
+#ifdef _WIN64
+    g_mod.description = reinterpret_cast<char*>(g_plugin_desc);
+#endif
     DebugLog(L"Init() hMainWindow=0x%p hDllInstance=0x%p", g_mod.hMainWindow, g_mod.hDllInstance);
     SetSelfPluginModule(g_mod.hDllInstance);
     EnsureLibFlacLoaded();

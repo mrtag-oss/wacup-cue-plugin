@@ -22,6 +22,10 @@
 #define GPPHDR_VER_U 0x11
 #endif
 
+#ifndef GPPHDR_VER_WACUP
+#define GPPHDR_VER_WACUP 0x12
+#endif
+
 #ifndef GEN_INIT_SUCCESS
 #define GEN_INIT_SUCCESS 0
 #endif
@@ -116,6 +120,7 @@ struct DiscoveredPlugin {
     std::wstring detail;
 };
 
+wchar_t g_plugin_desc_init[] = L"wacup(gen_bigclock2.dll) x64 3rd-Party Plug-in Loader v1.0";
 wchar_t g_plugin_desc[] = L"x64 3rd-Party Plug-in Loader v1.0";
 
 int __cdecl LoaderInit();
@@ -123,9 +128,9 @@ void __cdecl LoaderConfig();
 void __cdecl LoaderQuit();
 
 WacupGenPluginX64 g_plugin = {
-    GPPHDR_VER_U,
+    GPPHDR_VER_WACUP,
     0u,
-    g_plugin_desc,
+    g_plugin_desc_init,
     LoaderInit,
     LoaderConfig,
     LoaderQuit,
@@ -1063,6 +1068,7 @@ void ShowLoaderConfigDialog(HWND hwndParent) {
 }
 
 int __cdecl LoaderInit() {
+    g_plugin.description = g_plugin_desc;
     g_self_filename_lower = GetModuleFilenameLower(g_plugin.hDllInstance);
     g_ini_path = ResolveIniFilePath(g_plugin.hwndParent);
     g_plugins_dir = ResolvePluginsDir(g_plugin.hwndParent);

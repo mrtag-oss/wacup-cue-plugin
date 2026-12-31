@@ -284,6 +284,7 @@ int DecideOutputBps(int src_bps, OutputBpsMode mode) {
 }
 
 #ifdef _WIN64
+wchar_t g_plugin_desc_init[] = L"wacup(in_mfwma.dll) WMA Media Foundation Decoder v1.0";
 wchar_t g_plugin_desc[] = L"WMA Media Foundation Decoder v1.0 (x64)";
 wchar_t g_file_exts[] = L"WMA\0Windows Media Audio Files (*.WMA)\0";
 #else
@@ -322,7 +323,7 @@ In_Module g_mod = {
         IN_MODULE_WACUP_FLAG_SET_EXTENDED_FILE_INFO |
         IN_MODULE_WACUP_FLAG_EXTENDED_READ |
         IN_MODULE_WACUP_FLAG_EXTENDED_READ_FLOAT,
-    reinterpret_cast<char*>(g_plugin_desc),
+    reinterpret_cast<char*>(g_plugin_desc_init),
     nullptr,
     nullptr,
     reinterpret_cast<char*>(g_file_exts),
@@ -595,6 +596,9 @@ void __cdecl About(HWND hwndParent) {
 }
 
 int __cdecl Init() {
+#ifdef _WIN64
+    g_mod.description = reinterpret_cast<char*>(g_plugin_desc);
+#endif
     GetPluginSettings();
     CacheArtIniDir(g_mod.hMainWindow);
     bool art_ok = g_wma_art_host.Register(g_mod.hMainWindow, g_mod.service);

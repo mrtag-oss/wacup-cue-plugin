@@ -30,6 +30,10 @@ constexpr int FIRST_RECORD = -1;
 constexpr int NDE_OPEN_ALWAYS = 1;
 constexpr int NDE_CACHE       = 1;
 
+// WACUP itemRecordW struct sizes matching Ord 182 (allocItemRecords) & Ord 183 (freeRecord)
+constexpr size_t kItemRecordWSizeX86 = 0x80; // 128 bytes (classic Winamp / WACUP x86)
+constexpr size_t kItemRecordWSizeX64 = 0xF0; // 240 bytes (WACUP x64 Build 25892+)
+
 // Opaque handles (also exported to C callers)
 struct NdeDatabase;
 struct NdeTable;

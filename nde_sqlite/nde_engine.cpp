@@ -384,8 +384,14 @@ struct NdeTable {
     std::shared_ptr<PathTracker> path_tracker;
     uint64_t mem_index_gen = 0;
     uint64_t last_count_gen = 0;
+    uint64_t local_mutation_seq = 0;
     std::unordered_map<uint8_t, MemTextIndex> mem_text_indexes;
     std::wstring lookup_key_scratch;
+
+    uint64_t CurrentMutationSeq() const {
+        uint64_t g = path_tracker ? path_tracker->generation.load(std::memory_order_acquire) : 0;
+        return local_mutation_seq + g;
+    }
 
     std::unique_ptr<NdeScanner> default_scanner;
     std::vector<NdeScanner*> attached_scanners;
@@ -464,6 +470,7 @@ struct NdeTable {
     }
 
     void NoteLocalMutation() {
+        ++local_mutation_seq;
         if (path_tracker) {
             uint64_t prev_gen = path_tracker->generation.fetch_add(1, std::memory_order_acq_rel);
             if (path_tracker->open_count.load(std::memory_order_acquire) == 1) {
@@ -679,6 +686,7 @@ struct NdeTable {
             }
         }
         schema_dirty = !all_persisted;
+        ++local_mutation_seq;
     }
 
     void RefreshRecordCount() {
@@ -715,7 +723,22 @@ struct NdeTable {
     void Close();
 };
 
+struct PrefetchedCell {
+    uint8_t id = 0;
+    uint8_t type = FIELD_UNKNOWN;
+    std::string utf8_val;
+    int32_t int_val = 0;
+    int64_t int64_val = 0;
+};
+
+struct PrefetchedRow {
+    int64_t rid = 0;
+    std::vector<PrefetchedCell> cells;
+};
+
 struct NdeScanner {
+    static constexpr int kPrefetchChunkSize = 512;
+
     HandleKind kind = HandleKind::Scanner;
     NdeTable* table = nullptr;
     bool keep_filters_mode = false;
@@ -729,6 +752,19 @@ struct NdeScanner {
     int64_t cursor_idx = -1;
     bool eof = true;
 
+    // Chunked streaming prefetch cache (keyset-paginated by _rid > last_fetched_rid,
+    // releasing SQLite read locks immediately after each chunk).
+    std::vector<PrefetchedRow> chunk_rows;
+    int64_t chunk_start_idx = -1;
+    uint64_t chunk_mutation_seq = 0;
+    int64_t last_fetched_rid = 0;
+    bool has_more_chunks = false;
+
+    // Lazy per-field materialization state for current row when backed by chunk_rows.
+    const PrefetchedRow* active_prefetch_row = nullptr;
+    uint64_t materialized_mask[4] = {};
+    bool fields_materialized = true;
+
     bool has_record = false;
     bool is_new = false;
     bool is_editing = false;
@@ -741,10 +777,31 @@ struct NdeScanner {
 
     ~NdeScanner() {
         ClearRecord();
+        InvalidateChunkCache();
         kind = static_cast<HandleKind>(0);
     }
 
+    bool IsFieldMaterialized(uint8_t id) const {
+        return (materialized_mask[id >> 6] & (1ULL << (id & 63))) != 0;
+    }
+
+    void MarkFieldMaterialized(uint8_t id) {
+        materialized_mask[id >> 6] |= (1ULL << (id & 63));
+    }
+
+    void InvalidateChunkCache() {
+        if (active_prefetch_row) {
+            MaterializeAllFields();
+        }
+        chunk_rows.clear();
+        chunk_start_idx = -1;
+        chunk_mutation_seq = 0;
+    }
+
     void ClearRecord() {
+        active_prefetch_row = nullptr;
+        std::memset(materialized_mask, 0, sizeof(materialized_mask));
+        fields_materialized = true;
         fields.clear();
         has_record = false;
         is_new = false;
@@ -760,6 +817,66 @@ struct NdeScanner {
         return nullptr;
     }
 
+    std::unique_ptr<NdeField> BuildFieldFromCell(const PrefetchedCell& cell) const {
+        auto f = std::make_unique<NdeField>(cell.id, cell.type);
+        if (IsTextFieldType(cell.type)) {
+            if (!cell.utf8_val.empty()) {
+                std::wstring ws = Utf8ToWide(cell.utf8_val.data(), static_cast<int>(cell.utf8_val.size()));
+                if (!ws.empty()) {
+                    f->str_val = NDE_String_WcsDup(ws.c_str());
+                }
+            }
+            if (!f->str_val) {
+                return nullptr;
+            }
+        } else if (IsInt64FieldType(cell.type)) {
+            f->int64_val = cell.int64_val;
+        } else {
+            f->int_val = cell.int_val;
+        }
+        return f;
+    }
+
+    NdeField* GetOrMaterializeField(uint8_t id) {
+        if (NdeField* existing = FindField(id)) {
+            return existing;
+        }
+        if (fields_materialized || !active_prefetch_row || IsFieldMaterialized(id)) {
+            return nullptr;
+        }
+        MarkFieldMaterialized(id);
+        for (const auto& cell : active_prefetch_row->cells) {
+            if (cell.id == id) {
+                auto f = BuildFieldFromCell(cell);
+                if (!f) return nullptr;
+                NdeField* raw = f.get();
+                fields.push_back(std::move(f));
+                return raw;
+            }
+        }
+        return nullptr;
+    }
+
+    void MaterializeAllFields() {
+        if (fields_materialized || !active_prefetch_row) {
+            active_prefetch_row = nullptr;
+            fields_materialized = true;
+            return;
+        }
+        const PrefetchedRow* row = active_prefetch_row;
+        active_prefetch_row = nullptr;
+        fields_materialized = true;
+        fields.reserve(row->cells.size());
+        for (const auto& cell : row->cells) {
+            if (IsFieldMaterialized(cell.id)) continue;
+            MarkFieldMaterialized(cell.id);
+            auto f = BuildFieldFromCell(cell);
+            if (f) {
+                fields.push_back(std::move(f));
+            }
+        }
+    }
+
     void BindCompiledParams(sqlite3_stmt* st, int start_idx) const {
         int idx = start_idx;
         for (const auto& p : compiled_query.params) {
@@ -769,6 +886,16 @@ struct NdeScanner {
                 sqlite3_bind_int64(st, idx++, p.i64);
             }
         }
+    }
+
+    bool LoadFromPrefetchedRow(const PrefetchedRow& row) {
+        ClearRecord();
+        current_rid = row.rid;
+        has_record = true;
+        active_prefetch_row = &row;
+        std::memset(materialized_mask, 0, sizeof(materialized_mask));
+        fields_materialized = false;
+        return true;
     }
 
     bool LoadRowByRid(int64_t rid) {
@@ -832,13 +959,143 @@ struct NdeScanner {
         return true;
     }
 
-    bool LoadCurrentOrAdvanceForward() {
-        while (cursor_idx >= 0 && cursor_idx < static_cast<int64_t>(rowids.size())) {
-            if (LoadRowByRid(rowids[static_cast<size_t>(cursor_idx)])) {
-                eof = false;
-                return true;
+    // Fetches up to kPrefetchChunkSize rows with _rid > last_fetched_rid and appends them to rowids.
+    // Returns false ONLY if aborted via killswitch; sets has_more_chunks=false when exhausted.
+    bool FetchNextChunk(int* killswitch) {
+        if (active_prefetch_row) {
+            MaterializeAllFields();
+        }
+        chunk_rows.clear();
+        chunk_start_idx = -1;
+        chunk_mutation_seq = 0;
+
+        if (!table || !table->db || query_bad || !has_more_chunks) {
+            has_more_chunks = false;
+            return true;
+        }
+        if (killswitch && *killswitch != 0) {
+            return false;
+        }
+        if (table->schema_dirty) table->PersistPendingColumns();
+
+        std::vector<uint8_t> col_ids;
+        col_ids.reserve(table->columns.size());
+        std::string sql = "SELECT _rid";
+        for (const auto& c : table->columns) {
+            if (table->persisted_cols.count(c->id) == 0) continue;
+            sql += ", ";
+            sql += c->sql_col;
+            col_ids.push_back(c->id);
+        }
+        sql += " FROM nde_records WHERE ";
+        if (!compiled_query.where_sql.empty()) {
+            sql += "(" + compiled_query.where_sql + ") AND ";
+        }
+        sql += "_rid > ? ORDER BY _rid ASC LIMIT " + std::to_string(kPrefetchChunkSize) + ";";
+
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(table->db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+            NdeDebugLog(L"FetchNextChunk prepare failed: %hs | SQL=%hs", sqlite3_errmsg(table->db), sql.c_str());
+            has_more_chunks = false;
+            return true;
+        }
+        BindCompiledParams(st, 1);
+        sqlite3_bind_int64(st, static_cast<int>(compiled_query.params.size()) + 1, last_fetched_rid);
+
+        const int64_t start_idx = static_cast<int64_t>(rowids.size());
+        chunk_rows.reserve(static_cast<size_t>(kPrefetchChunkSize));
+        int fetched = 0;
+        bool aborted = false;
+        const size_t ncols = col_ids.size();
+
+        while (true) {
+            if (killswitch && (fetched & 0x3F) == 0 && *killswitch != 0) {
+                aborted = true;
+                break;
             }
-            ++cursor_idx;
+            int rc = sqlite3_step(st);
+            if (rc != SQLITE_ROW) break;
+
+            int64_t rid = sqlite3_column_int64(st, 0);
+            PrefetchedRow prow;
+            prow.rid = rid;
+            prow.cells.reserve(ncols);
+            for (size_t i = 0; i < ncols; ++i) {
+                int col_idx = static_cast<int>(i + 1);
+                if (sqlite3_column_type(st, col_idx) == SQLITE_NULL) continue;
+                uint8_t cid = col_ids[i];
+                NdeColumnField* col = table->col_by_id[cid];
+                if (!col) continue;
+
+                PrefetchedCell cell;
+                cell.id = cid;
+                cell.type = col->data_type;
+                if (IsTextFieldType(col->data_type)) {
+                    const char* txt = reinterpret_cast<const char*>(sqlite3_column_text(st, col_idx));
+                    int bytes = sqlite3_column_bytes(st, col_idx);
+                    if (!txt || bytes <= 0) continue;
+                    cell.utf8_val.assign(txt, static_cast<size_t>(bytes));
+                } else if (IsInt64FieldType(col->data_type)) {
+                    cell.int64_val = sqlite3_column_int64(st, col_idx);
+                } else {
+                    cell.int_val = sqlite3_column_int(st, col_idx);
+                }
+                prow.cells.push_back(std::move(cell));
+            }
+
+            last_fetched_rid = rid;
+            rowids.push_back(rid);
+            chunk_rows.push_back(std::move(prow));
+            ++fetched;
+        }
+        sqlite3_finalize(st);
+
+        if (aborted) {
+            // Roll back partial chunk rowids so subsequent calls stay consistent
+            rowids.resize(static_cast<size_t>(start_idx));
+            chunk_rows.clear();
+            return false;
+        }
+
+        if (fetched > 0) {
+            chunk_start_idx = start_idx;
+            chunk_mutation_seq = table->CurrentMutationSeq();
+        }
+        has_more_chunks = (fetched == kPrefetchChunkSize);
+        return true;
+    }
+
+    bool TryLoadFromChunk(int64_t idx) {
+        if (!table || chunk_rows.empty() || chunk_start_idx < 0) return false;
+        if (chunk_mutation_seq != table->CurrentMutationSeq()) return false;
+        if (idx < chunk_start_idx) return false;
+        int64_t off = idx - chunk_start_idx;
+        if (off >= static_cast<int64_t>(chunk_rows.size())) return false;
+        return LoadFromPrefetchedRow(chunk_rows[static_cast<size_t>(off)]);
+    }
+
+    bool LoadCurrentOrAdvanceForward(int* killswitch = nullptr) {
+        while (true) {
+            while (cursor_idx >= 0 && cursor_idx < static_cast<int64_t>(rowids.size())) {
+                if (TryLoadFromChunk(cursor_idx)) {
+                    eof = false;
+                    return true;
+                }
+                if (LoadRowByRid(rowids[static_cast<size_t>(cursor_idx)])) {
+                    eof = false;
+                    return true;
+                }
+                ++cursor_idx;
+            }
+            if (cursor_idx >= static_cast<int64_t>(rowids.size()) && has_more_chunks) {
+                if (!FetchNextChunk(killswitch)) {
+                    return false; // aborted via killswitch
+                }
+                if (cursor_idx < static_cast<int64_t>(rowids.size())) {
+                    continue;
+                }
+            }
+            break;
         }
         eof = true;
         ClearRecord();
@@ -847,6 +1104,10 @@ struct NdeScanner {
 
     bool LoadCurrentOrAdvanceBackward() {
         while (cursor_idx >= 0 && cursor_idx < static_cast<int64_t>(rowids.size())) {
+            if (TryLoadFromChunk(cursor_idx)) {
+                eof = false;
+                return true;
+            }
             if (LoadRowByRid(rowids[static_cast<size_t>(cursor_idx)])) {
                 eof = false;
                 return true;
@@ -861,57 +1122,36 @@ struct NdeScanner {
 
     void RunFirst(int* killswitch) {
         ClearRecord();
+        InvalidateChunkCache();
         rowids.clear();
         cursor_idx = -1;
+        last_fetched_rid = 0;
+        has_more_chunks = false;
         eof = true;
 
         if (!table || !table->db || query_bad) return;
         if (table->schema_dirty) table->PersistPendingColumns();
 
-        std::string sql = "SELECT _rid FROM nde_records";
-        if (!compiled_query.where_sql.empty()) {
-            sql += " WHERE " + compiled_query.where_sql;
-        }
-        sql += " ORDER BY _rid ASC;";
-
-        sqlite3_stmt* st = nullptr;
-        if (sqlite3_prepare_v2(table->db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
-            NdeDebugLog(L"RunFirst prepare failed: %hs | SQL=%hs", sqlite3_errmsg(table->db), sql.c_str());
-            return;
-        }
-        BindCompiledParams(st, 1);
-
-        int count = 0;
-        bool aborted = false;
-        while (true) {
-            if (killswitch && (count & 0xFF) == 0 && *killswitch != 0) {
-                aborted = true;
-                break;
-            }
-            int rc = sqlite3_step(st);
-            if (rc == SQLITE_ROW) {
-                rowids.push_back(sqlite3_column_int64(st, 0));
-                ++count;
-            } else {
-                break;
-            }
-        }
-        sqlite3_finalize(st);
+        has_more_chunks = true;
+        bool ok = FetchNextChunk(killswitch);
 
         if (IsNdeLogEnabled()) {
-            NdeDebugLog(L"RunFirst('%ls'): q='%ls' -> rows=%zu%ls",
+            NdeDebugLog(L"RunFirst('%ls'): q='%ls' -> first_chunk=%zu%ls%ls",
                         table->dat_path.c_str(), query_str.c_str(), rowids.size(),
-                        aborted ? L" (aborted)" : L"");
+                        has_more_chunks ? L"+" : L"",
+                        ok ? L"" : L" (aborted)");
         }
 
-        if (aborted || rowids.empty()) {
+        if (!ok || rowids.empty()) {
             rowids.clear();
+            InvalidateChunkCache();
+            has_more_chunks = false;
             cursor_idx = 0;
             eof = true;
             return;
         }
         cursor_idx = 0;
-        LoadCurrentOrAdvanceForward();
+        LoadCurrentOrAdvanceForward(killswitch);
     }
 
     int LocateValue(uint8_t col_id, int from, bool is_string, const wchar_t* str_val, int int_val, int* ns) {
@@ -1003,6 +1243,8 @@ struct NdeScanner {
                         (is_string && str_val) ? str_val : L"", int_val, static_cast<long long>(found_rid));
         }
         if (found_rid <= 0) {
+            InvalidateChunkCache();
+            has_more_chunks = false;
             rowids.clear();
             cursor_idx = 0;
             eof = true;
@@ -1010,6 +1252,8 @@ struct NdeScanner {
             return 0;
         }
 
+        InvalidateChunkCache();
+        has_more_chunks = false;
         rowids.clear();
         rowids.push_back(found_rid);
         cursor_idx = 0;
@@ -1056,7 +1300,11 @@ void NdeTable::Close() {
     FinalizeCachedStatements();
 
     for (NdeScanner* sc : attached_scanners) {
-        if (sc) sc->table = nullptr;
+        if (sc) {
+            sc->InvalidateChunkCache();
+            sc->has_more_chunks = false;
+            sc->table = nullptr;
+        }
     }
     attached_scanners.clear();
     if (default_scanner) {
@@ -1659,12 +1907,18 @@ int __cdecl NDE_Scanner_Next(nde_scanner_t s_ptr, int* killswitch) {
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
     if (sc->query_bad) return 0;
     ++sc->cursor_idx;
-    if (sc->cursor_idx < 0 || sc->cursor_idx >= static_cast<int64_t>(sc->rowids.size())) {
+    if (sc->cursor_idx < 0) {
         sc->eof = true;
         sc->ClearRecord();
         return 1;
     }
-    sc->LoadCurrentOrAdvanceForward();
+    if (sc->cursor_idx >= static_cast<int64_t>(sc->rowids.size()) && !sc->has_more_chunks) {
+        sc->eof = true;
+        sc->ClearRecord();
+        return 1;
+    }
+    sc->LoadCurrentOrAdvanceForward(killswitch);
+    if (killswitch && *killswitch != 0) return 0;
     return 1;
 }
 
@@ -1709,6 +1963,8 @@ void __cdecl NDE_Scanner_New(nde_scanner_t s_ptr) {
     if (!sc || !sc->table) return;
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
     sc->ClearRecord();
+    sc->InvalidateChunkCache();
+    sc->has_more_chunks = false;
     sc->has_record = true;
     sc->is_new = true;
     sc->is_editing = true;
@@ -1721,6 +1977,7 @@ void __cdecl NDE_Scanner_Edit(nde_scanner_t s_ptr) {
     NdeScanner* sc = ResolveScanner(s_ptr);
     if (!sc || !sc->table) return;
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    sc->MaterializeAllFields();
     sc->is_editing = true;
     sc->is_deleted = false;
 }
@@ -1732,6 +1989,7 @@ void __cdecl NDE_Scanner_Delete(nde_scanner_t s_ptr) {
 
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
     NdeTable* tbl = sc->table;
+    sc->InvalidateChunkCache();
     sc->is_deleted = true;
 
     int64_t rid = sc->current_rid;
@@ -1761,15 +2019,18 @@ void __cdecl NDE_Scanner_Delete(nde_scanner_t s_ptr) {
             sc->rowids[static_cast<size_t>(sc->cursor_idx)] == rid) {
             sc->rowids.erase(sc->rowids.begin() + static_cast<ptrdiff_t>(sc->cursor_idx));
             if (sc->cursor_idx >= static_cast<int64_t>(sc->rowids.size())) {
-                sc->eof = true;
+                if (sc->has_more_chunks) {
+                    sc->FetchNextChunk(nullptr);
+                }
+                if (sc->cursor_idx >= static_cast<int64_t>(sc->rowids.size())) {
+                    sc->eof = true;
+                }
             }
         }
     }
 
-    sc->fields.clear();
-    sc->current_rid = -1;
-    sc->has_record = false;
-    sc->is_new = false;
+    sc->ClearRecord();
+    sc->is_deleted = true;
 }
 
 // @126
@@ -1790,6 +2051,8 @@ void __cdecl NDE_Scanner_Post(nde_scanner_t s_ptr) {
     if (!sc->has_record || (!sc->is_new && !sc->is_editing)) {
         return;
     }
+
+    sc->MaterializeAllFields();
 
     if (tbl->schema_dirty) {
         tbl->PersistPendingColumns();
@@ -1919,8 +2182,8 @@ void __cdecl NDE_Scanner_DeleteAndPost(nde_scanner_t s_ptr, unsigned char no_pre
     NDE_Scanner_Post(sc);
     if (no_prev == 0) {
         NDE_Scanner_Previous(sc, nullptr);
-    } else if (!sc->eof) {
-        sc->LoadCurrentOrAdvanceForward();
+    } else if (!sc->eof || sc->has_more_chunks) {
+        sc->LoadCurrentOrAdvanceForward(nullptr);
     }
 }
 
@@ -1941,6 +2204,8 @@ int __cdecl NDE_Scanner_Query(nde_scanner_t s_ptr, const wchar_t* query) {
     }
     if (sc->keep_filters_mode && sc->has_valid_query && !sc->query_bad) {
         sc->eof = true;
+        sc->has_more_chunks = false;
+        sc->InvalidateChunkCache();
         sc->ClearRecord();
     } else {
         sc->query_str = query;
@@ -1949,6 +2214,8 @@ int __cdecl NDE_Scanner_Query(nde_scanner_t s_ptr, const wchar_t* query) {
         sc->has_valid_query = false;
         sc->query_bad = true;
         sc->eof = true;
+        sc->has_more_chunks = false;
+        sc->InvalidateChunkCache();
         sc->ClearRecord();
     }
     NdeDebugLog(L"NDE_Scanner_Query parse failed: '%ls'", query);
@@ -2068,7 +2335,7 @@ nde_field_t __cdecl NDE_Scanner_GetFieldByID(nde_scanner_t s_ptr, unsigned char 
     if (!sc || !sc->table) return nullptr;
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
     if (!sc->has_record) return nullptr;
-    return sc->FindField(id);
+    return sc->GetOrMaterializeField(id);
 }
 
 // @122
@@ -2078,7 +2345,7 @@ nde_field_t __cdecl NDE_Scanner_NewFieldByID(nde_scanner_t s_ptr, unsigned char 
 
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
     if (!sc->has_record) return nullptr;
-    if (NdeField* existing = sc->FindField(id)) {
+    if (NdeField* existing = sc->GetOrMaterializeField(id)) {
         return existing;
     }
     NdeColumnField* col = sc->table->col_by_id[id];
@@ -2088,6 +2355,7 @@ nde_field_t __cdecl NDE_Scanner_NewFieldByID(nde_scanner_t s_ptr, unsigned char 
     uint8_t ftype = col->data_type;
     auto nf = std::make_unique<NdeField>(id, ftype);
     NdeField* raw = nf.get();
+    sc->MarkFieldMaterialized(id);
     sc->fields.push_back(std::move(nf));
     return raw;
 }
@@ -2098,6 +2366,7 @@ void __cdecl NDE_Scanner_DeleteField(nde_scanner_t s_ptr, nde_field_t f_ptr) {
     NdeField* f = AsField(f_ptr);
     if (!sc || !sc->table || !f) return;
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    sc->MaterializeAllFields();
     if (IsNdeLogEnabled()) {
         NdeDebugLog(L"DeleteField(rid=%lld, id=%u)", static_cast<long long>(sc->current_rid), static_cast<unsigned>(f->id));
     }
@@ -2114,6 +2383,7 @@ void __cdecl NDE_Scanner_DeleteFieldByID(nde_scanner_t s_ptr, unsigned char id) 
     NdeScanner* sc = ResolveScanner(s_ptr);
     if (!sc || !sc->table) return;
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
+    sc->MaterializeAllFields();
     if (IsNdeLogEnabled()) {
         NdeDebugLog(L"DeleteFieldByID(rid=%lld, id=%u)", static_cast<long long>(sc->current_rid), static_cast<unsigned>(id));
     }
@@ -2131,15 +2401,19 @@ void __cdecl NDE_Scanner_WalkFields(nde_scanner_t s_ptr, NDE_WalkFieldsCb cb, vo
     if (!sc || !sc->table || !cb) return;
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
     if (!sc->has_record) return;
-    // Snapshot field IDs so callback deletions (of current or later fields) never cause UAF or skip fields
-    std::vector<uint8_t> field_ids;
-    field_ids.reserve(sc->fields.size());
+    sc->MaterializeAllFields();
+    // Snapshot field IDs on the stack (at most 256 distinct uint8_t IDs) so callback deletions
+    // (of current or later fields) never cause UAF or skip fields, with zero per-row heap alloc.
+    uint8_t field_ids[256];
+    size_t count = 0;
     for (const auto& f : sc->fields) {
-        field_ids.push_back(f->id);
+        if (count < 256) {
+            field_ids[count++] = f->id;
+        }
     }
-    for (uint8_t fid : field_ids) {
+    for (size_t i = 0; i < count; ++i) {
         if (!sc->has_record) break;
-        NdeField* f = sc->FindField(fid);
+        NdeField* f = sc->FindField(field_ids[i]);
         if (f) {
             cb(f, user_data);
         }
@@ -2295,7 +2569,14 @@ int __cdecl NDE_Scanner_GetIntValueByID(nde_scanner_t s_ptr, unsigned char id, i
     NdeScanner* sc = ResolveScanner(s_ptr);
     if (!sc || !sc->table) return def_val;
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
-    NdeField* f = AsField(NDE_Scanner_GetFieldByID(sc, id));
+    if (!sc->has_record) return def_val;
+    if (!sc->fields_materialized && sc->active_prefetch_row && !sc->IsFieldMaterialized(id)) {
+        for (const auto& cell : sc->active_prefetch_row->cells) {
+            if (cell.id == id) return static_cast<int>(cell.int_val);
+        }
+        return def_val;
+    }
+    NdeField* f = sc->GetOrMaterializeField(id);
     return f ? static_cast<int>(f->int_val) : def_val;
 }
 
@@ -2304,7 +2585,14 @@ int64_t __cdecl NDE_Scanner_GetInt64ValueByID(nde_scanner_t s_ptr, unsigned char
     NdeScanner* sc = ResolveScanner(s_ptr);
     if (!sc || !sc->table) return def_val;
     std::lock_guard<std::recursive_mutex> lock(sc->table->mtx);
-    NdeField* f = AsField(NDE_Scanner_GetFieldByID(sc, id));
+    if (!sc->has_record) return def_val;
+    if (!sc->fields_materialized && sc->active_prefetch_row && !sc->IsFieldMaterialized(id)) {
+        for (const auto& cell : sc->active_prefetch_row->cells) {
+            if (cell.id == id) return cell.int64_val;
+        }
+        return def_val;
+    }
+    NdeField* f = sc->GetOrMaterializeField(id);
     return f ? f->int64_val : def_val;
 }
 

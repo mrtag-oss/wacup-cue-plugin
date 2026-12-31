@@ -126,6 +126,12 @@ function Test-NdeAbiCompatible([string]$StockNdePath, [string]$OurNdePath) {
             if (-not $ourSet.ContainsKey($o)) { $missingOrds += "@$o" }
         }
     }
+    if ($stockExp.Arch -ne $ourExp.Arch) {
+        return [PSCustomObject]@{
+            Ok = $false
+            Detail = "NEW WACUP nde.dll architecture mismatch (stock=$($stockExp.Arch) vs bridge=$($ourExp.Arch))."
+        }
+    }
     if ($missingOrds.Count -gt 0 -or
         $stockExp.NumberOfFunctions -gt $ourExp.NumberOfFunctions -or
         $stockExp.NumberOfNames -gt $ourExp.NumberOfNames) {
@@ -135,9 +141,17 @@ function Test-NdeAbiCompatible([string]$StockNdePath, [string]$OurNdePath) {
             Detail = "NEW WACUP nde.dll has incompatible exports (stock=$($stockExp.ActiveOrdinals.Count) active / $($stockExp.NumberOfFunctions)f / $($stockExp.NumberOfNames)n vs bridge=$($ourExp.ActiveOrdinals.Count) active / $($ourExp.NumberOfFunctions)f / $($ourExp.NumberOfNames)n).$extraInfo Rebuild nde.dll before overwriting."
         }
     }
+    $bridgeStride = if ($ourExp.Arch -eq "x64") { 0xF0 } else { 0x80 }
+    if ($stockExp.ItemRecordStride -gt 0 -and $stockExp.ItemRecordStride -ne $bridgeStride) {
+        return [PSCustomObject]@{
+            Ok = $false
+            Detail = ("NEW WACUP nde.dll itemRecordW stride mismatch (stock=0x{0:X} vs bridge=0x{1:X}). Rebuild nde.dll & plugins before overwriting." -f $stockExp.ItemRecordStride, $bridgeStride)
+        }
+    }
+    $recInfo = if ($stockExp.ItemRecordStride -gt 0) { ", rec=0x{0:X}" -f $stockExp.ItemRecordStride } else { "" }
     return [PSCustomObject]@{
         Ok = $true
-        Detail = "ABI OK (stock=$($stockExp.ActiveOrdinals.Count) active / $($stockExp.NumberOfNames)n, bridge=$($ourExp.ActiveOrdinals.Count) active / $($ourExp.NumberOfNames)n)"
+        Detail = "ABI OK (stock=$($stockExp.ActiveOrdinals.Count) active / $($stockExp.NumberOfNames)n, bridge=$($ourExp.ActiveOrdinals.Count) active / $($ourExp.NumberOfNames)n$recInfo)"
     }
 }
 

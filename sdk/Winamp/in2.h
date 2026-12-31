@@ -15,12 +15,20 @@ class api_service;
 #ifdef UNICODE_INPUT_PLUGIN
 #define in_char wchar_t
 #define IN_VER_OLD (IN_UNICODE | 0x100)
+#ifdef _WIN64
+#define IN_VER (IN_UNICODE | 0x102)
+#else
 #define IN_VER (IN_UNICODE | 0x101)
+#endif
 #define IN_VER_RET (IN_INIT_RET | IN_VER)
 #else
 #define in_char char
 #define IN_VER_OLD 0x100
+#ifdef _WIN64
+#define IN_VER 0x102
+#else
 #define IN_VER 0x101
+#endif
 #define IN_VER_RET (IN_INIT_RET | IN_VER)
 #endif
 

@@ -360,10 +360,12 @@ HWND GetMediaLibraryHwnd() {
 
 void RefreshMediaLibraryViews(HWND hwnd_ml) {
     if (!hwnd_ml || !IsWindow(hwnd_ml)) return;
-    HWND cur_view = GetWindow(hwnd_ml, GW_CHILD);
-    while (cur_view) {
+    HWND cur_view = reinterpret_cast<HWND>(SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_GETCURRENTVIEW));
+    if (!cur_view || !IsWindow(cur_view)) {
+        cur_view = GetDlgItem(hwnd_ml, 1337);
+    }
+    if (cur_view && IsWindow(cur_view)) {
         PostMessageW(cur_view, WM_ML_CHILDIPC, 0, ML_CHILDIPC_REFRESH_SEARCH);
-        cur_view = GetWindow(cur_view, GW_HWNDNEXT);
     }
 }
 
@@ -701,6 +703,7 @@ void ScheduleAutoAddPlaylistMidis() {
 // Note: Under UNICODE_INPUT_PLUGIN (IN_VER_U), In_Module::description is UTF-16LE on BOTH x86 and x64,
 // while FileExtensions is UTF-16LE on WACUP x64 and ANSI on classic x86.
 #ifdef _WIN64
+wchar_t g_plugin_desc_init[] = L"wacup(in_midisynth.dll) MIDI Synthesizer Plug-in v1.0";
 wchar_t g_plugin_desc[] = L"MIDI Synthesizer Plug-in v1.0 (x64)";
 wchar_t g_file_exts[] =
     L"MID;MIDI;RMI;RMID;KAR;SMF\0MIDI Audio Files (*.MID;*.MIDI;*.RMI;*.RMID;*.KAR;*.SMF)\0";
@@ -741,7 +744,7 @@ In_Module g_mod = {
     IN_MODULE_WACUP_FLAG_GET_EXTENDED_FILE_INFO |
         IN_MODULE_WACUP_FLAG_EXTENDED_READ |
         IN_MODULE_WACUP_FLAG_EXTENDED_READ_FLOAT,
-    reinterpret_cast<char*>(g_plugin_desc),
+    reinterpret_cast<char*>(g_plugin_desc_init),
     nullptr,
     nullptr,
     reinterpret_cast<char*>(g_file_exts),
@@ -943,6 +946,9 @@ void __cdecl About(HWND hwndParent) {
 }
 
 int __cdecl Init() {
+#ifdef _WIN64
+    g_mod.description = reinterpret_cast<char*>(g_plugin_desc);
+#endif
     MidiLog(L"Init() hMainWindow=0x%p hDllInstance=0x%p", g_mod.hMainWindow, g_mod.hDllInstance);
     {
         std::lock_guard<std::mutex> lock(g_settings_mtx);

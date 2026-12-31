@@ -72,22 +72,26 @@ inline NdeStringHeader* HeaderFromString(const wchar_t* s) {
         const_cast<wchar_t*>(s)) - 1;
 }
 
-// WACUP itemRecordW layout matching Ord 181 / 182 / 183 on x86 (128B) and x64 (192B).
+// WACUP itemRecordW layout matching Ord 181 / 182 / 183 on x86 (128B) and x64 Build 25892+ (240B).
 struct ExtendedInfoPair {
     const wchar_t* key;
     wchar_t* value;
 };
 
 #ifdef _WIN64
-constexpr size_t kItemRecordWSize = 0xC0;         // 192 bytes on x64 WACUP
-constexpr size_t kItemRecordWExtInfoOff = 0xA0;   // extended_info offset on x64
-constexpr size_t kItemRecordWCategoryOff = 0xA8;  // category offset on x64
-constexpr size_t kExtInfoAllocBytes = 0x100;      // 16 pairs * 16 bytes
+constexpr size_t kItemRecordWSize = kItemRecordWSizeX64; // 0xF0 (240 bytes) on x64 WACUP Build 25892+
+constexpr size_t kItemRecordWExtInfoOff = 0xA0;          // extended_info offset on x64
+constexpr size_t kItemRecordWCategoryOff = 0xA8;         // category offset on x64
+constexpr size_t kItemRecordWPodcastChannelOff = 0xC8;   // podcastchannel offset on x64
+constexpr size_t kItemRecordWDirectorOff = 0xD0;         // director offset on x64
+constexpr size_t kItemRecordWProducerOff = 0xD8;         // producer offset on x64
+constexpr size_t kItemRecordWArtworkTypeOff = 0xE0;      // artworktype offset on x64
+constexpr size_t kExtInfoAllocBytes = 0x100;             // 16 pairs * 16 bytes
 #else
-constexpr size_t kItemRecordWSize = 0x80;         // 128 bytes on x86 WACUP
-constexpr size_t kItemRecordWExtInfoOff = 0x78;   // extended_info offset on x86
-constexpr size_t kItemRecordWCategoryOff = 0x7C;  // category offset on x86
-constexpr size_t kExtInfoAllocBytes = 0x80;       // 16 pairs * 8 bytes
+constexpr size_t kItemRecordWSize = kItemRecordWSizeX86; // 0x80 (128 bytes) on x86 WACUP
+constexpr size_t kItemRecordWExtInfoOff = 0x78;          // extended_info offset on x86
+constexpr size_t kItemRecordWCategoryOff = 0x7C;         // category offset on x86
+constexpr size_t kExtInfoAllocBytes = 0x80;              // 16 pairs * 8 bytes
 #endif
 
 constexpr size_t kMaxExtInfoPairs = 15; // 16th slot kept NULL-terminated
@@ -318,6 +322,17 @@ void __cdecl NDE_FreeItemRecord(void* item_rec) {
 
     NDE_String_Release(*reinterpret_cast<wchar_t**>(
         static_cast<uint8_t*>(item_rec) + kItemRecordWCategoryOff));
+
+#ifdef _WIN64
+    NDE_String_Release(*reinterpret_cast<wchar_t**>(
+        static_cast<uint8_t*>(item_rec) + kItemRecordWPodcastChannelOff));
+    NDE_String_Release(*reinterpret_cast<wchar_t**>(
+        static_cast<uint8_t*>(item_rec) + kItemRecordWDirectorOff));
+    NDE_String_Release(*reinterpret_cast<wchar_t**>(
+        static_cast<uint8_t*>(item_rec) + kItemRecordWProducerOff));
+    NDE_String_Release(*reinterpret_cast<wchar_t**>(
+        static_cast<uint8_t*>(item_rec) + kItemRecordWArtworkTypeOff));
+#endif
 
     std::memset(item_rec, 0, kItemRecordWSize);
 }

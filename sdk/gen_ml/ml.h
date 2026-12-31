@@ -630,8 +630,8 @@ typedef struct
 	int filesize; // last known file size, in kilobytes.
 	int bitrate; // file bitrate, in kbps
 #ifdef _WIN64
-	// WACUP x64 ml_ll.dll reorders fields after bitrate (+0x8C) and packs 4 single-byte flags at +0xB4..+0xB7,
-	// giving sizeof(itemRecordW) == 0xC0 (192 bytes). Verified against WACUP x64 ml_ll.dll column mappers & UPDATEITEMW.
+	// WACUP x64 Build 25892+ ml_ll.dll & ml_playlists.dll layout after bitrate (+0x8C):
+	// sizeof(itemRecordW) == 0xF0 (240 bytes). Verified against WACUP x64 nde.dll (@182/@183) & ml_ll.dll.
 	int disc; // disc number (+0x90)
 	int discs; // number of discs (+0x94)
 	int bpm; // (+0x98)
@@ -644,6 +644,14 @@ typedef struct
 	unsigned char lossless; // (+0xB6)
 	unsigned char hasartwork; // (+0xB7)
 	__time64_t dateadded; // (+0xB8)
+	__time64_t podcastpubdate; // (+0xC0, col 0x1D; < 0 skips write)
+	wchar_t *podcastchannel; // (+0xC8, col 0x1C; NDE string)
+	wchar_t *director; // (+0xD0, col 0x20; NDE string)
+	wchar_t *producer; // (+0xD8, col 0x21; NDE string)
+	wchar_t *artworktype; // (+0xE0, col 0x26; NDE string)
+	unsigned short artworkwidth; // (+0xE8, col 0x27)
+	unsigned short artworkheight; // (+0xEA, col 0x28)
+	signed char artworkorigin; // (+0xEC, col 0x25; < 0 skips write)
 #else
 	int type; // 0 for audio, 1 for video
 	int disc; // disc number
@@ -672,7 +680,15 @@ static_assert(offsetof(itemRecordW, category) == 0xA8, "x64 itemRecordW::categor
 static_assert(offsetof(itemRecordW, wacup_item_id) == 0xB0, "x64 itemRecordW::wacup_item_id offset");
 static_assert(offsetof(itemRecordW, type) == 0xB4, "x64 itemRecordW::type offset");
 static_assert(offsetof(itemRecordW, dateadded) == 0xB8, "x64 itemRecordW::dateadded offset");
-static_assert(sizeof(itemRecordW) == 0xC0, "x64 itemRecordW size must be 0xC0 (192 bytes)");
+static_assert(offsetof(itemRecordW, podcastpubdate) == 0xC0, "x64 itemRecordW::podcastpubdate offset");
+static_assert(offsetof(itemRecordW, podcastchannel) == 0xC8, "x64 itemRecordW::podcastchannel offset");
+static_assert(offsetof(itemRecordW, director) == 0xD0, "x64 itemRecordW::director offset");
+static_assert(offsetof(itemRecordW, producer) == 0xD8, "x64 itemRecordW::producer offset");
+static_assert(offsetof(itemRecordW, artworktype) == 0xE0, "x64 itemRecordW::artworktype offset");
+static_assert(offsetof(itemRecordW, artworkwidth) == 0xE8, "x64 itemRecordW::artworkwidth offset");
+static_assert(offsetof(itemRecordW, artworkheight) == 0xEA, "x64 itemRecordW::artworkheight offset");
+static_assert(offsetof(itemRecordW, artworkorigin) == 0xEC, "x64 itemRecordW::artworkorigin offset");
+static_assert(sizeof(itemRecordW) == 0xF0, "x64 itemRecordW size must be 0xF0 (240 bytes)");
 #else
 static_assert(offsetof(itemRecordW, type) == 0x68, "x86 itemRecordW::type offset");
 static_assert(offsetof(itemRecordW, disc) == 0x6C, "x86 itemRecordW::disc offset");

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "payload_bundle.h"
+#include "../nde_sqlite/nde_abi.h"
 #include "../x64_loader/pe_inspector.h"
 
 #include <windows.h>
@@ -400,11 +401,73 @@ inline bool IsOurX64Loader(const std::wstring& path) {
 
 struct PeExportInfo {
     bool valid = false;
+    bool is64 = false;
     uint32_t num_functions = 0;
     uint32_t num_names = 0;
     uint32_t ordinal_base = 0;
+    uint32_t item_record_stride = 0; // Decoded itemRecordW stride from Ord 182 (allocItemRecords), or 0 if unknown
     std::set<uint32_t> active_ordinals;
 };
+
+inline uint32_t DecodeItemRecordStrideOrd182(const uint8_t* code, size_t max_len, bool is64) {
+    if (!code || max_len < 3) return 0;
+    auto valid_stride = [](uint32_t v) -> bool {
+        return v >= 64u && v <= 4096u && (v % 8u == 0u);
+    };
+    size_t limit = std::min<size_t>(max_len, 48u);
+    for (size_t i = 0; i < limit; ++i) {
+        if (is64) {
+            if (i + 7 <= limit && code[i] == 0x48 && code[i + 1] == 0x69 &&
+                (code[i + 2] == 0xC9 || code[i + 2] == 0xC1)) {
+                uint32_t v = PayloadBundle::ReadLE32(code + i + 3);
+                if (valid_stride(v)) return v;
+            }
+            if (i + 4 <= limit && code[i] == 0x48 && code[i + 1] == 0x6B &&
+                (code[i + 2] == 0xC9 || code[i + 2] == 0xC1)) {
+                uint32_t v = code[i + 3];
+                if (v < 128u && valid_stride(v)) return v;
+            }
+            if (i + 4 <= limit && code[i] == 0x48 && code[i + 1] == 0xC1 &&
+                (code[i + 2] == 0xE1 || code[i + 2] == 0xE0)) {
+                uint8_t sh = code[i + 3];
+                if (sh >= 5u && sh <= 12u) {
+                    uint32_t v = 1u << sh;
+                    if (valid_stride(v)) return v;
+                }
+            }
+        } else {
+            if (i + 3 <= limit && code[i] == 0xC1 && code[i + 1] == 0xE0) {
+                uint8_t sh = code[i + 2];
+                if (sh >= 5u && sh <= 12u) {
+                    uint32_t v = 1u << sh;
+                    if (valid_stride(v)) return v;
+                }
+            }
+            if (i + 6 <= limit && code[i] == 0x69 && code[i + 1] == 0xC0) {
+                uint32_t v = PayloadBundle::ReadLE32(code + i + 2);
+                if (valid_stride(v)) return v;
+            }
+            if (i + 8 <= limit && code[i] == 0x69 && code[i + 1] == 0x44 &&
+                code[i + 2] == 0x24 && code[i + 3] == 0x04) {
+                uint32_t v = PayloadBundle::ReadLE32(code + i + 4);
+                if (valid_stride(v)) return v;
+            }
+            if (i + 3 <= limit && code[i] == 0x6B && code[i + 1] == 0xC0) {
+                uint32_t v = code[i + 2];
+                if (v < 128u && valid_stride(v)) return v;
+            }
+            if (i + 5 <= limit && code[i] == 0x6B && code[i + 1] == 0x44 &&
+                code[i + 2] == 0x24 && code[i + 3] == 0x04) {
+                uint32_t v = code[i + 4];
+                if (v < 128u && valid_stride(v)) return v;
+            }
+        }
+        // Stop at tail call/ret/int3 once past the multiplication instruction
+        if (code[i] == 0xC3 || code[i] == 0xCC) break;
+        if (i + 2 <= limit && code[i] == 0xFF && (code[i + 1] == 0x15 || code[i + 1] == 0x25)) break;
+    }
+    return 0;
+}
 
 inline PeExportInfo InspectPeExportsBytes(const uint8_t* bytes, size_t size) {
     PeExportInfo res;
@@ -427,6 +490,7 @@ inline PeExportInfo InspectPeExportsBytes(const uint8_t* bytes, size_t size) {
     uint32_t exp_rva = PayloadBundle::ReadLE32(bytes + dd_off);
     uint32_t exp_sz = PayloadBundle::ReadLE32(bytes + dd_off + 4);
     res.valid = true;
+    res.is64 = is64;
     if (exp_rva == 0 || exp_sz == 0) return res;
 
     size_t sec_off = opt_off + opt_sz;
@@ -466,8 +530,19 @@ inline PeExportInfo InspectPeExportsBytes(const uint8_t* bytes, size_t size) {
         size_t nfuncs = std::min<size_t>(res.num_functions, max_funcs);
         for (size_t i = 0; i < nfuncs; ++i) {
             size_t pos = static_cast<size_t>(foff) + i * 4u;
-            if (PayloadBundle::ReadLE32(bytes + pos) != 0) {
-                res.active_ordinals.insert(res.ordinal_base + static_cast<uint32_t>(i));
+            uint32_t fn_rva = PayloadBundle::ReadLE32(bytes + pos);
+            if (fn_rva != 0) {
+                uint32_t ord = res.ordinal_base + static_cast<uint32_t>(i);
+                res.active_ordinals.insert(ord);
+                if (ord == 182u) {
+                    int64_t code_off = rva_to_off(fn_rva);
+                    if (code_off >= 0 && static_cast<size_t>(code_off) < size) {
+                        res.item_record_stride = DecodeItemRecordStrideOrd182(
+                            bytes + static_cast<size_t>(code_off),
+                            size - static_cast<size_t>(code_off),
+                            is64);
+                    }
+                }
             }
         }
     }
@@ -488,6 +563,10 @@ inline bool CheckNdeAbiCompatible(const std::wstring& stock_nde_path,
         out_detail = L"failed to parse PE export table";
         return false;
     }
+    if (sexp.is64 != oexp.is64) {
+        out_detail = L"INCOMPATIBLE NDE ABI (architecture mismatch between stock and bridge nde.dll)";
+        return false;
+    }
 
     std::wstring missing;
     for (uint32_t ord : sexp.active_ordinals) {
@@ -496,6 +575,9 @@ inline bool CheckNdeAbiCompatible(const std::wstring& stock_nde_path,
             missing += L"@" + std::to_wstring(ord);
         }
     }
+
+    const uint32_t bridge_stride = static_cast<uint32_t>(
+        oexp.is64 ? nde_sqlite::kItemRecordWSizeX64 : nde_sqlite::kItemRecordWSizeX86);
 
     wchar_t buf[256];
     if (!missing.empty() || sexp.num_names > oexp.num_names) {
@@ -507,10 +589,25 @@ inline bool CheckNdeAbiCompatible(const std::wstring& stock_nde_path,
         out_detail = buf;
         return false;
     }
-    _snwprintf_s(buf, _countof(buf), _TRUNCATE,
-                 L"ABI OK (stock=%zu active/%un, bridge=%zu active/%un)",
-                 sexp.active_ordinals.size(), sexp.num_names,
-                 oexp.active_ordinals.size(), oexp.num_names);
+    if (sexp.item_record_stride != 0 && sexp.item_record_stride != bridge_stride) {
+        _snwprintf_s(buf, _countof(buf), _TRUNCATE,
+                     L"INCOMPATIBLE NDE ABI (itemRecordW stride mismatch: stock=0x%X vs bridge=0x%X)",
+                     sexp.item_record_stride, bridge_stride);
+        out_detail = buf;
+        return false;
+    }
+    if (sexp.item_record_stride != 0) {
+        _snwprintf_s(buf, _countof(buf), _TRUNCATE,
+                     L"ABI OK (stock=%zu active/%un, bridge=%zu active/%un, rec=0x%X)",
+                     sexp.active_ordinals.size(), sexp.num_names,
+                     oexp.active_ordinals.size(), oexp.num_names,
+                     sexp.item_record_stride);
+    } else {
+        _snwprintf_s(buf, _countof(buf), _TRUNCATE,
+                     L"ABI OK (stock=%zu active/%un, bridge=%zu active/%un)",
+                     sexp.active_ordinals.size(), sexp.num_names,
+                     oexp.active_ordinals.size(), oexp.num_names);
+    }
     out_detail = buf;
     return true;
 }
@@ -735,16 +832,24 @@ inline bool InstallSingleEntry(const PayloadBundle& bundle, const PayloadEntry& 
     }
 
     // Safety checks before replacing critical core slots
-    if (e.comp == ComponentId::SqliteNde && FileExistsW(dst) && !IsOurSqliteNde(dst)) {
-        std::wstring detail;
-        if (!CheckNdeAbiCompatible(dst, bytes, detail) && !force_abi) {
-            log(std::wstring(L"[") + tag + L"] WARNING: " + detail + L" — skipping nde.dll.");
-            return false;
-        }
+    if (e.comp == ComponentId::SqliteNde) {
         std::wstring orig_bak = JoinPathW(wacup_dir, L"nde.orig.dll");
-        if (TestFileLocked(orig_bak)) UnlockFileNtfs(orig_bak);
-        if (CopyFileW(dst.c_str(), orig_bak.c_str(), FALSE)) {
-            log(std::wstring(L"[") + tag + L"] Backed up stock nde.dll -> nde.orig.dll (" + detail + L")");
+        if (FileExistsW(dst) && !IsOurSqliteNde(dst)) {
+            std::wstring detail;
+            if (!CheckNdeAbiCompatible(dst, bytes, detail) && !force_abi) {
+                log(std::wstring(L"[") + tag + L"] WARNING: " + detail + L" — skipping nde.dll.");
+                return false;
+            }
+            if (TestFileLocked(orig_bak)) UnlockFileNtfs(orig_bak);
+            if (CopyFileW(dst.c_str(), orig_bak.c_str(), FALSE)) {
+                log(std::wstring(L"[") + tag + L"] Backed up stock nde.dll -> nde.orig.dll (" + detail + L")");
+            }
+        } else if (FileExistsW(orig_bak) && !IsOurSqliteNde(orig_bak)) {
+            std::wstring detail;
+            if (!CheckNdeAbiCompatible(orig_bak, bytes, detail) && !force_abi) {
+                log(std::wstring(L"[") + tag + L"] WARNING: " + detail + L" (vs nde.orig.dll) — skipping nde.dll.");
+                return false;
+            }
         }
     }
     if (e.comp == ComponentId::X64Loader) {

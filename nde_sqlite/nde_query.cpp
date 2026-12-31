@@ -831,13 +831,12 @@ private:
             if (vt.kind == TokKind::End || vt.kind == TokKind::RParen || vt.kind == TokKind::LParen) {
                 return false;
             }
-            if (!vt.quoted && (IsBinaryOp(vt.kind) || IsUnaryFieldOp(vt.kind) || vt.kind == TokKind::Not)) {
-                return false;
-            }
-            if (vt.kind == TokKind::And || vt.kind == TokKind::Or) {
-                // Allow bare keyword words like `title HAS and` when followed by end/paren/combinator,
-                // while still rejecting missing operands like `artist = & title = foo`.
-                const bool is_word_kw = (vt.text != L"&" && vt.text != L"|");
+            if (!vt.quoted && (IsBinaryOp(vt.kind) || IsUnaryFieldOp(vt.kind) ||
+                               vt.kind == TokKind::Not || vt.kind == TokKind::And || vt.kind == TokKind::Or)) {
+                // Allow bare English keyword words as RHS values (e.g. `title HAS not`, `artist HAS like`,
+                // `title HAS is`, `title HAS and`) when followed by end/paren/combinator, while rejecting
+                // symbolic operators or missing operands (`artist = =`, `artist = !`, `artist = & title = foo`).
+                const bool is_word_kw = !vt.text.empty() && std::iswalpha(vt.text[0]) != 0;
                 TokKind next_k = Peek(1).kind;
                 if (!is_word_kw ||
                     (next_k != TokKind::End && next_k != TokKind::RParen &&

@@ -480,6 +480,23 @@ void TestItemRecordW(const NdeApi& a) {
     void* recs = a.AllocItemRecs(2);
     CHECK(recs != nullptr, "AllocItemRecords(2) non-null");
 
+#ifdef _WIN64
+    constexpr size_t kRecSize = kItemRecordWSizeX64; // 0xF0 (240 bytes)
+    constexpr size_t kExtOff = 0xA0;
+    constexpr size_t kCatOff = 0xA8;
+#else
+    constexpr size_t kRecSize = kItemRecordWSizeX86; // 0x80 (128 bytes)
+    constexpr size_t kExtOff = 0x78;
+    constexpr size_t kCatOff = 0x7C;
+#endif
+
+    auto* base = static_cast<uint8_t*>(recs);
+    bool all_zero = true;
+    for (size_t i = 0; i < 2 * kRecSize; ++i) {
+        if (base[i] != 0) { all_zero = false; break; }
+    }
+    CHECK(all_zero, "AllocItemRecords(2) zero-initialized full 2*kRecSize bytes");
+
     const wchar_t* kKey1 = L"ispodcast";
     const wchar_t* kKey2 = L"customtag";
     const wchar_t* kKey3 = L"owned";
@@ -487,6 +504,33 @@ void TestItemRecordW(const NdeApi& a) {
     auto** ptrs = static_cast<wchar_t**>(recs);
     ptrs[0] = a.StrWcsDup(L"C:\\Music\\a.flac");
     ptrs[1] = a.StrWcsDup(L"Track Title");
+
+    wchar_t* cat_str = a.StrWcsDup(L"Music");
+    auto* cat_hdr = reinterpret_cast<NdeStringHeader*>(cat_str) - 1;
+    *reinterpret_cast<wchar_t**>(base + kCatOff) = a.StrRetain(cat_str);
+    CHECK(cat_hdr->refcount == 2, "category retained refcount == 2");
+
+#ifdef _WIN64
+    wchar_t* pchan_str = a.StrWcsDup(L"PodChan");
+    wchar_t* dir_str = a.StrWcsDup(L"DirectorName");
+    wchar_t* prod_str = a.StrWcsDup(L"ProducerName");
+    wchar_t* art_str = a.StrWcsDup(L"image/jpeg");
+    auto* pchan_hdr = reinterpret_cast<NdeStringHeader*>(pchan_str) - 1;
+    auto* dir_hdr = reinterpret_cast<NdeStringHeader*>(dir_str) - 1;
+    auto* prod_hdr = reinterpret_cast<NdeStringHeader*>(prod_str) - 1;
+    auto* art_hdr = reinterpret_cast<NdeStringHeader*>(art_str) - 1;
+    *reinterpret_cast<wchar_t**>(base + 0xC8) = a.StrRetain(pchan_str);
+    *reinterpret_cast<wchar_t**>(base + 0xD0) = a.StrRetain(dir_str);
+    *reinterpret_cast<wchar_t**>(base + 0xD8) = a.StrRetain(prod_str);
+    *reinterpret_cast<wchar_t**>(base + 0xE0) = a.StrRetain(art_str);
+    *reinterpret_cast<uint16_t*>(base + 0xE8) = 600;
+    *reinterpret_cast<uint16_t*>(base + 0xEA) = 600;
+    *reinterpret_cast<int8_t*>(base + 0xEC) = 2;
+#endif
+
+    // Put a sentinel string in record 1 to ensure FreeItemRecord(record 0) doesn't touch record 1
+    auto** ptrs1 = reinterpret_cast<wchar_t**>(base + kRecSize);
+    ptrs1[0] = a.StrWcsDup(L"C:\\Music\\b.flac");
 
     a.SetRecExt(recs, kKey1, L"0", -1, 0, 0);
     a.SetRecExt(recs, kKey2, L"12345678", 4, 0, 0);
@@ -500,13 +544,8 @@ void TestItemRecordW(const NdeApi& a) {
     a.SetRecExt(recs, kKey3, moved_val, -1, 1, 1); // retain + release_src => net refcount 1 owned by record
 
     // Inspect extended_info slot
-#ifdef _WIN64
-    constexpr size_t kExtOff = 0xA0;
-#else
-    constexpr size_t kExtOff = 0x78;
-#endif
     struct Pair { const wchar_t* k; wchar_t* v; };
-    Pair* arr = *reinterpret_cast<Pair**>(static_cast<uint8_t*>(recs) + kExtOff);
+    Pair* arr = *reinterpret_cast<Pair**>(base + kExtOff);
     CHECK(arr != nullptr, "extended_info allocated");
     CHECK(arr[0].k == kKey1 && arr[0].v == shared_val, "ext[0] updated to shared_val");
     CHECK(arr[1].k == kKey2 && arr[1].v && std::wcscmp(arr[1].v, L"1234") == 0, "ext[1] truncated to len=4");
@@ -514,9 +553,30 @@ void TestItemRecordW(const NdeApi& a) {
     CHECK(arr[3].k == nullptr, "ext list NULL-terminated");
 
     a.FreeItemRec(recs);
-    CHECK(ptrs[0] == nullptr && ptrs[1] == nullptr, "FreeItemRecord zeroed record");
+    bool rec0_zero = true;
+    for (size_t i = 0; i < kRecSize; ++i) {
+        if (base[i] != 0) { rec0_zero = false; break; }
+    }
+    CHECK(rec0_zero, "FreeItemRecord zeroed full kRecSize bytes of record 0");
+    CHECK(ptrs1[0] != nullptr && std::wcscmp(ptrs1[0], L"C:\\Music\\b.flac") == 0, "FreeItemRecord left record 1 untouched");
     CHECK(hdr->refcount == 1, "FreeItemRecord released retained extended value");
+    CHECK(cat_hdr->refcount == 1, "FreeItemRecord released category");
     a.StrRelease(shared_val);
+    a.StrRelease(cat_str);
+
+#ifdef _WIN64
+    CHECK(pchan_hdr->refcount == 1, "FreeItemRecord released x64 podcastchannel (+0xC8)");
+    CHECK(dir_hdr->refcount == 1, "FreeItemRecord released x64 director (+0xD0)");
+    CHECK(prod_hdr->refcount == 1, "FreeItemRecord released x64 producer (+0xD8)");
+    CHECK(art_hdr->refcount == 1, "FreeItemRecord released x64 artworktype (+0xE0)");
+    a.StrRelease(pchan_str);
+    a.StrRelease(dir_str);
+    a.StrRelease(prod_str);
+    a.StrRelease(art_str);
+#endif
+
+    a.FreeItemRec(base + kRecSize);
+    CHECK(ptrs1[0] == nullptr, "FreeItemRecord freed record 1");
 
     // Free array itself using standard WinampHeapFree fallback (in standalone mode CRT free)
     std::free(recs);
@@ -954,6 +1014,7 @@ void TestQueryPercentUnescaping(const NdeApi& a, const std::wstring& tmp_dir) {
     // Unquoted apostrophes inside/leading bare tokens and bare keyword values
     addRow(L"C:\\Music\\OConnor\\01.flac", L"Ain't No Sunshine", L"Sin\x00E9" L"ad O'Connor", L"Doom '93", 1993, nullptr);
     addRow(L"C:\\Music\\Words\\02.flac", L"Rock and Roll", L"Test Band", L"Or Else", 2001, nullptr);
+    addRow(L"C:\\Music\\Words\\03.flac", L"Not Like This", L"It Has Begun", L"Never Ends", 2002, nullptr);
     CHECK(CountQueryMatches(a, s, L"artist HAS O'Connor") == 1, "Bare token mid-word apostrophe (O'Connor)");
     CHECK(CountQueryMatches(a, s, L"title HAS Ain't") == 1, "Bare token apostrophe (Ain't)");
     CHECK(CountQueryMatches(a, s, L"album HAS '93") == 1, "Bare token leading apostrophe ('93)");
@@ -962,6 +1023,122 @@ void TestQueryPercentUnescaping(const NdeApi& a, const std::wstring& tmp_dir) {
     CHECK(CountQueryMatches(a, s, L"artist = 'Sin\x00E9" L"ad O'Connor'") == 1, "Single-quoted literal with internal apostrophe");
     CHECK(CountQueryMatches(a, s, L"title HAS and") == 1, "Bare keyword value after HAS (and)");
     CHECK(CountQueryMatches(a, s, L"(album BEGINS or) AND (year = 2001)") == 1, "Bare keyword value (or) inside parens");
+    CHECK(CountQueryMatches(a, s, L"title HAS not") == 1, "Bare keyword value after HAS (not)");
+    CHECK(CountQueryMatches(a, s, L"title HAS like") == 1, "Bare keyword value after HAS (like)");
+    CHECK(CountQueryMatches(a, s, L"title HAS is") == 1, "Bare keyword value after HAS (is)");
+    CHECK(CountQueryMatches(a, s, L"artist HAS has") == 1, "Bare keyword value after HAS (has)");
+    CHECK(CountQueryMatches(a, s, L"(title HAS not) | (album HAS ends)") == 1, "Compound bare keyword values (not, ends)");
+    // Symbolic operators or missing operands on RHS must still be rejected
+    CHECK(a.ScanQuery(s, L"artist = =") == 0, "Reject symbolic RHS (=)");
+    CHECK(a.ScanQuery(s, L"artist = !") == 0, "Reject symbolic RHS (!)");
+    CHECK(a.ScanQuery(s, L"artist = & title = foo") == 0, "Reject symbolic RHS (&)");
+    CHECK(a.ScanQuery(s, L"artist = NOT title = foo") == 0, "Reject missing operand before NOT clause");
+
+    a.TableDestroyScanner(tbl, s);
+    a.CloseTableAndDestroy(db, tbl);
+    CleanupDbFiles(dat, idx);
+}
+
+void TestChunkedStreamingAndLazyFields(const NdeApi& a, const std::wstring& tmp_dir) {
+    std::wprintf(L"[Test 8b] Multi-chunk streaming scan, lazy field reads, DeleteAndPost & killswitch...\n");
+    std::wstring dat = tmp_dir + L"\\chunk_stream.dat";
+    std::wstring idx = tmp_dir + L"\\chunk_stream.idx";
+    CleanupDbFiles(dat, idx);
+
+    nde_database_t db = a.CreateDatabase();
+    nde_table_t tbl = a.OpenTable(db, dat.c_str(), idx.c_str(), NDE_OPEN_ALWAYS, NDE_CACHE);
+    CHECK(tbl != nullptr, "Created chunk_stream table");
+
+    a.TableNewCol(tbl, 0, L"filename", FIELD_FILENAME);
+    a.TableNewCol(tbl, 1, L"title", FIELD_STRING);
+    a.TableNewCol(tbl, 2, L"rank", FIELD_INTEGER);
+    a.TableNewCol(tbl, 3, L"size64", FIELD_INT64);
+    a.TablePostCols(tbl);
+
+    constexpr int kTotalRows = 1250; // Spans 3 chunks (512 + 512 + 226)
+    nde_scanner_t w = a.TableCreateScanner(tbl);
+    for (int i = 1; i <= kTotalRows; ++i) {
+        wchar_t fn[64], tt[64];
+        swprintf(fn, 64, L"C:\\Stream\\track_%04d.flac", i);
+        swprintf(tt, 64, L"Track %d", i);
+        a.ScanNew(w);
+        a.ScanNewStr(w, 0, fn);
+        a.ScanNewStr(w, 1, tt);
+        a.ScanNewInt(w, 2, i);
+        a.ScanNewInt64(w, 3, 5000000000LL + i);
+        a.ScanPost(w);
+    }
+    a.TableSync(tbl);
+    a.TableDestroyScanner(tbl, w);
+
+    // 1. Full forward scan reading only integer/int64 lazily (ml_radio fast path)
+    nde_scanner_t s = a.TableCreateScanner(tbl);
+    a.ScanFirst(s, nullptr);
+    int seen = 0;
+    int64_t sum_ranks = 0;
+    int64_t last_sz = 0;
+    while (!a.ScanEOF(s)) {
+        int r = a.ScanGetIntVal(s, 2, -1);
+        int64_t sz = a.ScanGetInt64Val(s, 3, -1);
+        if (r == seen + 1 && sz == 5000000000LL + r) {
+            sum_ranks += r;
+            last_sz = sz;
+        }
+        ++seen;
+        a.ScanNext(s, nullptr);
+    }
+    CHECK(seen == kTotalRows, "Walked all 1250 rows across 3 chunks");
+    CHECK(sum_ranks == static_cast<int64_t>(kTotalRows) * (kTotalRows + 1) / 2, "All lazy int/int64 values exact across chunks");
+    CHECK(last_sz == 5000000000LL + kTotalRows, "Last row int64 exact");
+
+    // 2. Step backward across chunk boundary (from EOF -> row 1250 -> ... -> row 500)
+    a.ScanPrev(s, nullptr);
+    CHECK(!a.ScanEOF(s) && a.ScanGetIntVal(s, 2, -1) == kTotalRows, "Previous from EOF lands on last row (1250)");
+    int back_ok = 0;
+    for (int expect = kTotalRows - 1; expect >= 500; --expect) {
+        a.ScanPrev(s, nullptr);
+        if (!a.ScanEOF(s) && a.ScanGetIntVal(s, 2, -1) == expect) {
+            ++back_ok;
+        }
+    }
+    CHECK(back_ok == (kTotalRows - 500), "Backward navigation across chunk boundary (1250 -> 500) intact");
+    const wchar_t* fn500 = a.ScanGetStrVal(s, 0, nullptr);
+    CHECK(fn500 && wcscmp(fn500, L"C:\\Stream\\track_0500.flac") == 0, "Lazy string materialization after Previous matches row 500");
+
+    // 3. Edit + DeleteFieldByID + Post on a prefetched row, then verify persistence
+    a.ScanEdit(s);
+    a.ScanDeleteFieldByID(s, 1); // delete title
+    a.ScanSetInt(s, 2, 99999);
+    a.ScanPost(s);
+    a.TableSync(tbl);
+
+    a.ScanQuery(s, L"rank = 99999");
+    a.ScanFirst(s, nullptr);
+    CHECK(!a.ScanEOF(s), "Found edited row across chunk cache invalidation");
+    CHECK(a.ScanGetStrVal(s, 1, nullptr) == nullptr, "Deleted title stayed NULL after lazy-row Edit+Post");
+    CHECK(a.ScanGetInt64Val(s, 3, -1) == 5000000500LL, "Untouched int64 preserved after lazy-row Edit+Post");
+
+    // 4. DeleteAndPost(no_prev=1) right at chunk boundary (row 512) must seamlessly advance to chunk 2 (row 513)
+    a.ScanQuery(s, L"");
+    a.ScanFirst(s, nullptr);
+    int idx_at = 0;
+    while (!a.ScanEOF(s) && idx_at < 511) {
+        a.ScanNext(s, nullptr);
+        ++idx_at;
+    }
+    CHECK(a.ScanGetIntVal(s, 2, -1) == 512, "Positioned at chunk-1 last row (512)");
+    a.ScanDeleteAndPost(s, 1);
+    CHECK(!a.ScanEOF(s) && a.ScanGetIntVal(s, 2, -1) == 513, "DeleteAndPost(no_prev=1) at chunk boundary advances to row 513");
+
+    // 5. Killswitch abort mid-scan returns 0 immediately
+    int ks = 0;
+    a.ScanFirst(s, &ks);
+    int ks_steps = 0;
+    while (!a.ScanEOF(s)) {
+        if (++ks_steps == 600) ks = 1;
+        if (!a.ScanNext(s, &ks)) break;
+    }
+    CHECK(ks_steps == 600, "Killswitch aborted multi-chunk scan at step 600");
 
     a.TableDestroyScanner(tbl, s);
     a.CloseTableAndDestroy(db, tbl);
@@ -1083,6 +1260,7 @@ int wmain(int argc, wchar_t** argv) {
     TestCoreDatabaseAndQueries(api, tmp_dir);
     TestMemIndexAndMultiHandle(api, tmp_dir);
     TestQueryPercentUnescaping(api, tmp_dir);
+    TestChunkedStreamingAndLazyFields(api, tmp_dir);
     TestLegacyV1Migration(api, tmp_dir);
     if (argc >= 3 && argv[2][0]) {
         TestLegacyV2FixtureMigration(api, tmp_dir, argv[2]);

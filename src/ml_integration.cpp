@@ -28,8 +28,10 @@
 #include <unordered_set>
 #include <vector>
 
-#ifndef _WIN64
-static_assert(sizeof(itemRecordW) == 128, "itemRecordW must be 128 bytes on x86");
+#ifdef _WIN64
+static_assert(sizeof(itemRecordW) == 0xF0, "itemRecordW must be 240 bytes on x64");
+#else
+static_assert(sizeof(itemRecordW) == 0x80, "itemRecordW must be 128 bytes on x86");
 #endif
 
 namespace cuesheet {
@@ -38,14 +40,22 @@ namespace {
 
 constexpr UINT WM_APP_ML_CMD = WM_APP + 0x4356;
 constexpr UINT WM_APP_ML_RECONCILE = WM_APP + 0x4357;
+constexpr UINT WM_APP_ML_TREE_EXPAND_UNLOCK = WM_APP + 0x4358;
 constexpr UINT_PTR kTimerMlReconcile = 0x4357;
 constexpr UINT_PTR kMlSubclassId = 0x4355454Du;
 constexpr UINT kCmdMenuSeparator = 0xE50F;
+constexpr int kMlNavTreeCtrlId = 1021;
+constexpr int kMlCurrentViewCtrlId = 1337;
 
 std::atomic<HWND> g_hwnd_winamp{nullptr};
 HWND g_hwnd_ml = nullptr;
 HINSTANCE g_hinst = nullptr;
 bool g_ml_subclassed = false;
+int g_tree_expand_pending_locks = 0;
+int g_in_tvn_expanding = 0;
+bool g_tree_unlock_posted = false;
+bool g_synthesizing_tree_expanded = false;
+HWND g_tree_expand_hwnd = nullptr;
 HHOOK g_callwnd_hook = nullptr;
 std::atomic<bool> g_cmd_pending{false};
 std::atomic<bool> g_reconcile_posted{false};
@@ -615,10 +625,84 @@ LRESULT CALLBACK MlSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     if (msg == WM_NCDESTROY) {
         RemoveWindowSubclass(hwnd, MlSubclassProc, uIdSubclass);
         g_ml_subclassed = false;
+        g_tree_expand_pending_locks = 0;
+        g_in_tvn_expanding = 0;
+        g_tree_unlock_posted = false;
+        g_synthesizing_tree_expanded = false;
+        g_tree_expand_hwnd = nullptr;
         if (g_hwnd_ml == hwnd) {
             g_hwnd_ml = nullptr;
         }
         return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+
+    // Workaround for stock WACUP Winamp.dll SkinnedTreeCtrl bug (x86 & x64):
+    // SkinnedTreeCtrl::OnReflectedNotify calls SkinWnd::LockRedraw() on TVN_ITEMEXPANDINGW
+    // (which calls DefWindowProcW(hTree, WM_SETREDRAW, FALSE, 0), directly clearing WS_VISIBLE)
+    // and only calls UnlockRedraw() on TVN_ITEMEXPANDEDW. When COMCTL32!TV_Expand aborts early
+    // (e.g. double-clicking Playlists/Podcasts which report cChildren != 0 but have hKids == NULL,
+    // or a vetoed/no-op expand), TVN_ITEMEXPANDEDW is never sent, leaving hTree permanently
+    // invisible (WS_VISIBLE == 0) and unclickable until restart.
+    // Because QS_POSTMESSAGE runs ahead of QS_INPUT/QS_PAINT/QS_TIMER, this posted check executes
+    // immediately after TV_Expand returns and balances any orphaned lock via TVN_ITEMEXPANDEDW.
+    if (msg == WM_APP_ML_TREE_EXPAND_UNLOCK) {
+        g_tree_unlock_posted = false;
+        if (g_in_tvn_expanding > 0) {
+            if (PostMessageW(hwnd, WM_APP_ML_TREE_EXPAND_UNLOCK, 0, 0)) {
+                g_tree_unlock_posted = true;
+            }
+            return 0;
+        }
+        while (g_tree_expand_pending_locks > 0) {
+            --g_tree_expand_pending_locks;
+            HWND h_tree = g_tree_expand_hwnd;
+            if (!h_tree || !IsWindow(h_tree)) {
+                h_tree = GetDlgItem(hwnd, kMlNavTreeCtrlId);
+            }
+            if (h_tree && IsWindow(h_tree)) {
+                NMTREEVIEWW fake_nm = {};
+                fake_nm.hdr.hwndFrom = h_tree;
+                fake_nm.hdr.idFrom = static_cast<UINT_PTR>(GetDlgCtrlID(h_tree));
+                fake_nm.hdr.code = TVN_ITEMEXPANDEDW;
+                g_synthesizing_tree_expanded = true;
+                DefSubclassProc(hwnd, WM_NOTIFY, fake_nm.hdr.idFrom, reinterpret_cast<LPARAM>(&fake_nm));
+                g_synthesizing_tree_expanded = false;
+                DebugLog(L"MlSubclassProc: balanced orphaned TVN_ITEMEXPANDINGW redraw lock on hTree=0x%p (style=0x%08lX)",
+                         h_tree, static_cast<unsigned long>(GetWindowLongW(h_tree, GWL_STYLE)));
+            }
+        }
+        return 0;
+    }
+
+    if (msg == WM_NOTIFY && lParam != 0 && !g_synthesizing_tree_expanded) {
+        const auto* nmh = reinterpret_cast<const NMHDR*>(lParam);
+        if (nmh->hwndFrom && IsWindow(nmh->hwndFrom)) {
+            HWND h_tree = GetDlgItem(hwnd, kMlNavTreeCtrlId);
+            if (h_tree && nmh->hwndFrom == h_tree) {
+                if (nmh->code == TVN_ITEMEXPANDINGW) {
+                    const bool vis_before = (GetWindowLongW(h_tree, GWL_STYLE) & WS_VISIBLE) != 0;
+                    const bool already_locked = (g_tree_expand_pending_locks > 0);
+                    ++g_in_tvn_expanding;
+                    LRESULT ret = DefSubclassProc(hwnd, msg, wParam, lParam);
+                    --g_in_tvn_expanding;
+                    const bool vis_after = (GetWindowLongW(h_tree, GWL_STYLE) & WS_VISIBLE) != 0;
+                    if ((vis_before && !vis_after) || already_locked) {
+                        ++g_tree_expand_pending_locks;
+                        g_tree_expand_hwnd = h_tree;
+                        if (!g_tree_unlock_posted && PostMessageW(hwnd, WM_APP_ML_TREE_EXPAND_UNLOCK, 0, 0)) {
+                            g_tree_unlock_posted = true;
+                        }
+                    }
+                    return ret;
+                }
+                if (nmh->code == TVN_ITEMEXPANDEDW) {
+                    if (g_tree_expand_pending_locks > 0) {
+                        --g_tree_expand_pending_locks;
+                    }
+                    return DefSubclassProc(hwnd, msg, wParam, lParam);
+                }
+            }
+        }
     }
 
     if (msg == WM_COMMAND) {
@@ -782,10 +866,12 @@ bool QueryAllLocalLibraryItems(HWND hwnd_ml, mlQueryStructW& q) {
 
 void RefreshMediaLibraryViews(HWND hwnd_ml) {
     if (!hwnd_ml || !IsWindow(hwnd_ml)) return;
-    HWND cur_view = GetWindow(hwnd_ml, GW_CHILD);
-    while (cur_view) {
+    HWND cur_view = reinterpret_cast<HWND>(SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_GETCURRENTVIEW));
+    if (!cur_view || !IsWindow(cur_view)) {
+        cur_view = GetDlgItem(hwnd_ml, kMlCurrentViewCtrlId);
+    }
+    if (cur_view && IsWindow(cur_view)) {
         PostMessageW(cur_view, WM_ML_CHILDIPC, 0, ML_CHILDIPC_REFRESH_SEARCH);
-        cur_view = GetWindow(cur_view, GW_HWNDNEXT);
     }
 }
 
@@ -955,6 +1041,11 @@ void ShutdownMediaLibraryIntegration() {
         RemoveWindowSubclass(g_hwnd_ml, MlSubclassProc, kMlSubclassId);
     }
     g_ml_subclassed = false;
+    g_tree_expand_pending_locks = 0;
+    g_in_tvn_expanding = 0;
+    g_tree_unlock_posted = false;
+    g_synthesizing_tree_expanded = false;
+    g_tree_expand_hwnd = nullptr;
     g_hwnd_ml = nullptr;
 }
 
@@ -1296,6 +1387,14 @@ bool AddCueTracksToLocalLibrary(const CueSheet& sheet) {
         }
         rec.hasartwork = has_album_art ? 1 : 0;
         rec.dateadded = -1;
+        rec.podcastpubdate = -1;
+        rec.podcastchannel = nullptr;
+        rec.director = nullptr;
+        rec.producer = nullptr;
+        rec.artworktype = nullptr;
+        rec.artworkwidth = 0;
+        rec.artworkheight = 0;
+        rec.artworkorigin = -1;
 #endif
         rec.extended_info = nullptr;
         rec.category = nullptr;
@@ -1918,11 +2017,7 @@ bool ImportCuePlaylistToMediaLibrary(const std::wstring& cue_path,
                 pl_ok = true;
                 DebugLog(L"ImportCuePlaylistToMediaLibrary: replaced playlist '%ls' (%ls) in place (tracks=%zu, sec=%d)",
                          match.name.c_str(), match.replace_m3u8_path.c_str(), sheet->tracks.size(), total_sec);
-                HWND cur_view = GetWindow(hwnd_ml, GW_CHILD);
-                while (cur_view) {
-                    PostMessageW(cur_view, WM_ML_CHILDIPC, 0, ML_CHILDIPC_REFRESH_SEARCH);
-                    cur_view = GetWindow(cur_view, GW_HWNDNEXT);
-                }
+                RefreshMediaLibraryViews(hwnd_ml);
             } else {
                 DebugLog(L"ImportCuePlaylistToMediaLibrary: failed to overwrite managed playlist '%ls'",
                          match.replace_m3u8_path.c_str());
