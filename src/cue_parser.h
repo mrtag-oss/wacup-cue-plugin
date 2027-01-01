@@ -102,6 +102,7 @@ std::wstring GetDirectoryOfPath(const std::wstring& path);
 std::wstring GetFileNameOfPath(const std::wstring& path);
 std::wstring GetFileExtensionLower(const std::wstring& path);
 std::wstring NormalizePathForCompare(const std::wstring& path);
+std::wstring CanonicalizePathIfShortW(const std::wstring& path);
 bool PathsEqualInsensitive(const std::wstring& a, const std::wstring& b);
 
 // Format display title for a CUE track (e.g. "Artist - Title").

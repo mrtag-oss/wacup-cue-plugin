@@ -454,6 +454,18 @@ std::wstring NormalizePathForCompare(const std::wstring& path) {
     return res;
 }
 
+std::wstring CanonicalizePathIfShortW(const std::wstring& path) {
+    if (path.empty()) return path;
+    if (path.find(L'~') == std::wstring::npos) return path;
+    if (path.find(L"://") != std::wstring::npos || IsVirtualCueUri(path.c_str())) return path;
+    wchar_t buf[4096];
+    DWORD ln = GetLongPathNameW(path.c_str(), buf, 4096);
+    if (ln > 0 && ln < 4096) {
+        return std::wstring(buf, ln);
+    }
+    return path;
+}
+
 bool PathsEqualInsensitive(const std::wstring& a, const std::wstring& b) {
     return NormalizePathForCompare(a) == NormalizePathForCompare(b);
 }

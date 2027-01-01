@@ -42,6 +42,8 @@ int g_heal_last_missing = -1;
 int g_heal_last_total = -1;
 int g_heal_progress_ticks = 0;
 int g_heal_attempts = 0;
+std::wstring g_last_playing_filew_norm;
+ULONGLONG g_last_playing_filew_tick = 0;
 
 HWND GetPlaylistEditorWnd() {
     HWND hwnd_wa = g_hwnd_winamp.load(std::memory_order_acquire);
@@ -602,6 +604,8 @@ LRESULT CALLBACK WinampSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         KillTimer(hwnd, kTimerPollMl);
         KillTimer(hwnd, kTimerHealUntitledPl);
         ResetPlaylistUntitledHealState();
+        g_last_playing_filew_norm.clear();
+        g_last_playing_filew_tick = 0;
         RemoveWindowSubclass(hwnd, WinampSubclassProc, uIdSubclass);
         g_winamp_subclassed = false;
         HWND expected = hwnd;
@@ -696,13 +700,16 @@ LRESULT CALLBACK WinampSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     } else if (msg == WM_WA_IPC && lParam == IPC_PLAYING_FILEW && wParam) {
         const wchar_t* playing_fn = reinterpret_cast<const wchar_t*>(wParam);
         if (playing_fn && playing_fn[0]) {
-            if (!IsAnyCueInput(playing_fn)) {
-                NotifyMediaLibraryFilePlayed(playing_fn);
+            std::wstring canonical_fn = CanonicalizePathIfShortW(playing_fn);
+            g_last_playing_filew_norm = NormalizePathForCompare(canonical_fn);
+            g_last_playing_filew_tick = GetTickCount64();
+            if (!IsAnyCueInput(canonical_fn.c_str())) {
+                NotifyMediaLibraryFilePlayed(canonical_fn.c_str());
                 if (!g_expanding && GetSettings().auto_expand) {
                     ScheduleCuePlaylistExpansion(false);
                 }
             } else {
-                NotifyMediaLibraryCuePlayed(playing_fn);
+                NotifyMediaLibraryCuePlayed(canonical_fn.c_str());
             }
             if (!g_expanding) {
                 SchedulePlaylistUntitledHeal(hwnd);
@@ -720,16 +727,35 @@ LRESULT CALLBACK WinampSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     int written = MultiByteToWideChar(CP_ACP, 0, playing_a, slen, &playing_w[0], wlen);
                     if (written > 0) {
                         playing_w.resize(static_cast<size_t>(written));
-                        if (!IsAnyCueInput(playing_w.c_str())) {
-                            NotifyMediaLibraryFilePlayed(playing_w.c_str());
-                            if (!g_expanding && GetSettings().auto_expand) {
-                                ScheduleCuePlaylistExpansion(false);
+                        playing_w = CanonicalizePathIfShortW(playing_w);
+                        std::wstring norm_w = NormalizePathForCompare(playing_w);
+                        const ULONGLONG now_tick = GetTickCount64();
+                        const bool dup_of_wide = !norm_w.empty() &&
+                                                 norm_w == g_last_playing_filew_norm &&
+                                                 (now_tick - g_last_playing_filew_tick) < 500ULL;
+                        if (!dup_of_wide) {
+                            // If ANSI path still had an unexpanded 8.3 short component, prefer current Unicode playlist path.
+                            if (playing_w.find(L'~') != std::wstring::npos) {
+                                int pos = static_cast<int>(SendMessageW(hwnd, WM_WA_IPC, 0, IPC_GETLISTPOS));
+                                if (pos >= 0) {
+                                    const wchar_t* pl_fn = reinterpret_cast<const wchar_t*>(
+                                        SendMessageW(hwnd, WM_WA_IPC, static_cast<WPARAM>(pos), IPC_GETPLAYLISTFILEW));
+                                    if (pl_fn && pl_fn[0] && NormalizePathForCompare(pl_fn) == norm_w) {
+                                        playing_w = pl_fn;
+                                    }
+                                }
                             }
-                        } else {
-                            NotifyMediaLibraryCuePlayed(playing_w.c_str());
-                        }
-                        if (!g_expanding) {
-                            SchedulePlaylistUntitledHeal(hwnd);
+                            if (!IsAnyCueInput(playing_w.c_str())) {
+                                NotifyMediaLibraryFilePlayed(playing_w.c_str());
+                                if (!g_expanding && GetSettings().auto_expand) {
+                                    ScheduleCuePlaylistExpansion(false);
+                                }
+                            } else {
+                                NotifyMediaLibraryCuePlayed(playing_w.c_str());
+                            }
+                            if (!g_expanding) {
+                                SchedulePlaylistUntitledHeal(hwnd);
+                            }
                         }
                     }
                 }
@@ -767,6 +793,8 @@ void UninstallPlaylistHook() {
         }
     }
     ResetPlaylistUntitledHealState();
+    g_last_playing_filew_norm.clear();
+    g_last_playing_filew_tick = 0;
     g_winamp_subclassed = false;
     g_expand_posted.store(false);
     g_autoplay_requested.store(false);
