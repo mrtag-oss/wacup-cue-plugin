@@ -281,7 +281,8 @@ function Get-WacupProtectedSpec {
         [PSCustomObject]@{ Name = "in_midisynth.dll";   RelDst = "Plugins\in_midisynth.dll"; Kind = "Plugin"; Critical = $false },
         [PSCustomObject]@{ Name = "in_takdeco.dll";     RelDst = "Plugins\in_takdeco.dll";   Kind = "Plugin"; Critical = $false },
         [PSCustomObject]@{ Name = "tak_deco_lib.dll";   RelDst = "Plugins\tak_deco_lib.dll"; Kind = "Plugin"; Critical = $false },
-        [PSCustomObject]@{ Name = "in_mfwma.dll";       RelDst = "Plugins\in_mfwma.dll";     Kind = "Plugin"; Critical = $false }
+        [PSCustomObject]@{ Name = "in_mfwma.dll";       RelDst = "Plugins\in_mfwma.dll";     Kind = "Plugin"; Critical = $false },
+        [PSCustomObject]@{ Name = "gen_wacupfix.dll";   RelDst = "Plugins\gen_wacupfix.dll"; Kind = "Plugin"; Critical = $false }
     )
     if ($TargetArch -eq "x64") {
         $list = @(

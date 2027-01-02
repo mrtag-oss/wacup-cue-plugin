@@ -740,6 +740,7 @@ struct SetupOptions {
     bool comp_midi = true;
     bool comp_tak = true;
     bool comp_wma = true;
+    bool comp_wacupfix = true;
 
     bool lock_after = true;
     bool disable_legacy_x86 = true;
@@ -767,6 +768,7 @@ inline bool IsComponentSelected(const SetupOptions& opt, ComponentId cid) {
         case ComponentId::TakDeco:   return opt.comp_tak;
         case ComponentId::WmaMf:     return opt.comp_wma;
         case ComponentId::TakHelper: return opt.comp_cue || opt.comp_tak;
+        case ComponentId::WacupFix:  return opt.comp_wacupfix;
     }
     return false;
 }
@@ -1017,7 +1019,7 @@ inline bool RunUninstall(const PayloadBundle& bundle, const SetupOptions& opt,
 
     int failed = 0;
     int step = 0;
-    const int total = static_cast<int>(targets.size()) * 6;
+    const int total = static_cast<int>(targets.size()) * 7;
     for (const auto& t : targets) {
         const wchar_t* tag = (t.arch == TargetArch::X64) ? L"x64" : L"x86";
         log(std::wstring(L"=== Uninstalling selected components from [") + tag + L"] (" + t.dir + L") ===");
@@ -1074,6 +1076,9 @@ inline bool RunUninstall(const PayloadBundle& bundle, const SetupOptions& opt,
         }
 
         if (opt.comp_wma) remove_one(L"Plugins\\in_mfwma.dll");
+        if (progress) progress((++step * 100) / total);
+
+        if (opt.comp_wacupfix) remove_one(L"Plugins\\gen_wacupfix.dll");
         if (progress) progress((++step * 100) / total);
 
         if (opt.comp_loader && t.arch == TargetArch::X64) {

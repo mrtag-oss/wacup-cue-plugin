@@ -27,7 +27,7 @@ function Find-X64Compiler([string]$OverridePath) {
 }
 
 # ComponentId enum values must match installer/payload_bundle.h
-# 1=CueSheet, 2=SqliteNde, 3=X64Loader, 4=MidiSynth, 5=TakDeco, 6=WmaMf, 7=TakHelper
+# 1=CueSheet, 2=SqliteNde, 3=X64Loader, 4=MidiSynth, 5=TakDeco, 6=WmaMf, 7=TakHelper, 8=WacupFix
 $Manifest = @(
     @{ Arch = 1; ArchDir = "x86"; Comp = 2; Name = "nde.dll";           RelDst = "nde.dll" },
     @{ Arch = 1; ArchDir = "x86"; Comp = 1; Name = "in_cuesheet.dll";   RelDst = "Plugins\in_cuesheet.dll" },
@@ -35,6 +35,7 @@ $Manifest = @(
     @{ Arch = 1; ArchDir = "x86"; Comp = 5; Name = "in_takdeco.dll";    RelDst = "Plugins\in_takdeco.dll" },
     @{ Arch = 1; ArchDir = "x86"; Comp = 7; Name = "tak_deco_lib.dll";  RelDst = "Plugins\tak_deco_lib.dll" },
     @{ Arch = 1; ArchDir = "x86"; Comp = 6; Name = "in_mfwma.dll";      RelDst = "Plugins\in_mfwma.dll" },
+    @{ Arch = 1; ArchDir = "x86"; Comp = 8; Name = "gen_wacupfix.dll";  RelDst = "Plugins\gen_wacupfix.dll" },
 
     @{ Arch = 2; ArchDir = "x64"; Comp = 3; Name = "gen_bigclock2.dll"; RelDst = "Plugins\gen_bigclock2.dll" },
     @{ Arch = 2; ArchDir = "x64"; Comp = 2; Name = "nde.dll";           RelDst = "nde.dll" },
@@ -42,7 +43,8 @@ $Manifest = @(
     @{ Arch = 2; ArchDir = "x64"; Comp = 4; Name = "in_midisynth.dll";  RelDst = "Plugins\in_midisynth.dll" },
     @{ Arch = 2; ArchDir = "x64"; Comp = 5; Name = "in_takdeco.dll";    RelDst = "Plugins\in_takdeco.dll" },
     @{ Arch = 2; ArchDir = "x64"; Comp = 7; Name = "tak_deco_lib.dll";  RelDst = "Plugins\tak_deco_lib.dll" },
-    @{ Arch = 2; ArchDir = "x64"; Comp = 6; Name = "in_mfwma.dll";      RelDst = "Plugins\in_mfwma.dll" }
+    @{ Arch = 2; ArchDir = "x64"; Comp = 6; Name = "in_mfwma.dll";      RelDst = "Plugins\in_mfwma.dll" },
+    @{ Arch = 2; ArchDir = "x64"; Comp = 8; Name = "gen_wacupfix.dll";  RelDst = "Plugins\gen_wacupfix.dll" }
 )
 
 $StageDir = Join-Path $Root "build\installer"

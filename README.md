@@ -9,16 +9,17 @@ Native **x86 (32-bit)** and **x64 (64-bit)** components for **WACUP (WinAmp Comm
 4. **`in_midisynth.dll` (x86 & x64)** — standalone hybrid MIDI input plug-in supporting `.mid`, `.midi`, `.rmi`, `.rmid`, `.kar`, and `.smf` with an embedded **TinySoundFont** software PCM synthesizer (any `.sf2` SoundFont or automatic built-in Windows `gm.dls` Roland GS bank + stereo reverb), optional **System Windows MIDI Out (`winmm.dll`)** backend, `ExtendedRead` support, and native Configure / `Alt+3` Track Info dialogs.
 5. **`in_takdeco.dll` (x86 & x64)** — standalone Unicode `.tak` (Tom's lossless Audio Kompressor) input plug-in built against **TAK 2.3.3 SDK** (`tak_deco_lib.dll`), supporting 8/16/24-bit & multichannel PCM, sample-accurate seeking, full UTF-8 **APEv2** metadata reading & atomic tag editing, ReplayGain, `ExtendedRead` (16/24-bit int & 32-bit float), Media Library integration on both x86 and x64, and native Configure / `Alt+3` Track Info & Tag Editor dialogs.
 6. **`in_mfwma.dll` (x86 & x64)** — standalone Windows Media Audio (`.wma`) input plug-in powered by native **Windows Media Foundation** (`mfplat.dll` + `mfreadwrite.dll`), replacing DirectShow (`in_what.dll` / `quartz.dll`, which hits a `0xC0000409` CFG crash on both x64 and x86) with fast pure-C++ ASF header/tag parsing (Standard, Pro 24-bit/surround, Lossless, Voice), Shell `IPropertyStore` tag editing, `ExtendedRead` (16/24-bit int & 32-bit float), and native Configure / `Alt+3` dialogs.
+7. **`gen_wacupfix.dll` (x86 & x64)** — standalone General Purpose bug-fix plug-in for stock WACUP runtime bugs (independently toggleable in Preferences): Media Library navigation tree freeze (`SkinnedTreeCtrl` orphaned `TVN_ITEMEXPANDINGW` redraw lock), stalled untitled Playlist Editor entries (`Winamp.dll` stale scan cursor / lock contention), and Media Library auto-add delayed/dropped plays & missing immediate UI view refresh (`ml_ll.dll` / `Winamp.dll`).
 
 > Named `in_cuesheet.dll` (not `in_cue.dll`) because WACUP disables legacy `in_cue.dll` / `gen_cue.dll` in `profile.ini` by default.
 
 ## Quick Install (`WACUP_Plugins_Setup.exe`)
 
-Download the standalone **`WACUP_Plugins_Setup.exe`** GUI installer from **[GitHub Releases](https://github.com/mrtag-oss/wacup-cue-plugin/releases/latest)** (zero dependencies; embeds all 13 compressed x86 & x64 DLLs with SHA-256 verification, PE/ABI checks, RU/EN interface, NTFS overwrite protection, built-in GitHub Releases self-update, and drag-and-drop `SafeUpdate` for `WACUP_Preview_*.exe`):
+Download the standalone **`WACUP_Plugins_Setup.exe`** GUI installer from **[GitHub Releases](https://github.com/mrtag-oss/wacup-cue-plugin/releases/latest)** (zero dependencies; embeds all 15 compressed x86 & x64 DLLs with SHA-256 verification, PE/ABI checks, RU/EN interface, NTFS overwrite protection, built-in GitHub Releases self-update, and drag-and-drop `SafeUpdate` for `WACUP_Preview_*.exe`):
 - Double-click **`WACUP_Plugins_Setup.exe`** to select x86 / x64 WACUP folders and components, install/update, restore after a WACUP update, unlock, or uninstall cleanly.
 - **Built-in installer auto-update**: checks GitHub Releases automatically in the background on startup (silently skipped when offline) and via the **Check Updates** button — downloads the new `.exe` over HTTPS (`WinHTTP`), verifies its **SHA-256** against the GitHub Release digest, replaces itself atomically in-place, and restarts automatically.
 - Drag-and-drop any `WACUP_Preview_*.exe` onto `WACUP_Plugins_Setup.exe` (or into its open window) to run **Safe Update** automatically.
-- Headless CLI mode is also supported (`--install`, `--uninstall`, `--restore`, `--lock`, `--unlock`, `--status`, `--safe-update <exe>`, `--check-update`, `--self-update`, `--no-update-check`, `--components cue,nde,loader,midi,tak,wma`, `--arch x86|x64|both`, `--silent`).
+- Headless CLI mode is also supported (`--install`, `--uninstall`, `--restore`, `--lock`, `--unlock`, `--status`, `--safe-update <exe>`, `--check-update`, `--self-update`, `--no-update-check`, `--components cue,nde,loader,midi,tak,wma,fix`, `--arch x86|x64|both`, `--silent`).
 
 > **Note:** When using experimental components (`nde.dll` or x64 `gen_bigclock2.dll`), please disable WACUP's Crash Reporter so third-party crash reports are not sent to the WACUP developer.
 
@@ -183,9 +184,29 @@ Close WACUP completely, then run:
 
 ---
 
-## 7. Update Overwrite Protection (`protect_wacup.bat`)
+## 7. Standalone WACUP Bug Fixes Plug-in (`gen_wacupfix.dll`)
 
-Two-layer protection (`protect_wacup.bat`, `protect_wacup.ps1`, `wacup_guard_common.ps1`) that prevents WACUP preview/release updates from silently replacing `nde.dll`, `Plugins\gen_bigclock2.dll` (x64), `in_cuesheet.dll`, `in_midisynth.dll`, `in_takdeco.dll`, `tak_deco_lib.dll`, or `in_mfwma.dll` across both x86 and x64 installations:
+Native **x86** and **x64** General Purpose plug-in (`wacup_fixes/gen_wacupfix.cpp`) that isolates runtime workarounds for stock WACUP bugs into a dedicated DLL (works with or without `in_cuesheet.dll`, and exposes per-fix toggles + live counters in *Preferences → Plug-ins → General Purpose → Configure*):
+
+- **Media Library Navigation Tree Freeze Fix (`fix_ml_tree_freeze`)**: Balances orphaned `SkinnedTreeCtrl::LockRedraw()` calls when `COMCTL32!TV_Expand` aborts after `TVN_ITEMEXPANDINGW` without sending `TVN_ITEMEXPANDEDW`, preventing the left navigation tree (`SysTreeView32`) from staying permanently invisible/unclickable until restart.
+- **Stalled Untitled Playlist Entries Fix (`fix_playlist_titles`)**: Detects visible playlist entries stuck displaying raw file paths due to `Winamp.dll`'s stale background scan cursor or `TryEnterCriticalSection` skips (while respecting `riol=2`), and wakes scanning via targeted `IPC_REFRESHPLCACHE`.
+- **Media Library Auto-Add & Immediate UI Refresh Fix (`fix_ml_autoadd`)**: Forces an immediate Local Library view refresh when `ml_ll.dll` adds a newly played track while another album/artist sub-filter is selected, canonicalizes ANSI 8.3 short paths (`IPC_PLAYING_FILE` vs `IPC_PLAYING_FILEW`), and recovers dropped `Winamp.dll` track-switch play-adds via `ML_IPC_DB_ADDORUPDATEFILEW` + `ML_IPC_DB_UPDATEITEMW` (`playcount=1`, `lastplay=now`, preserving all metadata/artwork while respecting `autoaddplays=0` and explicit `ML_IPC_DB_REMOVEITEMW` removals).
+
+### Installing / Uninstalling `gen_wacupfix.dll`
+
+Close WACUP completely, then run:
+```powershell
+.\install_wacupfix.bat            # Installs x86 & x64 gen_wacupfix.dll -> WACUP\Plugins\
+.\install_wacupfix.bat -Uninstall # Removes gen_wacupfix.dll
+```
+
+> **Note:** On 64-bit WACUP, requires `gen_bigclock2.dll` (`.\install_x64_loader.bat`).
+
+---
+
+## 8. Update Overwrite Protection (`protect_wacup.bat`)
+
+Two-layer protection (`protect_wacup.bat`, `protect_wacup.ps1`, `wacup_guard_common.ps1`) that prevents WACUP preview/release updates from silently replacing `nde.dll`, `Plugins\gen_bigclock2.dll` (x64), `in_cuesheet.dll`, `in_midisynth.dll`, `in_takdeco.dll`, `tak_deco_lib.dll`, `in_mfwma.dll`, or `gen_wacupfix.dll` across both x86 and x64 installations:
 
 - **Layer 1 — Locale-safe NTFS Write/Delete Lock**: Applies a Deny-Write/Delete ACE on universal SID `*S-1-1-0` (works on any Windows language) while keeping `Read & Execute` and `ChangePermissions` intact so WACUP runs normally and installers/unlocking never get stuck.
 - **Layer 2 — Golden Backup Vault & ABI-Verified Restore**: Stores verified copies and SHA-256 hashes in `%ProgramData%\WACUP_PluginGuard\{x86,x64}\` (`manifest.json` + `guard.log`). When restoring after an update (including `MoveFileEx`-based reinstalls), automatically verifies the updated `Winamp.dll` x64 ABI via `build\x64\test_x64_loader.exe`, checks new stock `nde.dll` PE export counts, archives the updated stock `nde.dll` -> `nde.orig.dll`, restores all protected DLLs, re-disables recreated legacy x86 `in_midi.dll` / `in_tak.dll` -> `.off`, and re-locks everything.
@@ -231,15 +252,19 @@ Set `WACUP_TOOLCHAIN_DIR` (or pass `-GxxX86Path` / `-GxxX64Path` for MinGW/w64de
 # Build standalone WMA Media Foundation Decoder plug-in (x86 & x64) + unit/ABI tests
 .\build_wma.ps1 -Arch all
 
-# Pack all 13 x86/x64 binaries into standalone GUI/CLI WACUP_Plugins_Setup.exe
+# Build standalone WACUP Bug Fixes plug-in (x86 & x64) + unit/ABI tests
+.\build_wacupfix.ps1 -Arch all
+
+# Pack all 15 x86/x64 binaries into standalone GUI/CLI WACUP_Plugins_Setup.exe
 .\build_installer.ps1
 ```
 
 Outputs:
-- `WACUP_Plugins_Setup.exe` (standalone single-file GUI & CLI installer with all 13 compressed x86/x64 DLLs)
+- `WACUP_Plugins_Setup.exe` (standalone single-file GUI & CLI installer with all 15 compressed x86/x64 DLLs)
 - `build\{x86,x64}\in_cuesheet.dll`, `tak_deco_lib.dll`, `test_cuesheet.exe`, `test_live_wacup.exe`
 - `build\{x86,x64}\nde.dll`, `test_nde_sqlite.exe`
 - `build\x64\gen_bigclock2.dll`, `test_x64_loader.exe`
 - `build\{x86,x64}\in_midisynth.dll`, `test_midisynth.exe`
 - `build\{x86,x64}\in_takdeco.dll`, `tak_deco_lib.dll`, `test_takdeco.exe`
 - `build\{x86,x64}\in_mfwma.dll`, `test_mfwma.exe`
+- `build\{x86,x64}\gen_wacupfix.dll`, `test_wacupfix.exe`

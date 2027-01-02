@@ -40,22 +40,15 @@ namespace {
 
 constexpr UINT WM_APP_ML_CMD = WM_APP + 0x4356;
 constexpr UINT WM_APP_ML_RECONCILE = WM_APP + 0x4357;
-constexpr UINT WM_APP_ML_TREE_EXPAND_UNLOCK = WM_APP + 0x4358;
 constexpr UINT_PTR kTimerMlReconcile = 0x4357;
 constexpr UINT_PTR kMlSubclassId = 0x4355454Du;
 constexpr UINT kCmdMenuSeparator = 0xE50F;
-constexpr int kMlNavTreeCtrlId = 1021;
 constexpr int kMlCurrentViewCtrlId = 1337;
 
 std::atomic<HWND> g_hwnd_winamp{nullptr};
 HWND g_hwnd_ml = nullptr;
 HINSTANCE g_hinst = nullptr;
 bool g_ml_subclassed = false;
-int g_tree_expand_pending_locks = 0;
-int g_in_tvn_expanding = 0;
-bool g_tree_unlock_posted = false;
-bool g_synthesizing_tree_expanded = false;
-HWND g_tree_expand_hwnd = nullptr;
 HHOOK g_callwnd_hook = nullptr;
 std::atomic<bool> g_cmd_pending{false};
 std::atomic<bool> g_reconcile_posted{false};
@@ -69,78 +62,11 @@ std::atomic<bool> g_need_cue_reconcile_followups{false};
 std::wstring g_last_played_standalone_norm;
 std::wstring g_last_played_standalone_raw;
 std::wstring g_pending_sync_for_norm;
-std::wstring g_pending_sync_raw_path;
 std::wstring g_pending_companion_check_path;
 std::wstring g_pending_played_cue_uri;
-int g_pending_sync_missing_ticks = 0;
-bool g_pending_sync_fallback_added = false;
-bool g_known_library_initialized = false;
-std::unordered_set<uint64_t> g_known_library_hashes;
-std::wstring g_fallback_needs_playcount_norm;
 std::wstring g_last_notify_played_norm;
 ULONGLONG g_last_notify_played_tick = 0;
 ULONGLONG g_last_ml_refresh_tick = 0;
-
-struct MlViewListSignature {
-    HWND view = nullptr;
-    int cnt[4] = {-1, -1, -1, -1}; // SysListView32 IDs: 1000, 1001, 1002, 1004
-    bool valid = false;
-};
-
-MlViewListSignature g_pre_play_lv_sig;
-
-BOOL CALLBACK CollectMlViewListSigProc(HWND h, LPARAM lp) {
-    auto* sig = reinterpret_cast<MlViewListSignature*>(lp);
-    if (!sig || !IsWindow(h)) return TRUE;
-    int id = GetDlgCtrlID(h);
-    int slot = -1;
-    if (id == 1000) slot = 0;
-    else if (id == 1001) slot = 1;
-    else if (id == 1002) slot = 2;
-    else if (id == 1004) slot = 3;
-    if (slot < 0) return TRUE;
-    wchar_t cls[32] = {};
-    if (GetClassNameW(h, cls, 32) > 0 && _wcsicmp(cls, L"SysListView32") == 0) {
-        sig->cnt[slot] = static_cast<int>(SendMessageW(h, LVM_GETITEMCOUNT, 0, 0));
-        sig->valid = true;
-    }
-    return TRUE;
-}
-
-MlViewListSignature CaptureMlViewListSignature(HWND hwnd_ml) {
-    MlViewListSignature sig;
-    if (!hwnd_ml || !IsWindow(hwnd_ml)) return sig;
-    HWND cur_view = reinterpret_cast<HWND>(SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_GETCURRENTVIEW));
-    if (!cur_view || !IsWindow(cur_view)) {
-        cur_view = GetDlgItem(hwnd_ml, kMlCurrentViewCtrlId);
-    }
-    if (!cur_view || !IsWindow(cur_view)) return sig;
-    sig.view = cur_view;
-    EnumChildWindows(cur_view, CollectMlViewListSigProc, reinterpret_cast<LPARAM>(&sig));
-    return sig;
-}
-
-bool DidMlViewAlreadyRefresh(const MlViewListSignature& before, const MlViewListSignature& after) {
-    if (!before.valid || !after.valid) return false;
-    if (before.view != after.view) return true; // View was switched/reloaded since playback started
-    // Adding a newly played track can only increase a visible ListView's item count; ignore decreases
-    // caused by an unrelated earlier dedup/removal refresh finishing after playback began.
-    for (int i = 0; i < 4; ++i) {
-        if (before.cnt[i] >= 0 && after.cnt[i] > before.cnt[i]) {
-            return true;
-        }
-    }
-    return false;
-}
-
-uint64_t HashWString64(const std::wstring& s) {
-    uint64_t h = 14695981039346656037ULL;
-    for (wchar_t ch : s) {
-        h ^= static_cast<uint64_t>(ch);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
 
 LRESULT g_ipc_lib_get_wnd = 0;
 LRESULT g_ipc_lib_get_hmenu = 0;
@@ -692,84 +618,10 @@ LRESULT CALLBACK MlSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     if (msg == WM_NCDESTROY) {
         RemoveWindowSubclass(hwnd, MlSubclassProc, uIdSubclass);
         g_ml_subclassed = false;
-        g_tree_expand_pending_locks = 0;
-        g_in_tvn_expanding = 0;
-        g_tree_unlock_posted = false;
-        g_synthesizing_tree_expanded = false;
-        g_tree_expand_hwnd = nullptr;
         if (g_hwnd_ml == hwnd) {
             g_hwnd_ml = nullptr;
         }
         return DefSubclassProc(hwnd, msg, wParam, lParam);
-    }
-
-    // Workaround for stock WACUP Winamp.dll SkinnedTreeCtrl bug (x86 & x64):
-    // SkinnedTreeCtrl::OnReflectedNotify calls SkinWnd::LockRedraw() on TVN_ITEMEXPANDINGW
-    // (which calls DefWindowProcW(hTree, WM_SETREDRAW, FALSE, 0), directly clearing WS_VISIBLE)
-    // and only calls UnlockRedraw() on TVN_ITEMEXPANDEDW. When COMCTL32!TV_Expand aborts early
-    // (e.g. double-clicking Playlists/Podcasts which report cChildren != 0 but have hKids == NULL,
-    // or a vetoed/no-op expand), TVN_ITEMEXPANDEDW is never sent, leaving hTree permanently
-    // invisible (WS_VISIBLE == 0) and unclickable until restart.
-    // Because QS_POSTMESSAGE runs ahead of QS_INPUT/QS_PAINT/QS_TIMER, this posted check executes
-    // immediately after TV_Expand returns and balances any orphaned lock via TVN_ITEMEXPANDEDW.
-    if (msg == WM_APP_ML_TREE_EXPAND_UNLOCK) {
-        g_tree_unlock_posted = false;
-        if (g_in_tvn_expanding > 0) {
-            if (PostMessageW(hwnd, WM_APP_ML_TREE_EXPAND_UNLOCK, 0, 0)) {
-                g_tree_unlock_posted = true;
-            }
-            return 0;
-        }
-        while (g_tree_expand_pending_locks > 0) {
-            --g_tree_expand_pending_locks;
-            HWND h_tree = g_tree_expand_hwnd;
-            if (!h_tree || !IsWindow(h_tree)) {
-                h_tree = GetDlgItem(hwnd, kMlNavTreeCtrlId);
-            }
-            if (h_tree && IsWindow(h_tree)) {
-                NMTREEVIEWW fake_nm = {};
-                fake_nm.hdr.hwndFrom = h_tree;
-                fake_nm.hdr.idFrom = static_cast<UINT_PTR>(GetDlgCtrlID(h_tree));
-                fake_nm.hdr.code = TVN_ITEMEXPANDEDW;
-                g_synthesizing_tree_expanded = true;
-                DefSubclassProc(hwnd, WM_NOTIFY, fake_nm.hdr.idFrom, reinterpret_cast<LPARAM>(&fake_nm));
-                g_synthesizing_tree_expanded = false;
-                DebugLog(L"MlSubclassProc: balanced orphaned TVN_ITEMEXPANDINGW redraw lock on hTree=0x%p (style=0x%08lX)",
-                         h_tree, static_cast<unsigned long>(GetWindowLongW(h_tree, GWL_STYLE)));
-            }
-        }
-        return 0;
-    }
-
-    if (msg == WM_NOTIFY && lParam != 0 && !g_synthesizing_tree_expanded) {
-        const auto* nmh = reinterpret_cast<const NMHDR*>(lParam);
-        if (nmh->hwndFrom && IsWindow(nmh->hwndFrom)) {
-            HWND h_tree = GetDlgItem(hwnd, kMlNavTreeCtrlId);
-            if (h_tree && nmh->hwndFrom == h_tree) {
-                if (nmh->code == TVN_ITEMEXPANDINGW) {
-                    const bool vis_before = (GetWindowLongW(h_tree, GWL_STYLE) & WS_VISIBLE) != 0;
-                    const bool already_locked = (g_tree_expand_pending_locks > 0);
-                    ++g_in_tvn_expanding;
-                    LRESULT ret = DefSubclassProc(hwnd, msg, wParam, lParam);
-                    --g_in_tvn_expanding;
-                    const bool vis_after = (GetWindowLongW(h_tree, GWL_STYLE) & WS_VISIBLE) != 0;
-                    if ((vis_before && !vis_after) || already_locked) {
-                        ++g_tree_expand_pending_locks;
-                        g_tree_expand_hwnd = h_tree;
-                        if (!g_tree_unlock_posted && PostMessageW(hwnd, WM_APP_ML_TREE_EXPAND_UNLOCK, 0, 0)) {
-                            g_tree_unlock_posted = true;
-                        }
-                    }
-                    return ret;
-                }
-                if (nmh->code == TVN_ITEMEXPANDEDW) {
-                    if (g_tree_expand_pending_locks > 0) {
-                        --g_tree_expand_pending_locks;
-                    }
-                    return DefSubclassProc(hwnd, msg, wParam, lParam);
-                }
-            }
-        }
     }
 
     if (msg == WM_COMMAND) {
@@ -897,14 +749,7 @@ void ArmMlReconcileTimer(bool with_followups) {
     if (g_reconcile_ticks_remaining < want_ticks) {
         g_reconcile_ticks_remaining = want_ticks;
     }
-    // For standalone playback without active CUE follow-ups, fire at 900ms — safely past both ml_ll's
-    // 500ms commit window and its 250ms self-refresh timer (0x68/0x69) — so we never race ml_ll's own
-    // background filter refresh when the played track belongs to the currently selected album.
-    const bool standalone_only = !g_pending_sync_for_norm.empty() &&
-                                 g_pending_played_cue_uri.empty() &&
-                                 !g_need_cue_reconcile_followups.load(std::memory_order_acquire);
-    const UINT initial_delay_ms = standalone_only ? 900u : 400u;
-    SetTimer(hwnd_wa, kTimerMlReconcile, initial_delay_ms, nullptr);
+    SetTimer(hwnd_wa, kTimerMlReconcile, 400, nullptr);
 }
 
 bool QueryAllLocalLibraryItems(HWND hwnd_ml, mlQueryStructW& q) {
@@ -966,27 +811,6 @@ void RefreshMediaLibraryViews(HWND hwnd_ml) {
         g_last_ml_refresh_tick = now_tick;
         PostMessageW(cur_view, WM_ML_CHILDIPC, 0, ML_CHILDIPC_REFRESH_SEARCH);
     }
-}
-
-bool IsMlAutoAddPlaysEnabled() {
-    HWND hwnd_wa = g_hwnd_winamp.load(std::memory_order_acquire);
-    if (!hwnd_wa || !IsWindow(hwnd_wa)) return false;
-    const wchar_t* ml_ini = reinterpret_cast<const wchar_t*>(
-        SendMessageW(hwnd_wa, WM_WA_IPC, 0, IPC_GETMLINIFILEW));
-    std::wstring path;
-    if (ml_ini && ml_ini[0]) {
-        path = ml_ini;
-    } else {
-        const wchar_t* ini_dir = reinterpret_cast<const wchar_t*>(
-            SendMessageW(hwnd_wa, WM_WA_IPC, 0, IPC_GETINIDIRECTORYW));
-        if (ini_dir && ini_dir[0]) {
-            path = ini_dir;
-            if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
-            path += L"Plugins\\gen_ml.ini";
-        }
-    }
-    if (path.empty()) return true;
-    return GetPrivateProfileIntW(L"gen_ml_config", L"autoaddplays", 1, path.c_str()) != 0;
 }
 
 bool IsCurrentlyPlayingFileNorm(const std::wstring& target_norm) {
@@ -1112,18 +936,11 @@ void ShutdownMediaLibraryIntegration() {
     g_last_played_standalone_norm.clear();
     g_last_played_standalone_raw.clear();
     g_pending_sync_for_norm.clear();
-    g_pending_sync_raw_path.clear();
     g_pending_companion_check_path.clear();
     g_pending_played_cue_uri.clear();
-    g_pending_sync_missing_ticks = 0;
-    g_pending_sync_fallback_added = false;
-    g_known_library_initialized = false;
-    g_known_library_hashes.clear();
-    g_fallback_needs_playcount_norm.clear();
     g_last_notify_played_norm.clear();
     g_last_notify_played_tick = 0;
     g_last_ml_refresh_tick = 0;
-    g_pre_play_lv_sig = MlViewListSignature{};
     if (g_callwnd_hook) {
         UnhookWindowsHookEx(g_callwnd_hook);
         g_callwnd_hook = nullptr;
@@ -1141,11 +958,6 @@ void ShutdownMediaLibraryIntegration() {
         RemoveWindowSubclass(g_hwnd_ml, MlSubclassProc, kMlSubclassId);
     }
     g_ml_subclassed = false;
-    g_tree_expand_pending_locks = 0;
-    g_in_tvn_expanding = 0;
-    g_tree_unlock_posted = false;
-    g_synthesizing_tree_expanded = false;
-    g_tree_expand_hwnd = nullptr;
     g_hwnd_ml = nullptr;
 }
 
@@ -1195,24 +1007,13 @@ bool HandleMediaLibraryWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         if (g_reconcile_ticks_remaining > 0 &&
             (!g_pending_sync_for_norm.empty() || !g_pending_played_cue_uri.empty() ||
              g_need_cue_reconcile_followups.load(std::memory_order_acquire))) {
-            // Fast follow-up: 50ms right after fallback add, 350ms while waiting on first missing tick, 1s otherwise.
-            UINT delay_ms = 1000;
-            if (g_pending_sync_fallback_added && !g_pending_sync_for_norm.empty()) {
-                delay_ms = 50;
-            } else if (!g_pending_sync_for_norm.empty() && g_pending_sync_missing_ticks == 1) {
-                delay_ms = 350;
-            }
-            SetTimer(hwnd, kTimerMlReconcile, delay_ms, nullptr);
+            SetTimer(hwnd, kTimerMlReconcile, 1000, nullptr);
         } else {
             g_reconcile_ticks_remaining = 0;
             g_need_cue_reconcile_followups.store(false, std::memory_order_release);
             g_pending_sync_for_norm.clear();
-            g_pending_sync_raw_path.clear();
             g_pending_companion_check_path.clear();
             g_pending_played_cue_uri.clear();
-            g_pending_sync_missing_ticks = 0;
-            g_pending_sync_fallback_added = false;
-            g_fallback_needs_playcount_norm.clear();
             KillTimer(hwnd, kTimerMlReconcile);
         }
         out_result = 0;
@@ -1562,7 +1363,6 @@ void ReconcileMediaLibraryCueDuplicates() {
         std::unordered_set<std::wstring> referenced_audio_norm;
         std::vector<std::wstring> non_cue_filenames;
         std::vector<LibraryTrackMeta> all_records;
-        bool updated_fallback_playcount = false;
 
         if (q.results.Items && q.results.Size > 0) {
             all_records.reserve(static_cast<size_t>(q.results.Size));
@@ -1589,25 +1389,6 @@ void ReconcileMediaLibraryCueDuplicates() {
                     meta.lastupd = static_cast<int64_t>(it.lastupd);
                     meta.filetime = static_cast<int64_t>(it.filetime);
                     meta.original_index = static_cast<size_t>(i);
-
-                    // If this record was just recovered via ML_IPC_DB_ADDORUPDATEFILEW after Winamp.dll
-                    // dropped ml_ll's play notification, populate playcount=1 and lastplay=now on the full
-                    // populated itemRecordW so all tags/artwork fields are preserved intact.
-                    if (!g_fallback_needs_playcount_norm.empty() &&
-                        meta.filename_norm == g_fallback_needs_playcount_norm) {
-                        if (it.playcount <= 0) {
-                            itemRecordW updated = it;
-                            updated.playcount = 1;
-                            updated.lastplay = static_cast<__time64_t>(std::time(nullptr));
-                            if (SendMessageW(hwnd_ml, WM_ML_IPC, reinterpret_cast<WPARAM>(&updated),
-                                             ML_IPC_DB_UPDATEITEMW) == 1) {
-                                meta.lastplay = static_cast<int64_t>(updated.lastplay);
-                                updated_fallback_playcount = true;
-                            }
-                        }
-                        g_fallback_needs_playcount_norm.clear();
-                    }
-
                     all_records.push_back(std::move(meta));
                 }
 
@@ -1943,13 +1724,9 @@ void ReconcileMediaLibraryCueDuplicates() {
             }
         }
 
-        bool view_refreshed_this_pass = false;
-        if ((removed_count > 0 && expanded_bare == 0) || updated_fallback_playcount) {
+        if (removed_count > 0 && expanded_bare == 0) {
             SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_DB_SYNCDB);
             RefreshMediaLibraryViews(hwnd_ml);
-            view_refreshed_this_pass = true;
-        } else if (expanded_bare > 0) {
-            view_refreshed_this_pass = true;
         }
         if (removed_count > 0 || expanded_bare > 0) {
             DebugLog(L"ReconcileMediaLibraryCueDuplicates: removed=%d (bare=%zu, raw_dups=%zu, superseded_cue=%zu, standalone_dups=%zu), expanded_bare=%d",
@@ -1958,22 +1735,7 @@ void ReconcileMediaLibraryCueDuplicates() {
                      expanded_bare);
         }
 
-        // Detect brand-new Local Library records added since the previous scan.
-        // Stock ml_ll only refreshes the active Local Library view when the newly added file matches the
-        // currently selected album/artist sub-filter; if a different album is selected, ml_ll skips refresh
-        // completely and the new album/track stays invisible in the UI until a manual view switch or restart.
-        bool any_new_record_in_db = false;
-        if (g_known_library_initialized) {
-            for (const auto& r : all_records) {
-                if (rm_seen.count(r.filename_norm) == 0 &&
-                    g_known_library_hashes.count(HashWString64(r.filename_norm)) == 0) {
-                    any_new_record_in_db = true;
-                    break;
-                }
-            }
-        }
-
-        // If a standalone track playback is awaiting commit/album sync, check whether ml_ll has committed it.
+        // If a standalone track playback is awaiting album sync, check whether ml_ll has committed it to Local Library.
         if (!g_pending_sync_for_norm.empty()) {
             const LibraryTrackMeta* found_anchor = nullptr;
             for (const auto& r : all_records) {
@@ -1983,31 +1745,8 @@ void ReconcileMediaLibraryCueDuplicates() {
                 }
             }
             if (found_anchor) {
-                const __time64_t now_ts = static_cast<__time64_t>(std::time(nullptr));
-                const bool newly_added_at_startup =
-                    !g_known_library_initialized &&
-                    (g_pending_sync_missing_ticks > 0 ||
-                     (found_anchor->lastupd > 0 && now_ts >= found_anchor->lastupd &&
-                      (now_ts - found_anchor->lastupd) <= 15));
-                const MlViewListSignature cur_lv_sig = CaptureMlViewListSignature(hwnd_ml);
-                const bool ml_already_refreshed = DidMlViewAlreadyRefresh(g_pre_play_lv_sig, cur_lv_sig);
-                if ((any_new_record_in_db || newly_added_at_startup) && !view_refreshed_this_pass &&
-                    !ml_already_refreshed) {
-                    RefreshMediaLibraryViews(hwnd_ml);
-                    view_refreshed_this_pass = true;
-                    DebugLog(L"ReconcileMediaLibraryCueDuplicates: refreshed ML view for newly added track '%ls'",
-                             found_anchor->filename.c_str());
-                } else if (ml_already_refreshed) {
-                    // ml_ll already updated the visible ListView(s) for this track; suppress fallback refresh below.
-                    view_refreshed_this_pass = true;
-                }
-
                 sync_playing_norm = g_pending_sync_for_norm;
                 g_pending_sync_for_norm.clear();
-                g_pending_sync_raw_path.clear();
-                g_pending_sync_missing_ticks = 0;
-                g_pending_sync_fallback_added = false;
-                g_pre_play_lv_sig = MlViewListSignature{};
                 if (sync_album_playlist) {
                     auto sorted = CollectSortedAlbumTracks(all_records, *found_anchor, rm_seen);
                     sync_album_tracks.reserve(sorted.size());
@@ -2020,67 +1759,8 @@ void ReconcileMediaLibraryCueDuplicates() {
                         sync_album_tracks.push_back(std::move(item));
                     }
                 }
-            } else if (!IsMlAutoAddPlaysEnabled()) {
-                // Auto-add on play is disabled by user: do not wait or fallback-add.
-                g_pending_sync_for_norm.clear();
-                g_pending_sync_raw_path.clear();
-                g_pending_sync_missing_ticks = 0;
-                g_pending_sync_fallback_added = false;
-                g_pre_play_lv_sig = MlViewListSignature{};
-            } else {
-                // Recover from Winamp.dll's native track-switch race (where ML_MSG_PLAYING_FILE is dropped
-                // when switching tracks without stop): if ml_ll still hasn't added the actively playing file
-                // by tick 2 (~1.25s) and autoaddplays is enabled (and it's not a CUE-paired raw image),
-                // invoke ML_IPC_DB_ADDORUPDATEFILEW once with the canonical Unicode long path.
-                ++g_pending_sync_missing_ticks;
-                if (g_pending_sync_missing_ticks >= 2 && !g_pending_sync_fallback_added &&
-                    !g_need_cue_reconcile_followups.load(std::memory_order_acquire) &&
-                    !g_pending_sync_raw_path.empty() &&
-                    IsCurrentlyPlayingFileNorm(g_pending_sync_for_norm)) {
-                    std::wstring add_path = CanonicalizePathIfShortW(g_pending_sync_raw_path);
-                    if (FileExistsW(add_path)) {
-                        g_pending_sync_fallback_added = true;
-                        LMDB_FILE_ADD_INFOW add_info = {};
-                        add_info.fileName = &add_path[0];
-                        add_info.meta_mode = -1;
-                        add_info.gues_mode = -1;
-                        LRESULT added_res = SendMessageW(hwnd_ml, WM_ML_IPC,
-                                                         reinterpret_cast<WPARAM>(&add_info),
-                                                         ML_IPC_DB_ADDORUPDATEFILEW);
-                        if (added_res == 1) {
-                            // Defer RefreshMediaLibraryViews to the 50ms follow-up tick (right after
-                            // playcount=1 & lastplay=now are patched) so we only refresh the UI once.
-                            g_fallback_needs_playcount_norm = g_pending_sync_for_norm;
-                            SendMessageW(hwnd_ml, WM_ML_IPC, 0, ML_IPC_DB_SYNCDB);
-                            view_refreshed_this_pass = true;
-                            if (g_reconcile_ticks_remaining < 2) {
-                                g_reconcile_ticks_remaining = 2;
-                            }
-                            DebugLog(L"ReconcileMediaLibraryCueDuplicates: recovered dropped ml_ll play-add via ML_IPC_DB_ADDORUPDATEFILEW for '%ls'",
-                                     add_path.c_str());
-                        }
-                    }
-                }
             }
         }
-
-        if (any_new_record_in_db && !view_refreshed_this_pass) {
-            RefreshMediaLibraryViews(hwnd_ml);
-            view_refreshed_this_pass = true;
-            DebugLog(L"ReconcileMediaLibraryCueDuplicates: refreshed ML view after detecting new Local Library record(s)");
-        }
-
-        // Update session snapshot of known Local Library tracks so future newly-added tracks are detected
-        // accurately and deleted-then-replayed tracks still trigger an immediate UI refresh.
-        std::unordered_set<uint64_t> next_known;
-        next_known.reserve(all_records.size() + 16);
-        for (const auto& r : all_records) {
-            if (rm_seen.count(r.filename_norm) == 0) {
-                next_known.insert(HashWString64(r.filename_norm));
-            }
-        }
-        g_known_library_hashes.swap(next_known);
-        g_known_library_initialized = true;
     }
 
     if (!removed_standalone_norms.empty() || (!sync_playing_norm.empty() && sync_album_playlist)) {
@@ -2109,16 +1789,11 @@ void ScheduleMediaLibraryReconcile(bool delayed_followups) {
 
 void ClearPendingStandaloneAlbumSync() {
     g_pending_sync_for_norm.clear();
-    g_pending_sync_raw_path.clear();
     g_last_played_standalone_norm.clear();
     g_last_played_standalone_raw.clear();
     g_pending_companion_check_path.clear();
-    g_pending_sync_missing_ticks = 0;
-    g_pending_sync_fallback_added = false;
-    g_fallback_needs_playcount_norm.clear();
     g_last_notify_played_norm.clear();
     g_last_notify_played_tick = 0;
-    g_pre_play_lv_sig = MlViewListSignature{};
 }
 
 void NotifyMediaLibraryCuePlayed(const wchar_t* cue_uri) {
@@ -2152,13 +1827,9 @@ void NotifyMediaLibraryFilePlayed(const wchar_t* fn) {
         (now_tick - g_last_notify_played_tick) < 250ULL) {
         // Ignore back-to-back duplicate notifications (IPC_PLAYING_FILEW + ML_MSG_PLAYING_FILE + IPC_PLAYING_FILE)
         // for the same playback event, upgrading any stored 8.3 short path to the canonical long path.
-        if (canonical_fn.find(L'~') == std::wstring::npos) {
-            if (g_last_played_standalone_raw.find(L'~') != std::wstring::npos) {
-                g_last_played_standalone_raw = canonical_fn;
-            }
-            if (g_pending_sync_raw_path.find(L'~') != std::wstring::npos) {
-                g_pending_sync_raw_path = canonical_fn;
-            }
+        if (canonical_fn.find(L'~') == std::wstring::npos &&
+            g_last_played_standalone_raw.find(L'~') != std::wstring::npos) {
+            g_last_played_standalone_raw = canonical_fn;
         }
         return;
     }
@@ -2166,22 +1837,25 @@ void NotifyMediaLibraryFilePlayed(const wchar_t* fn) {
     g_last_notify_played_tick = now_tick;
 
     g_need_cue_reconcile_followups.store(false, std::memory_order_release);
-    g_pending_sync_missing_ticks = 0;
-    g_pending_sync_fallback_added = false;
+    bool should_schedule = false;
     g_last_played_standalone_norm = norm;
     g_last_played_standalone_raw = canonical_fn;
     if (GetSettings().remove_dup_audio) {
         g_pending_companion_check_path = canonical_fn;
+        should_schedule = true;
     } else {
         g_pending_companion_check_path.clear();
     }
-    // Always track standalone playback so we recover dropped ml_ll play-adds and refresh Local Library UI
-    // immediately when a new track enters the database (gated inside timer by IsMlAutoAddPlaysEnabled()).
-    g_pending_sync_for_norm = norm;
-    g_pending_sync_raw_path = canonical_fn;
-    g_pre_play_lv_sig = CaptureMlViewListSignature(GetMediaLibraryHwnd());
+    if (GetSettings().dedup_album_tracks || GetSettings().sync_album_playlist) {
+        g_pending_sync_for_norm = norm;
+        should_schedule = true;
+    } else {
+        g_pending_sync_for_norm.clear();
+    }
 
-    ScheduleMediaLibraryReconcile(true);
+    if (should_schedule) {
+        ScheduleMediaLibraryReconcile(true);
+    }
 }
 
 void NotifyMediaLibraryBareCueQueried(const wchar_t* cue_path) {

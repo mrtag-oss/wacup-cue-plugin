@@ -46,6 +46,7 @@ constexpr int IDC_CHK_LOADER    = 1023;
 constexpr int IDC_CHK_MIDI      = 1024;
 constexpr int IDC_CHK_TAK       = 1025;
 constexpr int IDC_CHK_WMA       = 1026;
+constexpr int IDC_CHK_WACUPFIX  = 1027;
 
 constexpr int IDC_GRP_OPTS      = 1030;
 constexpr int IDC_CHK_LOCK      = 1031;
@@ -88,6 +89,7 @@ struct UiStrings {
     const wchar_t* chk_midi;
     const wchar_t* chk_tak;
     const wchar_t* chk_wma;
+    const wchar_t* chk_wacupfix;
     const wchar_t* grp_opts;
     const wchar_t* chk_lock;
     const wchar_t* chk_legacy;
@@ -134,6 +136,7 @@ const UiStrings kStrEn = {
     L"MIDI Synthesizer Plug-in (in_midisynth.dll — TinySoundFont SF2/gm.dls + WinMM)",
     L"TAK Lossless Audio Decoder (in_takdeco.dll + tak_deco_lib.dll)",
     L"WMA Media Foundation Decoder (in_mfwma.dll — replaces DirectShow in_what.dll)",
+    L"WACUP Bug Fixes Plug-in (gen_wacupfix.dll — ML tree freeze, titles, auto-add)",
     L"Protection && Compatibility Options",
     L"Enable NTFS overwrite protection after install (Lock + Golden Vault)",
     L"Disable legacy x86 in_midi.dll / in_tak.dll (-> .off) to avoid conflicts",
@@ -180,6 +183,7 @@ const UiStrings kStrRu = {
     L"MIDI-синтезатор (in_midisynth.dll — TinySoundFont SF2/gm.dls + WinMM)",
     L"TAK Lossless декодер (in_takdeco.dll + tak_deco_lib.dll)",
     L"WMA Media Foundation декодер (in_mfwma.dll — замена DirectShow in_what.dll)",
+    L"Исправления багов WACUP (gen_wacupfix.dll — дерево ML, заголовки, автодобавление)",
     L"Защита от обновлений и совместимость",
     L"Включить NTFS-защиту от перезаписи (Lock + резервное хранилище Vault)",
     L"Отключать старые x86 in_midi.dll / in_tak.dll (-> .off) во избежание конфликтов",
@@ -399,7 +403,7 @@ void SetControlsEnabled(HWND hdlg, bool enabled) {
     static const int kIds[] = {
         IDC_BTN_LANG, IDC_CHK_X86, IDC_EDT_X86, IDC_BTN_BROWSE86,
         IDC_CHK_X64, IDC_EDT_X64, IDC_BTN_BROWSE64,
-        IDC_CHK_CUE, IDC_CHK_NDE, IDC_CHK_LOADER, IDC_CHK_MIDI, IDC_CHK_TAK, IDC_CHK_WMA,
+        IDC_CHK_CUE, IDC_CHK_NDE, IDC_CHK_LOADER, IDC_CHK_MIDI, IDC_CHK_TAK, IDC_CHK_WMA, IDC_CHK_WACUPFIX,
         IDC_CHK_LOCK, IDC_CHK_LEGACY,
         IDC_BTN_INSTALL, IDC_BTN_RESTORE, IDC_BTN_SAFEUPD, IDC_BTN_UNLOCK, IDC_BTN_UNINSTALL,
         IDC_BTN_UPDATE, IDCANCEL
@@ -466,6 +470,7 @@ void ApplyLanguage(HWND hdlg, GuiState* gs) {
     SetDlgItemTextW(hdlg, IDC_CHK_MIDI, s.chk_midi);
     SetDlgItemTextW(hdlg, IDC_CHK_TAK, s.chk_tak);
     SetDlgItemTextW(hdlg, IDC_CHK_WMA, s.chk_wma);
+    SetDlgItemTextW(hdlg, IDC_CHK_WACUPFIX, s.chk_wacupfix);
     SetDlgItemTextW(hdlg, IDC_GRP_OPTS, s.grp_opts);
     SetDlgItemTextW(hdlg, IDC_CHK_LOCK, s.chk_lock);
     SetDlgItemTextW(hdlg, IDC_CHK_LEGACY, s.chk_legacy);
@@ -491,6 +496,7 @@ void ReadOptionsFromUi(HWND hdlg, SetupOptions& opt) {
     opt.comp_midi = (IsDlgButtonChecked(hdlg, IDC_CHK_MIDI) == BST_CHECKED);
     opt.comp_tak = (IsDlgButtonChecked(hdlg, IDC_CHK_TAK) == BST_CHECKED);
     opt.comp_wma = (IsDlgButtonChecked(hdlg, IDC_CHK_WMA) == BST_CHECKED);
+    opt.comp_wacupfix = (IsDlgButtonChecked(hdlg, IDC_CHK_WACUPFIX) == BST_CHECKED);
     opt.lock_after = (IsDlgButtonChecked(hdlg, IDC_CHK_LOCK) == BST_CHECKED);
     opt.disable_legacy_x86 = (IsDlgButtonChecked(hdlg, IDC_CHK_LEGACY) == BST_CHECKED);
 }
@@ -671,6 +677,7 @@ INT_PTR CALLBACK SetupDlgProc(HWND hdlg, UINT msg, WPARAM wParam, LPARAM lParam)
             CheckDlgButton(hdlg, IDC_CHK_MIDI, gs->opt.comp_midi ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hdlg, IDC_CHK_TAK, gs->opt.comp_tak ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hdlg, IDC_CHK_WMA, gs->opt.comp_wma ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(hdlg, IDC_CHK_WACUPFIX, gs->opt.comp_wacupfix ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hdlg, IDC_CHK_LOCK, gs->opt.lock_after ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hdlg, IDC_CHK_LEGACY, gs->opt.disable_legacy_x86 ? BST_CHECKED : BST_UNCHECKED);
 
@@ -991,7 +998,7 @@ int RunGui(PayloadBundle& bundle, SetupOptions opt, bool use_ru, bool no_update_
     InitCommonControlsEx(&icc);
 
     DlgBuilder db;
-    db.Begin(use_ru ? kStrRu.win_title : kStrEn.win_title, 416, 384, DS_CENTER);
+    db.Begin(use_ru ? kStrRu.win_title : kStrEn.win_title, 416, 397, DS_CENTER);
 
     // Header
     db.AddAtom(0x0082, IDC_LBL_TITLE, 10, 6, 348, 14, SS_LEFT | SS_NOPREFIX, L"");
@@ -1011,35 +1018,36 @@ int RunGui(PayloadBundle& bundle, SetupOptions opt, bool use_ru, bool no_update_
     db.AddAtom(0x0082, IDC_LBL_STAT64, 26, 89, 374, 10, SS_LEFT | SS_NOPREFIX | SS_PATHELLIPSIS, L"");
 
     // Components
-    db.AddAtom(0x0080, IDC_GRP_COMPS, 8, 108, 400, 96, BS_GROUPBOX, L"");
+    db.AddAtom(0x0080, IDC_GRP_COMPS, 8, 108, 400, 109, BS_GROUPBOX, L"");
     db.AddAtom(0x0080, IDC_CHK_CUE, 16, 120, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
     db.AddAtom(0x0080, IDC_CHK_NDE, 16, 133, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
     db.AddAtom(0x0080, IDC_CHK_LOADER, 16, 146, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
     db.AddAtom(0x0080, IDC_CHK_MIDI, 16, 159, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
     db.AddAtom(0x0080, IDC_CHK_TAK, 16, 172, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
     db.AddAtom(0x0080, IDC_CHK_WMA, 16, 185, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
+    db.AddAtom(0x0080, IDC_CHK_WACUPFIX, 16, 198, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
 
     // Options
-    db.AddAtom(0x0080, IDC_GRP_OPTS, 8, 208, 400, 40, BS_GROUPBOX, L"");
-    db.AddAtom(0x0080, IDC_CHK_LOCK, 16, 220, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
-    db.AddAtom(0x0080, IDC_CHK_LEGACY, 16, 233, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
+    db.AddAtom(0x0080, IDC_GRP_OPTS, 8, 221, 400, 40, BS_GROUPBOX, L"");
+    db.AddAtom(0x0080, IDC_CHK_LOCK, 16, 233, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
+    db.AddAtom(0x0080, IDC_CHK_LEGACY, 16, 246, 384, 12, BS_AUTOCHECKBOX | WS_TABSTOP, L"");
 
     // Action Buttons (total width 400: 84+4+74+4+96+4+68+4+62 = 400)
-    db.AddAtom(0x0080, IDC_BTN_INSTALL,   8,   253, 84, 17, BS_DEFPUSHBUTTON | WS_TABSTOP, L"");
-    db.AddAtom(0x0080, IDC_BTN_RESTORE,   96,  253, 74, 17, BS_PUSHBUTTON | WS_TABSTOP, L"");
-    db.AddAtom(0x0080, IDC_BTN_SAFEUPD,   174, 253, 96, 17, BS_PUSHBUTTON | WS_TABSTOP, L"");
-    db.AddAtom(0x0080, IDC_BTN_UNLOCK,    274, 253, 68, 17, BS_PUSHBUTTON | WS_TABSTOP, L"");
-    db.AddAtom(0x0080, IDC_BTN_UNINSTALL, 346, 253, 62, 17, BS_PUSHBUTTON | WS_TABSTOP, L"");
+    db.AddAtom(0x0080, IDC_BTN_INSTALL,   8,   266, 84, 17, BS_DEFPUSHBUTTON | WS_TABSTOP, L"");
+    db.AddAtom(0x0080, IDC_BTN_RESTORE,   96,  266, 74, 17, BS_PUSHBUTTON | WS_TABSTOP, L"");
+    db.AddAtom(0x0080, IDC_BTN_SAFEUPD,   174, 266, 96, 17, BS_PUSHBUTTON | WS_TABSTOP, L"");
+    db.AddAtom(0x0080, IDC_BTN_UNLOCK,    274, 266, 68, 17, BS_PUSHBUTTON | WS_TABSTOP, L"");
+    db.AddAtom(0x0080, IDC_BTN_UNINSTALL, 346, 266, 62, 17, BS_PUSHBUTTON | WS_TABSTOP, L"");
 
     // Progress & Log
-    db.AddClass(PROGRESS_CLASSW, IDC_PROGRESS, 8, 275, 400, 9, PBS_SMOOTH, L"");
-    db.AddAtom(0x0081, IDC_EDT_LOG, 8, 288, 400, 70,
+    db.AddClass(PROGRESS_CLASSW, IDC_PROGRESS, 8, 288, 400, 9, PBS_SMOOTH, L"");
+    db.AddAtom(0x0081, IDC_EDT_LOG, 8, 301, 400, 70,
                ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, L"", WS_EX_CLIENTEDGE);
 
     // Footer
-    db.AddAtom(0x0082, IDC_LBL_FOOTER, 8, 365, 248, 11, SS_LEFT | SS_NOPREFIX, L"");
-    db.AddAtom(0x0080, IDC_BTN_UPDATE, 260, 362, 90, 16, BS_PUSHBUTTON | WS_TABSTOP, L"");
-    db.AddAtom(0x0080, IDCANCEL, 354, 362, 54, 16, BS_PUSHBUTTON | WS_TABSTOP, L"");
+    db.AddAtom(0x0082, IDC_LBL_FOOTER, 8, 378, 248, 11, SS_LEFT | SS_NOPREFIX, L"");
+    db.AddAtom(0x0080, IDC_BTN_UPDATE, 260, 375, 90, 16, BS_PUSHBUTTON | WS_TABSTOP, L"");
+    db.AddAtom(0x0080, IDCANCEL, 354, 375, 54, 16, BS_PUSHBUTTON | WS_TABSTOP, L"");
 
     GuiState gs;
     gs.bundle = &bundle;
@@ -1122,7 +1130,7 @@ void PrintCliStatus(const PayloadBundle& bundle, const SetupOptions& opt) {
 void ApplyComponentFilter(SetupOptions& opt, const std::wstring& csv) {
     std::wstring low = x64loader::ToLowerAsciiW(csv);
     if (low == L"all") return;
-    opt.comp_cue = opt.comp_nde = opt.comp_loader = opt.comp_midi = opt.comp_tak = opt.comp_wma = false;
+    opt.comp_cue = opt.comp_nde = opt.comp_loader = opt.comp_midi = opt.comp_tak = opt.comp_wma = opt.comp_wacupfix = false;
     size_t pos = 0;
     while (pos < low.size()) {
         size_t comma = low.find(L',', pos);
@@ -1133,6 +1141,7 @@ void ApplyComponentFilter(SetupOptions& opt, const std::wstring& csv) {
         else if (tok == L"midi") opt.comp_midi = true;
         else if (tok == L"tak") opt.comp_tak = true;
         else if (tok == L"wma") opt.comp_wma = true;
+        else if (tok == L"fix" || tok == L"fixes" || tok == L"wacupfix") opt.comp_wacupfix = true;
         if (comma == std::wstring::npos) break;
         pos = comma + 1;
     }
